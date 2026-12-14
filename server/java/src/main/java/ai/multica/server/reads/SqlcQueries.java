@@ -9,7 +9,7 @@ import java.util.regex.Pattern;
 import org.springframework.core.io.ClassPathResource;
 
 /** Adapts named statements from bundled sqlc resources to JDBC named parameters. */
-final class SqlcQueries {
+public final class SqlcQueries {
     private static final Pattern NAME = Pattern.compile("(?m)^-- name: (\\w+) :\\w+[ \\t]*\\r?$");
     // Consume SQL comments, strings, identifiers and dollar quotes before considering macros.
     private static final Pattern TOKEN = Pattern.compile(
@@ -20,7 +20,7 @@ final class SqlcQueries {
     private static final Pattern TRAILING = Pattern.compile("(?s)(?:\\s++|--[^\\r\\n]*+|/\\*.*?\\*/)*+");
     private final Map<String, String> statements = new HashMap<>();
 
-    static SqlcQueries load(String file) {
+    public static SqlcQueries load(String file) {
         try {
             var resource = new ClassPathResource("queries/" + file);
             return new SqlcQueries(resource.getContentAsString(StandardCharsets.UTF_8));
@@ -51,7 +51,7 @@ final class SqlcQueries {
         }
     }
 
-    String statement(String name, String... positionalNames) {
+    public String statement(String name, String... positionalNames) {
         String source = statements.get(name);
         if (source == null) {
             throw new IllegalArgumentException("Missing SQL statement " + name);

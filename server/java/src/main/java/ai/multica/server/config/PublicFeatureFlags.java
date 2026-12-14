@@ -12,11 +12,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.UUID;
 
-/** Flag decisions for Go routes which do not install a user or workspace targeting context. */
+/** Anonymous public configuration and server-side checks with explicit request targeting. */
 public final class PublicFeatureFlags {
     private static final Map<String, Boolean> DEFAULTS = Map.of(
             "billing_workspace_subscriptions", false,
@@ -33,6 +35,17 @@ public final class PublicFeatureFlags {
 
     public static boolean composioMcpApps(Environment env) throws IOException {
         return feature(env, "composio_mcp_apps");
+    }
+
+    // Only the sync handlers use this server-side switch. Anonymous clients never see it in /api/config.
+    public static boolean localSearchIndex(Environment env, UUID user, UUID workspace) throws IOException {
+        String key = "local_search_index";
+        String override = env.getProperty("FF_LOCAL_SEARCH_INDEX");
+        if (override != null) {
+            return enabled(key, override, user.toString());
+        }
+        return readRules(env.getProperty("MULTICA_FEATURE_FLAGS_FILE", "").strip(),
+                Map.of("user_id", user.toString(), "workspace_id", workspace.toString())).getOrDefault(key, true);
     }
 
     private static boolean feature(Environment env, String key) throws IOException {
@@ -63,11 +76,15 @@ public final class PublicFeatureFlags {
     }
 
     private static boolean enabled(String key, String raw) {
+        return enabled(key, raw, "");
+    }
+
+    private static boolean enabled(String key, String raw, String identifier) {
         String value = raw.strip();
         if (value.endsWith("%")) {
             try {
                 int percent = Integer.parseInt(value.substring(0, value.length() - 1).strip());
-                return percent <= 100 && anonymousBucket(key) < percent;
+                return percent <= 100 && bucket(key, identifier) < percent;
             } catch (NumberFormatException e) {
                 return false;
             }
@@ -79,6 +96,19 @@ public final class PublicFeatureFlags {
     }
 
     private static Map<String, Boolean> readRules(String path) throws IOException {
+        return readRules(path, Map.of());
+    }
+
+    private static String identifier(Map<String, String> context, Object by) {
+        return context.getOrDefault(by == null || by.toString().isEmpty() ? "user_id" : by.toString(), "");
+    }
+
+    private static boolean matches(Map<?, ?> rule, String kind, Map<String, String> context) {
+        String id = identifier(context, rule.get(kind + "_by"));
+        return !id.isEmpty() && rule.get(kind) instanceof List<?> ids && ids.contains(id);
+    }
+
+    private static Map<String, Boolean> readRules(String path, Map<String, String> context) throws IOException {
         if (path.isEmpty()) {
             return Map.of();
         }
@@ -95,15 +125,25 @@ public final class PublicFeatureFlags {
                 if (fallback != null && !(fallback instanceof Boolean)) {
                     throw new IllegalArgumentException("Expected a boolean feature flag default");
                 }
+                if (matches(rule, "deny", context)) {
+                    rules.put(key, false);
+                    continue;
+                }
+                if (matches(rule, "allow", context)) {
+                    rules.put(key, true);
+                    continue;
+                }
                 if (rule.get("percent") == null) {
                     rules.put(key, Boolean.TRUE.equals(fallback));
                     continue;
                 }
-                Object percent = mapping(rule.get("percent")).get("percent");
+                var rollout = mapping(rule.get("percent"));
+                Object percent = rollout.get("percent");
                 if (percent != null && !(percent instanceof Integer) && !(percent instanceof Long)) {
                     throw new IllegalArgumentException("Expected an integer feature flag percentage");
                 }
-                rules.put(key, percent != null && anonymousBucket(key) < ((Number) percent).longValue());
+                String id = identifier(context, rollout.get("by"));
+                rules.put(key, percent != null && bucket(key, id) < ((Number) percent).longValue());
             }
             return rules;
         } catch (YAMLException e) {
@@ -122,11 +162,11 @@ public final class PublicFeatureFlags {
     }
 
     // Go hashes key + NUL + identifier using FNV-1a. The anonymous identifier is empty.
-    private static int anonymousBucket(String key) {
+    private static int bucket(String key, String identifier) {
         int hash = 0x811c9dc5;
-        for (byte b : key.getBytes(StandardCharsets.UTF_8)) {
+        for (byte b : (key + '\0' + identifier).getBytes(StandardCharsets.UTF_8)) {
             hash = (hash ^ Byte.toUnsignedInt(b)) * 0x01000193;
         }
-        return Integer.remainderUnsigned(hash * 0x01000193, 100);
+        return Integer.remainderUnsigned(hash, 100);
     }
 }

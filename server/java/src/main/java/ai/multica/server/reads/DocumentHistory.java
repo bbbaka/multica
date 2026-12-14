@@ -150,13 +150,17 @@ class DocumentHistory {
     @GetMapping({"/comments", "/comments/"})
     ResponseEntity<?> comments(HttpServletRequest request, @PathVariable String id) {
         return read(request, id, "doc-comments", COMMENTS, "failed to list comments", (stmt, ctx) ->
-                list(stmt, "comments", (rs, index) -> new Comment(
-                        rs.getObject("id", UUID.class), rs.getObject("doc_id", UUID.class), rs.getObject("parent_id", UUID.class),
-                        rs.getString("author_type"), rs.getObject("author_id", UUID.class), rs.getString("content"),
-                        rs.getString("anchor_quote"), rs.getString("anchor_prefix"), rs.getString("anchor_suffix"),
-                        ReadContext.timestamp(rs.getTimestamp("resolved_at")), rs.getString("resolved_by_type"),
-                        rs.getObject("resolved_by_id", UUID.class), ReadContext.timestamp(rs.getTimestamp("created_at")),
-                        ReadContext.timestamp(rs.getTimestamp("updated_at")))));
+                list(stmt, "comments", DocumentHistory::comment));
+    }
+
+    static Comment comment(ResultSet rs, int index) throws SQLException {
+        return new Comment(
+                rs.getObject("id", UUID.class), rs.getObject("doc_id", UUID.class), rs.getObject("parent_id", UUID.class),
+                rs.getString("author_type"), rs.getObject("author_id", UUID.class), rs.getString("content"),
+                rs.getString("anchor_quote"), rs.getString("anchor_prefix"), rs.getString("anchor_suffix"),
+                ReadContext.timestamp(rs.getTimestamp("resolved_at")), rs.getString("resolved_by_type"),
+                rs.getObject("resolved_by_id", UUID.class), ReadContext.timestamp(rs.getTimestamp("created_at")),
+                ReadContext.timestamp(rs.getTimestamp("updated_at")));
     }
 
     @TaskPermission(TaskPermission.Mode.PREFER_TRIGGER)

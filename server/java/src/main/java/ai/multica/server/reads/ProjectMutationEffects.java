@@ -76,7 +76,7 @@ class ProjectMutationEffects {
         }
     }
 
-    private static Autopilot autopilot(ResultSet rs, int index) throws SQLException {
+    static Autopilot autopilot(ResultSet rs, int index) throws SQLException {
         String type = rs.getString("assignee_type");
         return new Autopilot(rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
                 rs.getString("title"), rs.getString("description"), rs.getObject("project_id", UUID.class),

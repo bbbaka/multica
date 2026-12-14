@@ -400,6 +400,30 @@ func TestJavaBackendParity(t *testing.T) {
 	t.Run("agent-catalog", func(t *testing.T) {
 		compareJavaAgentCatalog(t, original, direct)
 	})
+	t.Run("squads", func(t *testing.T) {
+		compareJavaSquads(t, original, direct)
+	})
+	t.Run("document-writes", func(t *testing.T) {
+		compareJavaDocumentMutations(t, original, direct)
+	})
+	t.Run("agent-configuration", func(t *testing.T) {
+		compareJavaAgentConfiguration(t, original, direct)
+	})
+	t.Run("mcp-logs", func(t *testing.T) {
+		compareJavaMcpLogs(t, original, direct)
+	})
+	t.Run("mcp-oauth", func(t *testing.T) {
+		compareJavaMcpOAuth(t, original, direct)
+	})
+	t.Run("agent-settings", func(t *testing.T) {
+		compareJavaAgentSettings(t, original, direct)
+	})
+	t.Run("search-index", func(t *testing.T) {
+		compareJavaSearchIndex(t, original, direct)
+	})
+	t.Run("quick-actions", func(t *testing.T) {
+		compareJavaQuickActions(t, original, direct)
+	})
 	t.Run("skill-writes", func(t *testing.T) {
 		compareJavaSkills(t, original, direct)
 	})

@@ -105,7 +105,7 @@ class DocReads {
         return "guest".equals(ctx.role()) || (viewer != null && !viewer.equals(ctx.userId()));
     }
 
-    private static Folder folder(ResultSet rs, int index) throws SQLException {
+    static Folder folder(ResultSet rs, int index) throws SQLException {
         return new Folder(rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
                 rs.getObject("parent_id", UUID.class), rs.getString("title"), rs.getObject("position", Double.class),
                 rs.getString("visibility"), rs.getObject("owner_id", UUID.class), rs.getString("created_by_type"),
@@ -113,7 +113,7 @@ class DocReads {
                 ReadContext.timestamp(rs.getTimestamp("updated_at")));
     }
 
-    private static Doc doc(ResultSet rs, String content) throws SQLException {
+    static Doc doc(ResultSet rs, String content) throws SQLException {
         return new Doc(rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
                 rs.getObject("folder_id", UUID.class), rs.getString("title"), rs.getObject("position", Double.class),
                 rs.getLong("revision"), rs.getInt("version_count"), rs.getString("visibility"),

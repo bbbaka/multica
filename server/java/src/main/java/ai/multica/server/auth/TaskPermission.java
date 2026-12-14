@@ -10,7 +10,7 @@ import java.lang.annotation.Target;
 @Retention(RetentionPolicy.RUNTIME)
 public @interface TaskPermission {
     enum Mode {
-        READ, WORKSPACE, SELF, INBOX, DENY_INBOX_DELETE, ACCOUNT_TRIGGER, TRIGGER, PREFER_TRIGGER
+        READ, WORKSPACE, SELF, INBOX, DENY_INBOX_DELETE, ACCOUNT_TRIGGER, TRIGGER, PREFER_TRIGGER, PREFER_TRIGGER_WRITE
     }
 
     Mode value() default Mode.READ;

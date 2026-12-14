@@ -21,7 +21,7 @@ class McpDiscoveryControllerTest {
     private final MockMvc mvc = api(" https://api.example.test/// ", " https://app.example.test/ ", "https://old.example.test");
 
     private static MockMvc api(String publicUrl, String appUrl, String frontendOrigin) {
-        return standaloneSetup(new McpDiscoveryController(publicUrl, appUrl, frontendOrigin))
+        return standaloneSetup(new McpDiscoveryController(new McpOrigins(publicUrl, appUrl, frontendOrigin)))
                 .dispatchOptions(true).build();
     }
 

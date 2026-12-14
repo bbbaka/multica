@@ -16,11 +16,12 @@ import org.springframework.web.bind.annotation.RestController;
 class DocumentController {
     private final WorkspaceAccess access;
     private final DocReads docs;
+    private final DocumentMutationCollaboration collaboration;
 
-    DocumentController(WorkspaceAccess access,
-                       DocReads docs) {
+    DocumentController(WorkspaceAccess access, DocReads docs, DocumentMutationCollaboration collaboration) {
         this.access = access;
         this.docs = docs;
+        this.collaboration = collaboration;
     }
 
     @TaskPermission(TaskPermission.Mode.PREFER_TRIGGER)
@@ -37,7 +38,13 @@ class DocumentController {
     @GetMapping({"/docs/{id}", "/docs/{id}/"})
     ResponseEntity<?> doc(HttpServletRequest request, @PathVariable String id) {
         UUID user = (UUID) request.getAttribute("multica.userId");
-        return access.handle(request, user, "doc", id,
-                ctx -> docs.get(ctx, TaskActor.privateViewer(request, user)));
+        return access.handle(request, user, "doc", id, ctx -> {
+            UUID viewer = TaskActor.privateViewer(request, user);
+            var response = docs.get(ctx, viewer);
+            if (response.getBody() instanceof DocReads.Doc doc && collaboration.flush(request, doc)) {
+                return docs.get(ctx, viewer);
+            }
+            return response;
+        });
     }
 }

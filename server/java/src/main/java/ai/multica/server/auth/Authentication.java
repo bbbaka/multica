@@ -116,7 +116,9 @@ class Authentication implements WebMvcConfigurer, HandlerInterceptor {
             return error(response, e.status(), e.getMessage());
         }
         TaskPermission permission = method.getMethodAnnotation(TaskPermission.class);
-        if (permission == null || (!"GET".equals(request.getMethod())
+        if (permission == null || (permission.value() == TaskPermission.Mode.PREFER_TRIGGER_WRITE
+                && !"POST".equals(request.getMethod()) && !"PATCH".equals(request.getMethod()))
+                || (!"GET".equals(request.getMethod())
                 && (permission.value() == TaskPermission.Mode.READ || permission.value() == TaskPermission.Mode.PREFER_TRIGGER))) {
             return error(response, 403, "only a person signed in to Multica can do this, not an agent run or machine token; "
                     + "ask the user to do it themselves in Multica");
@@ -138,12 +140,13 @@ class Authentication implements WebMvcConfigurer, HandlerInterceptor {
                     }
                     request.setAttribute(TaskActor.RECORD_FOR, userId);
                 }
-                case TRIGGER, ACCOUNT_TRIGGER, PREFER_TRIGGER -> {
+                case TRIGGER, ACCOUNT_TRIGGER, PREFER_TRIGGER, PREFER_TRIGGER_WRITE -> {
                     UUID trigger = tasks.trigger(actor);
                     if (trigger != null) {
                         userId = trigger;
                         request.setAttribute(TaskActor.RECORD_FOR, trigger);
-                    } else if (permission.value() != TaskPermission.Mode.PREFER_TRIGGER) {
+                    } else if (permission.value() != TaskPermission.Mode.PREFER_TRIGGER
+                            && permission.value() != TaskPermission.Mode.PREFER_TRIGGER_WRITE) {
                         // The workspace middleware precedes the handler's trigger guard in Go.
                         if (permission.value() == TaskPermission.Mode.TRIGGER) {
                             tasks.roles(actor);

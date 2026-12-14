@@ -31,6 +31,8 @@ class RouteAccessTest {
             "POST /api/contact-sales", "POST /auth/logout", "POST /auth/send-code", "POST /auth/verify-code",
             "POST /auth/google", "GET /oauth/authorize", "GET /.well-known/oauth-authorization-server",
             "GET /.well-known/openid-configuration", "GET /.well-known/oauth-protected-resource/{*suffix}",
+            "POST /oauth/register", "POST /oauth/token", "POST /oauth/revoke",
+            "OPTIONS /oauth/register", "OPTIONS /oauth/token", "OPTIONS /oauth/revoke",
             "OPTIONS /.well-known/oauth-authorization-server", "OPTIONS /.well-known/openid-configuration",
             "OPTIONS /.well-known/oauth-protected-resource/{*suffix}", "POST /internal/dispatch");
 

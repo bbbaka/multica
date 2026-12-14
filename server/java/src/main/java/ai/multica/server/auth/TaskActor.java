@@ -25,7 +25,7 @@ public record TaskActor(UUID userId, UUID workspaceId, UUID agentId, UUID taskId
         return userId != null && userId.equals(request.getAttribute(RECORD_FOR)) ? userId : null;
     }
 
-    List<UUID> people() {
+    public List<UUID> people() {
         return Stream.of(userId, agentOwnerId, originatorId, accountableId)
                 .filter(Objects::nonNull).distinct().toList();
     }

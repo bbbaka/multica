@@ -64,6 +64,7 @@ They receive no traffic from Go automatically.
 | POST | `/api/site/star/turns`, `/api/contact-sales`, `/auth/logout` |
 | GET, OPTIONS | `/.well-known/oauth-protected-resource` and its subpaths, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` |
 | GET | `/oauth/authorize` redirects to the configured web app |
+| POST, OPTIONS | `/oauth/register`, `/oauth/token`, `/oauth/revoke` |
 
 `DATABASE_URL` accepts a PostgreSQL URI with a host. Use `REDIS_URL` for shared public rate limits.
 The Redis client accepts `redis://` and `rediss://` with a database path or a `db` query parameter.
@@ -71,6 +72,7 @@ For a cluster set `REDIS_CLUSTER_MODE=true` and use database zero. Separate seed
 Unix sockets and other Redis query options are unsupported. Unset `REDIS_URL` for single-node operation.
 Match `FRONTEND_ORIGIN`, `CORS_ALLOWED_ORIGINS`, `MULTICA_PUBLIC_URL`, `MULTICA_APP_URL`, the plugin origin,
 cookie settings, trusted proxies and feature flags with the Go server.
+MCP registration shares the Go Redis counter. Set `RATE_LIMIT_MCP_OAUTH_DCR` to control registrations per IP per hour.
 Use JVM properties `-Dmultica.commit=...` and `-Dmultica.version=...` for build metadata.
 
 ## Direct authentication and workspace APIs
@@ -96,11 +98,16 @@ The delegated routes listed in the next section can also be called directly with
 | Properties | List, create, read, change and archive definitions under `/api/properties` |
 | Comments | List, pinned comments, idempotency lookup and comment pin, resolution and reaction changes |
 | Task history | Issue active tasks, run history, usage, per-task messages and context receipts |
-| Agents | List, detail, working agents, labels, assigned skills, runtime skill selection, activity, run counts, task snapshot and task history |
+| Agents | List, detail, restore, working agents, labels, assigned skills, environment, MCP servers, runtime skill selection, activity and task history |
+| Agent Builder | List and create sessions, change runtime, save a draft |
+| Squads | List, involved IDs, detail, create, edit, archive, briefs, roster, member status and role changes |
+| Quick actions | List, create, edit, delete and render a preview on an issue. Keep execution on Go |
+| Search index | Manifest, initial snapshot and incremental changes under `/api/search-index` |
+| MCP | Call logs, OAuth consent and grant management, workspace MCP server settings |
 | Skills | Catalog, create, edit, delete, supporting files, labels, version history, restore and ClawHub search |
 | Issue statuses | Create, update, reorder and archive under `/api/issue-statuses` |
 | Workflows | Create, update, delete, handoffs and brief under `/api/issue-workflows`, switch via POST `/api/projects/{id}/workflow` |
-| Documents | Search, version history and detail, comments and task runs under `/api/docs` |
+| Documents | Create, edit, search, reorder, collaboration ticket, versions, thread resolution and task runs under `/api/docs`, plus folder creation, rename and deletion |
 | Dashboard | Daily, agent and squad reports for usage, runtime and failures under `/api/dashboard` on self-hosted instances |
 
 Verification messages use `SMTP_HOST` and the associated SMTP settings, or `RESEND_API_KEY`.
@@ -120,16 +127,19 @@ A link that requires signing returns 503 if it cannot be signed safely. Keep upl
 Direct task tokens (`mat_`) require an active database task and a handler marked with `@TaskPermission`.
 The server validates workspace selectors and checks the participants' roles and project access.
 Triggers can access their own preferences and pins. Inbox access also requires runtime ownership.
-Task tokens cannot delete notifications. Unmarked routes refuse them. Keep daemon and MCP traffic on Go.
+Task tokens cannot delete notifications. Unmarked routes refuse them. Keep daemon traffic and the MCP tool gateway on Go.
 
-Keep production clients on Go during comparison. Direct document reads see stored snapshots.
-Route agent reads and requests with `flush=true` through Go when collaboration is active.
+Keep production clients on Go during comparison. Set both `COLLAB_INTERNAL_URL` and `COLLAB_SECRET` to use
+the collaboration service for document edits and flushes. Direct task reads and reads with `flush=true` request a flush.
+Go still handles collaboration callbacks, document moves and deletion, and creating or deleting discussion comments.
+OAuth consent requires an interactive session. The two servers share authorization codes, grants and token digests.
+The comparison exchanges codes and rotates refresh tokens in both directions on an isolated database.
 WebSocket connections, daemon notifications and cloud seat release still depend on Go.
 Direct inbox summaries for workspace-bound personal tokens are restricted to their bound workspace.
 Dashboard reporting is disabled on the Java listener when `MULTICA_CLOUD_URL` is set.
 
-When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, keep agent list, detail and runtime skill selection on Go.
-Java excludes these three handlers and does not decrypt sealed settings. Keep skill imports and refresh on Go.
+When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, keep agent list, detail, restore, runtime skill selection,
+agent environment and both agent and workspace MCP server settings on Go. Java excludes these 15 handlers. Keep skill imports and refresh on Go.
 Skill updates accept `base_revision` and return 409 on a conflict. Reload the skill before retrying.
 Cloud project writes requiring entitlement checks return 503 on Java. Use Go for these operations.
 

@@ -7,6 +7,7 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import javax.crypto.Mac;
@@ -90,6 +91,14 @@ public class AvatarUrls {
             }
         }
         return publicUrl + SERVED + signature(key) + "/" + key;
+    }
+
+    public Optional<String> accepted(String raw, String current) {
+        try {
+            return Optional.of(accept(raw, current));
+        } catch (AccountInput.Failure rejected) {
+            return Optional.empty();
+        }
     }
 
     String accept(String raw, String current) {

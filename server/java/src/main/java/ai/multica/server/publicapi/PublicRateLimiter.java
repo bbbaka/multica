@@ -39,6 +39,7 @@ public class PublicRateLimiter {
         LOGIN_GOOGLE("auth:google", "RATE_LIMIT_AUTH", 5, 60),
         STAR_READ("api:site:star", "RATE_LIMIT_SITE_STAR_READ", 30, 60),
         STAR_SPIN("api:site:star:turns", "RATE_LIMIT_SITE_STAR_SPIN", 40, 60),
+        MCP_REGISTRATION("oauth:register", "RATE_LIMIT_MCP_OAUTH_DCR", 20, 3600),
         CONTACT_SALES("api:contact-sales", "RATE_LIMIT_CONTACT_SALES", 5, 3600);
 
         private final String key;
@@ -100,6 +101,13 @@ public class PublicRateLimiter {
         Window window = previous == null ? new Window(now, 1) : new Window(previous.start(), previous.count() + 1);
         attempts.put(key, window);
         return window.count() <= limit ? 0 : Math.max(1, (minute - (now - window.start())) / 1_000_000_000L);
+    }
+
+    public ResponseEntity<?> checkRegistration(HttpServletRequest request) {
+        return exceeded(request, Route.MCP_REGISTRATION)
+                ? ResponseEntity.status(429).header("Retry-After", Route.MCP_REGISTRATION.seconds)
+                        .body(Map.of("error", "too many requests"))
+                : null;
     }
 
     boolean exceeded(HttpServletRequest request, Route route) {

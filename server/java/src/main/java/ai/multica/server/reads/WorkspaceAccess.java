@@ -21,11 +21,11 @@ class WorkspaceAccess {
     private static final UUID NO_PROJECT = new UUID(0, 0);
     private static final Set<String> ACCOUNT = Set.of("workspaces", "invitations", "invitation");
     private static final Set<String> PATH_WORKSPACE = Set.of(
-            "workspace", "workspace-members", "workspace-invitations", "share-links", "workspace-pin", "revoke-invitation");
+            "workspace", "workspace-members", "workspace-invitations", "share-links", "workspace-pin", "revoke-invitation", "workspace-mcp");
     private static final Set<String> PROJECT_READS = Set.of(
             "workspace-members", "workspace-invitations", "labels", "project-members", "project-progress",
             "issue-unread", "issue-subscriptions", "issue-details", "issue-subscribers",
-            "agent-catalog", "agent-catalog-detail", "project-mutations", "working-agents",
+            "agent-catalog", "agent-catalog-detail", "project-mutations", "working-agents", "squad-status", "mcp-logs", "search-index", "quick-action-preview",
             "agent-task-snapshot", "agent-tasks", "task-resource", "properties", "issue-properties",
             "issue-runs", "issue-usage", "issue-comments-idempotent", "issue-attributes", "issue-reactions",
             "comment-actions", "comment-reactions", "issue-list", "projects", "project", "issue-views", "issue-view",
@@ -33,7 +33,7 @@ class WorkspaceAccess {
             "doc-versions", "workflow-write", "project-folders", "project-subscription", "project-resources", "project-activity");
     private static final Set<String> GUEST_READS = Set.of(
             "workspace", "workspace-members", "issue-unread", "issue-subscriptions", "issue-details", "issue-subscribers",
-            "agent-catalog", "properties", "issue-list", "assignee-frequency", "projects", "project",
+            "agent-catalog", "squads", "squads-involved", "search-index", "properties", "issue-list", "assignee-frequency", "projects", "project",
             "project-progress", "labels", "issue-statuses", "issue-workflows", "preferences",
             "inbox", "inbox-summary", "issue-view-preferences", "pins", "project-subscription", "project-resources", "project-activity");
     private static final Pattern GUEST_CAPABILITY = Pattern.compile(
@@ -137,7 +137,8 @@ class WorkspaceAccess {
             }
             var context = new ReadContext(userId, workspace, role, id, resource == null ? "" : resource, hidden, guests);
             var response = handler.apply(context);
-            boolean read = "GET".equals(request.getMethod()) || "issue-list".equals(operation);
+            boolean read = "GET".equals(request.getMethod()) || "issue-list".equals(operation)
+                    || "search-index".equals(operation) || "quick-action-preview".equals(operation);
             if (!scoped || !read || response.getStatusCode().value() != 200) {
                 return response;
             }
@@ -175,7 +176,7 @@ class WorkspaceAccess {
         return value == null || value.isEmpty() ? request.getHeader(header) : value;
     }
 
-    private String role(UUID workspace, UUID userId) {
+    String role(UUID workspace, UUID userId) {
         try {
             return jdbc.queryForObject("""
                     SELECT role FROM member WHERE workspace_id = ? AND user_id = ?
@@ -186,7 +187,7 @@ class WorkspaceAccess {
         }
     }
 
-    private List<UUID> hiddenProjects(UUID workspace, UUID userId, boolean guest) {
+    List<UUID> hiddenProjects(UUID workspace, UUID userId, boolean guest) {
         try {
             var hidden = new ArrayList<UUID>();
             if (guest) {
@@ -205,7 +206,7 @@ class WorkspaceAccess {
             case "PATCH" -> "patch-preferences".equals(operation);
             case "PUT" -> Set.of("put-preferences", "issue-view-preferences", "pins", "project-subscription").contains(operation);
             case "POST" -> Set.of("auto-archive-prompt", "pins", "inbox", "issue-subscribers",
-                    "issue-reactions", "comment-reactions", "issue-list").contains(operation);
+                    "issue-reactions", "comment-reactions", "issue-list", "search-index").contains(operation);
             case "DELETE" -> Set.of("pins", "inbox", "project-subscription", "issue-reactions", "comment-reactions").contains(operation);
             default -> false;
         };

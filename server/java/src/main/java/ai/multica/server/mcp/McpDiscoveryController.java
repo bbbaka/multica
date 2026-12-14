@@ -8,7 +8,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -29,22 +28,17 @@ class McpDiscoveryController {
     private static final String OPENID_CONFIGURATION = "/.well-known/openid-configuration";
     private static final String AUTHORIZE = "/oauth/authorize";
     private static final List<String> SCOPES = List.of("mcp:read", "mcp:write");
-    private final String publicUrl;
-    private final String appUrl;
+    private final McpOrigins origins;
 
-    McpDiscoveryController(@Value("${MULTICA_PUBLIC_URL:}") String publicUrl,
-                           @Value("${MULTICA_APP_URL:}") String appUrl,
-                           @Value("${FRONTEND_ORIGIN:}") String frontendOrigin) {
-        this.publicUrl = trimUrl(publicUrl);
-        String app = trimUrl(appUrl);
-        this.appUrl = app.isEmpty() ? trimUrl(frontendOrigin) : app;
+    McpDiscoveryController(McpOrigins origins) {
+        this.origins = origins;
     }
 
     @GetMapping(RESOURCE)
     Map<String, Object> resource(@PathVariable String suffix, HttpServletRequest request, HttpServletResponse response) {
         publicCors(response);
-        String issuer = issuer(request);
-        String path = trimUrl(suffix);
+        String issuer = origins.issuer(request);
+        String path = McpOrigins.trimUrl(suffix);
         return new TreeMap<>(Map.of(
                 "authorization_servers", List.of(issuer),
                 "bearer_methods_supported", List.of("header"),
@@ -55,7 +49,7 @@ class McpDiscoveryController {
     @GetMapping({AUTHORIZATION_SERVER, OPENID_CONFIGURATION})
     Map<String, Object> server(HttpServletRequest request, HttpServletResponse response) {
         publicCors(response);
-        String issuer = issuer(request);
+        String issuer = origins.issuer(request);
         var metadata = new TreeMap<String, Object>();
         metadata.put("issuer", issuer);
         metadata.put("authorization_endpoint", issuer + AUTHORIZE);
@@ -74,13 +68,13 @@ class McpDiscoveryController {
     @GetMapping(AUTHORIZE)
     ResponseEntity<?> authorize(HttpServletRequest request, HttpServletResponse response) {
         publicCors(response);
-        if (appUrl.isEmpty() || appUrl.equalsIgnoreCase(issuer(request))) {
+        if (origins.appUrl.isEmpty() || origins.appUrl.equalsIgnoreCase(origins.issuer(request))) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("error", "oauth authorize page is served by the web app"));
         }
         // Preserve the raw query, including repeated values and the exact encoding of OAuth state.
         String query = request.getQueryString();
-        String target = appUrl + AUTHORIZE + (query == null || query.isEmpty() ? "" : "?" + query);
+        String target = origins.appUrl + AUTHORIZE + (query == null || query.isEmpty() ? "" : "?" + query);
         String link = HtmlUtils.htmlEscape(target, StandardCharsets.UTF_8.name()).replace("&quot;", "&#34;");
         return ResponseEntity.status(HttpStatus.FOUND)
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
@@ -95,30 +89,6 @@ class McpDiscoveryController {
         publicCors(response);
     }
 
-    private String issuer(HttpServletRequest request) {
-        if (!publicUrl.isEmpty()) {
-            return publicUrl;
-        }
-        String scheme = first(request.getHeader("X-Forwarded-Proto"));
-        if (!scheme.equals("https") && !scheme.equals("http")) {
-            scheme = request.isSecure() ? "https" : "http";
-        }
-        String host = first(request.getHeader("X-Forwarded-Host"));
-        if (host.isEmpty()) {
-            String header = request.getHeader(HttpHeaders.HOST);
-            host = header == null ? "" : header.strip();
-        }
-        return host.isEmpty() ? "" : scheme + "://" + host;
-    }
-
-    private static String first(String header) {
-        return header == null ? "" : header.split(",", 2)[0].strip();
-    }
-
-    private static String trimUrl(String value) {
-        return value.strip().replaceFirst("/+$", "");
-    }
-
     private static String asciiLocation(String target) {
         StringBuilder result = new StringBuilder(target.length());
         for (byte b : target.getBytes(StandardCharsets.UTF_8)) {
@@ -131,7 +101,7 @@ class McpDiscoveryController {
         return result.toString();
     }
 
-    private static void publicCors(HttpServletResponse response) {
+    static void publicCors(HttpServletResponse response) {
         response.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "*");
         response.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS");
         response.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, "Authorization, Content-Type, Accept, MCP-Protocol-Version");

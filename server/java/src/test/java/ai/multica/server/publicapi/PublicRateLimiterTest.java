@@ -51,6 +51,18 @@ class PublicRateLimiterTest {
     }
 
     @Test
+    void mcpRegistrationSharesTheHourlyGoCounter() {
+        var limiter = new PublicRateLimiter(redis, env.withProperty("RATE_LIMIT_MCP_OAUTH_DCR", "2"));
+        var request = new MockHttpServletRequest("POST", "/oauth/register");
+        when(redis.execute(any(), eq(List.of("mul:ratelimit:oauth:register:127.0.0.1")), eq("3600")))
+                .thenReturn(2L, 3L);
+        assertThat(limiter.checkRegistration(request)).isNull();
+        var response = limiter.checkRegistration(request);
+        assertThat(response.getStatusCode().value()).isEqualTo(429);
+        assertThat(response.getHeaders().getFirst("Retry-After")).isEqualTo("3600");
+    }
+
+    @Test
     void contactSalesHasItsOwnHourlyLimit() {
         var limiter = new PublicRateLimiter(redis, env);
         var request = new MockHttpServletRequest("POST", "/api/contact-sales");
