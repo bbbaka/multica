@@ -597,13 +597,16 @@ jobs:
           set -o pipefail
           verify_java() {
             local log="$RUNNER_TEMP/multica-maven.log"
+            local throttled='Could not transfer artifact .*repo\.maven\.apache\.org.*status code: 429'
+            local missing_parent='Could not find artifact org\.springframework\.boot:spring-boot-starter-parent:pom:3\.3\.13 in central \(https://repo\.maven\.apache\.org/maven2\)'
             for delay in 15 45 0; do
               if mvn -B -ntp -U -f server/java/pom.xml "$@" clean verify 2>&1 | tee "$log"; then
                 return 0
               fi
-              # Retry throttled Maven Central downloads only. Never retry a test failure.
-              if [[ "$delay" == 0 ]] || ! grep -Eq 'Could not transfer artifact .*repo.maven.apache.org.*status code: 429' "$log" ||
-                 grep -q 'Tests run:' "$log"; then
+              # Central can report the published parent as missing on a cold cache.
+              # Retry only the two observed resolution errors before any test execution.
+              if [[ "$delay" == 0 ]] || ! grep -Eq "$throttled|$missing_parent" "$log" ||
+                 grep -Eq 'Tests run:|--- (maven-)?(surefire|failsafe)(-plugin)?:' "$log"; then
                 return 1
               fi
               sleep "$delay"

@@ -28,12 +28,20 @@ public final class PublicFeatureFlags {
 
     // The issue description flag is server-only. Do not include it in the public config response.
     public static boolean issueDescriptionLive(Environment env) throws IOException {
-        String override = env.getProperty("FF_ISSUE_DESCRIPTION_LIVE");
+        return feature(env, "issue_description_live");
+    }
+
+    public static boolean composioMcpApps(Environment env) throws IOException {
+        return feature(env, "composio_mcp_apps");
+    }
+
+    private static boolean feature(Environment env, String key) throws IOException {
+        String override = env.getProperty("FF_" + key.toUpperCase(Locale.ROOT));
         if (override != null) {
-            return enabled("issue_description_live", override);
+            return enabled(key, override);
         }
         return readRules(env.getProperty("MULTICA_FEATURE_FLAGS_FILE", "").strip())
-                .getOrDefault("issue_description_live", false);
+                .getOrDefault(key, false);
     }
 
     static Map<String, Boolean> load(Map<String, String> env, boolean validDeployment) throws IOException {

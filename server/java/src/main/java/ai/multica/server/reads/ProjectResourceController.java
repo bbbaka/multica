@@ -278,10 +278,15 @@ class ProjectResourceController {
         } catch (DataAccessException e) {
             return error(500, "failed to check existing resources");
         }
-        if (!checkMode || !"worktree".equals(ref.path("execution_mode").textValue())) {
+        return checkMode ? checkWorktree(ctx, ref) : null;
+    }
+
+    ResponseEntity<?> checkWorktree(ReadContext ctx, ObjectNode ref) {
+        if (!"worktree".equals(ref.path("execution_mode").textValue())) {
             return null;
         }
 
+        String daemon = ref.path("daemon_id").asText("");
         // An offline registration can retain stale capabilities after a downgrade.
         // Only the current row determines support. The newest version-bearing row is diagnostic.
         List<JsonNode> runtimes;
@@ -363,7 +368,7 @@ class ProjectResourceController {
         }
     }
 
-    private static Resource resource(ResultSet rs, int index) throws SQLException {
+    static Resource resource(ResultSet rs, int index) throws SQLException {
         return new Resource(rs.getObject("id", UUID.class), rs.getObject("project_id", UUID.class),
                 rs.getObject("workspace_id", UUID.class), rs.getString("resource_type"), json(rs.getString("resource_ref")),
                 rs.getString("label"), rs.getInt("position"), ReadContext.timestamp(rs.getTimestamp("created_at")),

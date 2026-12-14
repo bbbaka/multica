@@ -51,7 +51,7 @@ class IssueAttributeEffects {
     }
 
     // Go dbid.NewV7 uses UUIDv7 for persisted activity and inbox row identities.
-    private static UUID newId() {
+    static UUID newId() {
         UUID random = UUID.randomUUID();
         return new UUID((System.currentTimeMillis() << 16) | 0x7000L | (random.getMostSignificantBits() & 0xfffL),
                 random.getLeastSignificantBits());

@@ -318,6 +318,7 @@ func TestJavaBackendParity(t *testing.T) {
 		"/api/issues?project_id=" + hiddenID, "/api/issues?limit=2&offset=1&sort=created_at",
 		"/api/issues?status=todo&priority=none", "/api/issues?assignee_type=invalid",
 		"/api/issues/search", "/api/issues/search?q=Demo", "/api/issues/search?q=First", "/api/issues/search?q=First&offset=1",
+		"/api/skills", "/api/skills/invalid", "/api/skills/search", "/api/skills/" + uuid.NewString(),
 		"/api/properties", "/api/properties?include_archived=true", "/api/properties/invalid", "/api/properties/" + uuid.NewString(),
 		"/api/tasks/invalid/usage", "/api/tasks/" + uuid.NewString() + "/messages",
 		"/api/agent-activity-30d", "/api/agent-run-counts", "/api/agent-task-snapshot", "/api/agents/invalid/tasks",
@@ -387,6 +388,21 @@ func TestJavaBackendParity(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("issue-table", func(t *testing.T) {
+		compareJavaIssueTable(t, original, direct, viewID)
+	})
+
+	t.Run("project-mutations", func(t *testing.T) {
+		compareJavaProjectMutations(t, original, direct)
+	})
+
+	t.Run("agent-catalog", func(t *testing.T) {
+		compareJavaAgentCatalog(t, original, direct)
+	})
+	t.Run("skill-writes", func(t *testing.T) {
+		compareJavaSkills(t, original, direct)
+	})
 
 	t.Run("issue-query", func(t *testing.T) {
 		for _, body := range []string{`{}`, `{"ids":"` + issueID.String() + `"}`, `{"limit":"1","status":"todo"}`, `{"ids":"invalid"}`} {

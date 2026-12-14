@@ -2,6 +2,7 @@ package ai.multica.server.reads;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import ai.multica.server.GoJson;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.auth.TaskPermission;
@@ -146,9 +147,7 @@ class IssueCommentController {
         data.put("parent_id", parent == null ? "" : parent.toString());
         data.put("type", type == null || type.isEmpty() ? "comment" : type);
         try {
-            var encoded = json.writeValueAsString(data)
-                    .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-                    .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+            var encoded = GoJson.htmlSafe(json.writeValueAsString(data));
             return MessageDigest.getInstance("SHA-256").digest(encoded.getBytes(UTF_8));
         } catch (JsonProcessingException | NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);

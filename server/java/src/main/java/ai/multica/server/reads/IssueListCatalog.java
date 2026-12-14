@@ -22,7 +22,7 @@ class IssueListCatalog {
     private static final String KEYS = STATUSES.statement("ListIssueStatusKeysByCategories");
     private static final String PROPERTY = SqlcQueries.load("issue_property.sql")
             .statement("GetIssueProperty", "id", "workspace_id");
-    private static final List<String> PHASES = List.of("unstarted", "started", "done", "closed");
+    static final List<String> PHASES = List.of("unstarted", "started", "done", "closed");
     private static final String POSITION = "i.position";
     private final JdbcClient jdbc;
 
@@ -30,7 +30,7 @@ class IssueListCatalog {
         this.jdbc = jdbc;
     }
 
-    private static String phase(String key) {
+    static String phase(String key) {
         return switch (key) {
             case "unstarted", "backlog", "todo" -> "unstarted";
             case "started", "in_progress", "in_review", "blocked" -> "started";
@@ -65,7 +65,7 @@ class IssueListCatalog {
 
     private record Status(String key, String category, double position, boolean system) {}
 
-    private List<String> statusOrder(ReadContext ctx) {
+    List<String> statusOrder(ReadContext ctx) {
         var statuses = new ArrayList<>(jdbc.sql(ENTRIES).param("workspace_id", ctx.workspaceId())
                 .param("include_archived", true).query((rs, n) -> new Status(rs.getString("key"),
                         phase(rs.getString("category")), rs.getDouble("position"), rs.getBoolean("is_system"))).list());
@@ -116,7 +116,7 @@ class IssueListCatalog {
 
     private record Property(String type, String config, boolean archived) {}
 
-    private String property(ReadContext ctx, IssueListSql sql, String sort) {
+    String property(ReadContext ctx, IssueListSql sql, String sort) {
         UUID key = sort.startsWith("property:") ? IssueListProperties.definition(sort.substring(9)) : null;
         if (key == null) {
             throw new Failure("invalid sort value");
@@ -140,7 +140,7 @@ class IssueListCatalog {
         };
     }
 
-    private static List<String> options(String config) {
+    static List<String> options(String config) {
         var options = new ArrayList<String>();
         try {
             JsonNode node = RequestJson.reader(JsonNode.class).readValue(config);

@@ -29,9 +29,7 @@ class HttpResponses implements WebMvcConfigurer {
             @Override
             protected void writeInternal(Object value, Type type, HttpOutputMessage output) throws IOException {
                 // Match encoding/json's HTML-safe strings, final newline and UTF-8 byte length.
-                String json = mapper.writeValueAsString(value)
-                        .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-                        .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+                String json = GoJson.htmlSafe(mapper.writeValueAsString(value));
                 byte[] body = (json + "\n").getBytes(StandardCharsets.UTF_8);
                 output.getHeaders().setContentLength(body.length);
                 output.getBody().write(body);

@@ -25,6 +25,7 @@ class WorkspaceAccess {
     private static final Set<String> PROJECT_READS = Set.of(
             "workspace-members", "workspace-invitations", "labels", "project-members", "project-progress",
             "issue-unread", "issue-subscriptions", "issue-details", "issue-subscribers",
+            "agent-catalog", "agent-catalog-detail", "project-mutations", "working-agents",
             "agent-task-snapshot", "agent-tasks", "task-resource", "properties", "issue-properties",
             "issue-runs", "issue-usage", "issue-comments-idempotent", "issue-attributes", "issue-reactions",
             "comment-actions", "comment-reactions", "issue-list", "projects", "project", "issue-views", "issue-view",
@@ -32,7 +33,7 @@ class WorkspaceAccess {
             "doc-versions", "workflow-write", "project-folders", "project-subscription", "project-resources", "project-activity");
     private static final Set<String> GUEST_READS = Set.of(
             "workspace", "workspace-members", "issue-unread", "issue-subscriptions", "issue-details", "issue-subscribers",
-            "properties", "issue-list", "assignee-frequency", "projects", "project",
+            "agent-catalog", "properties", "issue-list", "assignee-frequency", "projects", "project",
             "project-progress", "labels", "issue-statuses", "issue-workflows", "preferences",
             "inbox", "inbox-summary", "issue-view-preferences", "pins", "project-subscription", "project-resources", "project-activity");
     private static final Pattern GUEST_CAPABILITY = Pattern.compile(
@@ -112,7 +113,7 @@ class WorkspaceAccess {
                 }
                 if ("GET".equals(request.getMethod())
                         && ("issue-views".equals(operation) || "workspace-invitations".equals(operation)
-                        || "agent-task-snapshot".equals(operation))) {
+                        || "agent-task-snapshot".equals(operation) || "working-agents".equals(operation))) {
                     return ResponseEntity.ok(List.of());
                 }
                 return error(403, "insufficient permissions");

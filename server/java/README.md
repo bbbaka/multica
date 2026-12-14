@@ -90,13 +90,14 @@ The delegated routes listed in the next section can also be called directly with
 | Inbox | List, count, summary, archive pages and facets, snoozed items, individual and bulk updates under `/api/inbox` |
 | Preferences and pins | `/api/issue-view-preferences`, auto-archive prompt, `/api/pins`, `/api/chat/pinned-agents`, workspace pin |
 | Organization | Label and issue view mutations, invitation decline and revocation, share link rotation and revocation |
-| Projects | Search, owner overview of private projects, activity, subscriptions, project resources and optional project folders |
-| Issues | List, query, search, detail, children, child progress, duplicates, attachment inventory and timeline |
+| Projects | Create, edit, archive, restore, join, manage members, search, private project overview, activity, subscriptions, resources and optional folders |
+| Issues | List, query, search, grouping, table rows, groups, facets, saved views, detail, children, child progress, duplicates, attachment inventory and timeline |
 | Issue updates | Metadata, labels, reactions, property values, subscribers, subscribe, unsubscribe, subtree opt-out, undo, read and unread |
 | Properties | List, create, read, change and archive definitions under `/api/properties` |
 | Comments | List, pinned comments, idempotency lookup and comment pin, resolution and reaction changes |
 | Task history | Issue active tasks, run history, usage, per-task messages and context receipts |
-| Agents | Activity, run counts, task snapshot and `/api/agents/{id}/tasks` |
+| Agents | List, detail, working agents, labels, assigned skills, runtime skill selection, activity, run counts, task snapshot and task history |
+| Skills | Catalog, create, edit, delete, supporting files, labels, version history, restore and ClawHub search |
 | Issue statuses | Create, update, reorder and archive under `/api/issue-statuses` |
 | Workflows | Create, update, delete, handoffs and brief under `/api/issue-workflows`, switch via POST `/api/projects/{id}/workflow` |
 | Documents | Search, version history and detail, comments and task runs under `/api/docs` |
@@ -127,6 +128,11 @@ WebSocket connections, daemon notifications and cloud seat release still depend 
 Direct inbox summaries for workspace-bound personal tokens are restricted to their bound workspace.
 Dashboard reporting is disabled on the Java listener when `MULTICA_CLOUD_URL` is set.
 
+When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, keep agent list, detail and runtime skill selection on Go.
+Java excludes these three handlers and does not decrypt sealed settings. Keep skill imports and refresh on Go.
+Skill updates accept `base_revision` and return 409 on a conflict. Reload the skill before retrying.
+Cloud project writes requiring entitlement checks return 503 on Java. Use Go for these operations.
+
 ## Private realtime updates
 
 Events are local by default. To send selected updates to an existing Go WebSocket server, set
@@ -140,7 +146,7 @@ so test markers on the same stream can verify recipient order.
 - The Java publisher validates the actor, recipient and payload, then appends after commit.
   A failed append logs a warning. It does not repeat the write or reverse the database change.
 - Go handles replay, connection membership checks and delivery. Other events, including subscriber changes,
-  new inbox notifications, comment updates and project activity, still require the Go write path for live updates.
+  new inbox notifications, comment updates, agent changes and project activity, still require the Go write path for live updates.
 
 Unset `MULTICA_JAVA_REALTIME_RELAY` to stop publishing from Java.
 

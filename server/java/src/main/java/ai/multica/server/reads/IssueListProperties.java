@@ -214,6 +214,14 @@ final class IssueListProperties {
     }
 
     void filter(IssueListSql sql) {
+        String predicate = predicate(sql);
+        if (!predicate.isEmpty()) {
+            sql.filters.add(predicate);
+        }
+    }
+
+    String predicate(IssueListSql sql) {
+        var conditions = new ArrayList<String>();
         for (var group : groups) {
             var choices = new ArrayList<String>();
             for (var alt : group) {
@@ -225,8 +233,11 @@ final class IssueListProperties {
                     choices.add("i.properties @> " + sql.bind(alt.toString()) + "::jsonb");
                 }
             }
-            sql.alternatives(choices);
+            if (!choices.isEmpty()) {
+                conditions.add("(" + String.join(" OR ", choices) + ")");
+            }
         }
+        return String.join(" AND ", conditions);
     }
 
     private static String comparison(IssueListSql sql, JsonNode alt) {

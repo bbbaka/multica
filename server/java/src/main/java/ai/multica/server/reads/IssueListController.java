@@ -25,26 +25,19 @@ class IssueListController {
     private static final String OMITTED = """
             NULL::bigint AS description_revision, NULL::text AS origin_type, NULL::uuid AS origin_id
             """;
-    private static final String PAGE = """
-            SELECT i.id, i.workspace_id, i.title, i.description, i.status, i.priority,
+    static final String COLUMNS = """
+            i.id, i.workspace_id, i.title, i.description, i.status, i.priority,
               i.assignee_type, i.assignee_id, i.creator_type, i.creator_id, i.requester_user_id,
               i.parent_issue_id, i.position, i.start_date, i.due_date, i.created_at, i.updated_at,
               i.last_activity_at, i.number, i.project_id, i.metadata, i.stage, i.properties,
               i.revision, i.duplicate_of_issue_id,
-            """ + OMITTED + " FROM issue i WHERE ";
+            """ + OMITTED;
+    private static final String PAGE = "SELECT " + COLUMNS + " FROM issue i WHERE ";
     private static final String OPEN = openQuery();
-    private static final String BLOCKED = """
+    static final String BLOCKED = """
             issue_has_open_blockers(i.workspace_id, i.id) AND i.status NOT IN ('done','cancelled')
             AND NOT EXISTS (SELECT 1 FROM issue_status s WHERE s.workspace_id = i.workspace_id
                 AND s.key = i.status AND s.category IN ('done','closed'))
-            """;
-    private static final String INVOLVED = """
-            ((i.assignee_type = 'agent' AND i.assignee_id IN (
-                SELECT a.id FROM agent a WHERE a.workspace_id = :workspace_id AND a.owner_id = :involves_user_id))
-              OR (i.assignee_type = 'squad' AND i.assignee_id IN (
-                SELECT s.id FROM squad s JOIN agent a ON a.id = s.leader_id
-                WHERE s.workspace_id = :workspace_id AND a.workspace_id = :workspace_id
-                  AND a.owner_id = :involves_user_id)))
             """;
 
     private final WorkspaceAccess access;
@@ -147,10 +140,7 @@ class IssueListController {
         sql.equal("assignee_id", assignee);
         sql.any("assignee_id", "uuid", assignees);
         sql.any("assignee_type", "text", types);
-        if (author != null) {
-            sql.filters.add("((i.creator_type='member' AND i.creator_id=:author) OR i.requester_user_id=:author)");
-            sql.values.put("author", author);
-        }
+        sql.createdBy(author);
         sql.equal("creator_id", creator);
         sql.equal("project_id", project);
         actorFilters(sql, p, "assignee", p.on("include_no_assignee"));
@@ -171,14 +161,8 @@ class IssueListController {
             sql.filters.add("i.metadata @> " + sql.bind(metadata) + "::jsonb");
         }
         properties.filter(sql);
-        if (dates != null) {
-            sql.filters.add("i." + dates.column() + " >= " + sql.bind(dates.start()));
-            sql.filters.add("i." + dates.column() + " < " + sql.bind(dates.end()));
-        }
-        if (involved != null) {
-            sql.filters.add(INVOLVED);
-            sql.values.put("involves_user_id", involved);
-        }
+        sql.dates(dates);
+        sql.involved(involved);
         String where = sql.where();
         var rows = jdbc.sql(PAGE + where + " ORDER BY " + order + " LIMIT :limit OFFSET :offset")
                 .params(sql.values).param("limit", p.limit(100, 100)).param("offset", p.offset())
@@ -198,7 +182,7 @@ class IssueListController {
                 "issues", projection.items(ctx, rows, true), "total", total));
     }
 
-    private static void actorFilters(IssueListSql sql, IssueListParameters p, String actor, boolean includeEmpty) {
+    static void actorFilters(IssueListSql sql, IssueListParameters p, String actor, boolean includeEmpty) {
         String name = actor + "_filters";
         var choices = new ArrayList<String>();
         for (String part : p.parts(name)) {
@@ -216,7 +200,7 @@ class IssueListController {
         sql.alternatives(choices);
     }
 
-    private static void projectAndLabelFilters(IssueListSql sql, IssueListParameters p) {
+    static void projectAndLabelFilters(IssueListSql sql, IssueListParameters p) {
         var projects = p.ids("project_ids");
         var choices = new ArrayList<String>();
         if (!projects.isEmpty()) {
@@ -233,7 +217,7 @@ class IssueListController {
         }
     }
 
-    private static void quickSearch(IssueListSql sql, String query) {
+    static void quickSearch(IssueListSql sql, String query) {
         var choices = new ArrayList<String>();
         var terms = IssueListParameters.terms(IssueListParameters.lower(query));
         if (!terms.isEmpty()) {

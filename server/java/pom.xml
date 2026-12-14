@@ -79,6 +79,11 @@
                 <directory>src/main/resources</directory>
             </resource>
             <resource>
+                <directory>../internal/service/builtin_agents</directory>
+                <targetPath>builtin_agents</targetPath>
+                <includes><include>mika/INSTRUCTIONS.md</include></includes>
+            </resource>
+            <resource>
                 <directory>../migrations</directory>
                 <targetPath>migrations</targetPath>
                 <includes>
@@ -101,6 +106,8 @@
                     <include>seat_capacity.sql</include>
                     <include>issue.sql</include>
                     <include>issue_label.sql</include>
+                    <include>skill.sql</include>
+                    <include>runtime.sql</include>
                     <include>task_context_receipt.sql</include>
                     <include>task_message.sql</include>
                     <include>member.sql</include>
