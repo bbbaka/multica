@@ -3,13 +3,57 @@ package ai.multica.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import ai.multica.server.ws.ShardedRedisRealtimeRelay;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.data.redis.connection.RedisNode;
 
 class ServerApplicationTest {
+    private final ApplicationContextRunner settings = new ApplicationContextRunner()
+            .withInitializer(context -> {
+                var sources = context.getEnvironment().getPropertySources();
+                sources.remove("systemEnvironment");
+                sources.remove("systemProperties");
+                new ConfigDataApplicationContextInitializer().initialize(context);
+            });
+
+    @Test
+    void comparisonProcessOwnsNoWorkersOrCrossNodeRelayByDefault() {
+        settings.run(context -> {
+            var env = context.getEnvironment();
+            assertThat(env.getProperty("MULTICA_JAVA_WORKERS", Boolean.class)).isFalse();
+            assertThat(env.getProperty("MULTICA_JAVA_DOMAIN_LISTENERS", Boolean.class)).isFalse();
+            assertThat(ShardedRedisRealtimeRelay.fullHub(env)).isFalse();
+            assertThat(env.getProperty("multica.commit")).isEqualTo("unknown");
+        });
+    }
+
+    @Test
+    void primaryOwnsBackgroundWorkAndUsesTheBuildCommit() {
+        settings.withPropertyValues("MULTICA_JAVA_PRIMARY=true", "COMMIT=abc1234").run(context -> {
+            var env = context.getEnvironment();
+            assertThat(env.getProperty("MULTICA_JAVA_WORKERS", Boolean.class)).isTrue();
+            assertThat(env.getProperty("MULTICA_JAVA_DOMAIN_LISTENERS", Boolean.class)).isTrue();
+            assertThat(ShardedRedisRealtimeRelay.fullHub(env)).isTrue();
+            assertThat(env.getProperty("multica.commit")).isEqualTo("abc1234");
+        });
+    }
+
+    @Test
+    void explicitOverridesWinOverThePrimaryRole() {
+        settings.withPropertyValues("MULTICA_JAVA_PRIMARY=true", "MULTICA_JAVA_WORKERS=false",
+                "MULTICA_JAVA_DOMAIN_LISTENERS=false", "MULTICA_JAVA_FULL_REALTIME_HUB=false").run(context -> {
+            var env = context.getEnvironment();
+            assertThat(env.getProperty("MULTICA_JAVA_WORKERS", Boolean.class)).isFalse();
+            assertThat(env.getProperty("MULTICA_JAVA_DOMAIN_LISTENERS", Boolean.class)).isFalse();
+            assertThat(ShardedRedisRealtimeRelay.fullHub(env)).isFalse();
+        });
+    }
+
     private final ServerApplication application = new ServerApplication();
 
     @Test

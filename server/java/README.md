@@ -2,9 +2,24 @@
 
 This is an incremental port of the HTTP server to Java 21 and Spring Boot 3.3.13.
 The default server, its background jobs, the CLI, the daemon and the migration command still run in Go.
-Run the Java process on the same host, from the same checkout and with the same database, time zone and public configuration.
+For side-by-side comparisons, run Java on the same host, from the same checkout and with the same database, time zone and public configuration.
 Use the same PostgreSQL session time zone for both processes. Daily agent activity follows the database session's day boundary.
 Keep its port private. The public configuration advertises capabilities of the combined deployment.
+
+## Running the Java server
+
+Run `make java-server` with JDK 21 and Maven to package the standard jar.
+For a standalone development instance, apply the Go migrations to a disposable database first.
+Choose an environment file with its own database, Redis, secrets, mail and provider settings, then run
+`make ENV_FILE=.env.java api-java-dev` from the repository root. The target uses the same environment
+file selection and API port as `make api-dev` and passes the Git commit to `/health`. Check
+`/readyz` for database and schema readiness. In the absence of a custom file, Make uses the regular
+development configuration. Check the selected database before starting the process.
+
+`api-java-dev` sets `MULTICA_JAVA_PRIMARY=true`. It enables scheduled work, event consumers and the
+full realtime hub. Some jobs operate across all workspaces and send messages to configured providers.
+Stop the Go backend first if the two processes would share these resources. Running the jar directly
+leaves this role off by default. Direct HTTP writes still mutate the configured database in either mode.
 
 ## Build and test
 
@@ -56,7 +71,7 @@ The router comparison below creates fixtures in the test database. Never run it 
   curl --retry 30 --retry-all-errors --retry-delay 1 -fsS "http://127.0.0.1:$MULTICA_TEST_JAVA_PORT/readyz"
   cd server
   go test -race -v -count=1 ./cmd/server -run '^TestJava(Backend|AppsParity|DaemonLiveClient)'
-  go test -race -v -count=1 ./internal/daemon -run '^TestJavaServerWebSocketClient
+  go test -race -v -count=1 ./internal/daemon -run '^TestJavaServerWebSocketClient$'
 )
 ```
 
@@ -155,9 +170,15 @@ When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, the Java keyring unwraps and seals AE
 Skill updates accept `base_revision` and return 409 on a conflict. Reload the skill before retrying.
 Cloud workspace and entitlement checks talk to `MULTICA_CLOUD_URL` with `MULTICA_CLOUD_INTERNAL_TOKEN` when configured.
 
-## Private realtime updates
+## Realtime updates
 
-Events are local by default. To send selected updates to an existing Go WebSocket server, set
+Java accepts authenticated WebSocket connections on `/ws`. With `MULTICA_JAVA_PRIMARY=true` or
+`MULTICA_JAVA_FULL_REALTIME_HUB=true`, the full hub uses `REDIS_URL` to relay workspace, member,
+issue and private transport events across servers. It supports sharded, dual and legacy modes.
+Use sharded mode with Redis Cluster. Without Redis, delivery stays local. Keep shard count, replay
+and retention settings consistent across instances.
+
+For a comparison process with the full hub off, send selected updates to an existing Go WebSocket server with
 `MULTICA_JAVA_REALTIME_RELAY=true` and supply `REDIS_URL`. Both services must use the same Redis database,
 `REALTIME_RELAY_MODE=sharded`, shard count (`REALTIME_RELAY_SHARDS`, default 8), stream length and retention settings.
 The listener rejects an empty Redis URL or a different relay mode on startup. The comparison uses a single shard
@@ -168,9 +189,9 @@ so test markers on the same stream can verify recipient order.
 - The Java publisher validates the actor, recipient and payload, then appends after commit.
   A failed append logs a warning. It does not repeat the write or reverse the database change.
 - Go handles replay, connection membership checks and delivery. Other events, including subscriber changes,
-  new inbox notifications, comment updates, agent changes and project activity, still require the Go write path for live updates.
+  new inbox notifications, comment updates, agent changes and project activity, stay outside this limited relay.
 
-Unset `MULTICA_JAVA_REALTIME_RELAY` to stop publishing from Java.
+Unset `MULTICA_JAVA_REALTIME_RELAY` to disable the comparison relay. The full hub takes precedence when enabled.
 
 ## Delegating authenticated requests
 
@@ -207,10 +228,13 @@ Tomcat rejects TRACE and CONNECT at each of the four MCP aliases. Their eight en
 restrictions. Mapping coverage alone does not demonstrate complete response or side-effect parity.
 
 Keep the Go command as the default writer during comparison. The Java scheduler and per-replica workers
-are enabled by `MULTICA_JAVA_WORKERS=true`. Domain-event consumers use `MULTICA_JAVA_DOMAIN_LISTENERS=true`.
+use `MULTICA_JAVA_WORKERS`. Domain-event consumers use `MULTICA_JAVA_DOMAIN_LISTENERS`. Both settings
+and `MULTICA_JAVA_FULL_REALTIME_HUB` can override the primary role independently with `true` or `false`.
 Use an isolated database when exercising recovery, billing, notifications, cleanup and delivery workers.
 Start the loopback maintenance listener with `MAINTENANCE_PORT` and the metrics listener with `METRICS_ADDR`.
-Neither endpoint is published on the main API socket. Keep both ports private.
+Neither endpoint is published on the main API socket. Keep both ports private. With collaboration
+configured, primary mode defaults to `COLLAB_CALLBACK_ADDR=:8096`. Bind this to the loopback interface
+when the collaboration service runs on the same machine.
 
 For a rollback, stop new requests, drain outstanding Java writes and stop its consumers before enabling
 the corresponding Go workers. Both implementations share the schema and task queues. The Go migration
