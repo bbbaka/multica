@@ -6,6 +6,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import ai.multica.server.auth.SessionTokens;
@@ -24,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -38,6 +41,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
 @EnabledIfEnvironmentVariable(named = "MULTICA_TEST_DATABASE_URL", matches = ".+")
 @SpringBootTest(properties = {
@@ -388,6 +392,105 @@ class WorkspaceLifecycleAndMembersIntegrationTest {
                 "SELECT count(*) FROM workspace_object_purge WHERE workspace_id = ?", Integer.class, wsId)).isOne();
     }
 
+    private record JoinFixture(UUID workspace, UUID invitee, UUID invitation, String code) {}
+
+    private JoinFixture shareInvitation(int maxUses, boolean expiredInvitation) {
+        UUID owner = createUser("owner");
+        UUID invitee = createUser("joining");
+        UUID workspace = UUID.randomUUID();
+        UUID invitation = UUID.randomUUID();
+        String code = "link-" + UUID.randomUUID().toString().substring(0, 12);
+        createdWorkspaces.add(workspace);
+        jdbc.update("INSERT INTO workspace (id, name, slug, issue_prefix) VALUES (?, 'Joining', ?, 'JON')",
+                workspace, "join-" + workspace.toString().substring(0, 8));
+        jdbc.update("INSERT INTO member (workspace_id, user_id, role) VALUES (?, ?, 'owner')", workspace, owner);
+        jdbc.update("""
+                INSERT INTO workspace_invitation
+                    (id, workspace_id, inviter_id, invitee_email, invitee_user_id, role, expires_at)
+                VALUES (?, ?, ?, ?, ?, 'member', ?)
+                """, invitation, workspace, owner, emailOf(invitee), invitee,
+                OffsetDateTime.now(ZoneOffset.UTC).plusDays(expiredInvitation ? -1 : 1));
+        jdbc.update("""
+                INSERT INTO workspace_share_link (workspace_id, code, created_by, role, max_uses)
+                VALUES (?, ?, ?, 'member', ?)
+                """, workspace, code, owner, maxUses);
+        return new JoinFixture(workspace, invitee, invitation, code);
+    }
+
+    private MockHttpServletRequestBuilder join(String code, UUID user) throws Exception {
+        return post("/api/share-links/join")
+                .header("Authorization", "Bearer " + jwt(user))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(Map.of("code", code)));
+    }
+
+    private void assertJoinState(JoinFixture fixture, int uses, String invitationStatus) {
+        assertThat(jdbc.queryForObject("SELECT use_count FROM workspace_share_link WHERE code = ?",
+                Integer.class, fixture.code())).isEqualTo(uses);
+        assertThat(jdbc.queryForObject("SELECT status FROM workspace_invitation WHERE id = ?",
+                String.class, fixture.invitation())).isEqualTo(invitationStatus);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM member WHERE workspace_id = ? AND role <> 'owner'",
+                Integer.class, fixture.workspace())).isEqualTo(uses);
+    }
+
+    @Test
+    void onboardingFailureRollsBackBothWaysToJoinAndTheLinkRemainsReusable() throws Exception {
+        var fixture = shareInvitation(2, false);
+        String fault = "onboarding_fault_" + fixture.invitee().toString().replace("-", "");
+        jdbc.execute("CREATE FUNCTION " + fault + "() RETURNS trigger LANGUAGE plpgsql AS "
+                + "$func$ BEGIN RAISE EXCEPTION 'fixture onboarding failure'; END $func$");
+        try {
+            jdbc.execute("CREATE TRIGGER " + fault + " BEFORE UPDATE OF onboarded_at ON \"user\" "
+                    + "FOR EACH ROW WHEN (OLD.id = '" + fixture.invitee() + "') EXECUTE FUNCTION " + fault + "()");
+            mvc.perform(join(fixture.code(), fixture.invitee()))
+                    .andExpect(status().isInternalServerError())
+                    .andExpect(jsonPath("$.error").value("failed to finalize onboarding"));
+            assertJoinState(fixture, 0, "pending");
+            mvc.perform(post("/api/invitations/" + fixture.invitation() + "/accept")
+                            .header("Authorization", "Bearer " + jwt(fixture.invitee())))
+                    .andExpect(status().isInternalServerError())
+                    .andExpect(jsonPath("$.error").value("failed to mark user onboarded"));
+            assertJoinState(fixture, 0, "pending");
+            assertThat(jdbc.queryForObject("SELECT onboarded_at IS NULL FROM \"user\" WHERE id = ?",
+                    Boolean.class, fixture.invitee())).isTrue();
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS " + fault + " ON \"user\"");
+            jdbc.execute("DROP FUNCTION " + fault + "()");
+        }
+
+        mvc.perform(join(fixture.code(), fixture.invitee())).andExpect(status().isOk());
+        mvc.perform(join(fixture.code(), fixture.invitee())).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("you are already a member of this workspace"));
+        assertJoinState(fixture, 1, "accepted");
+        assertThat(jdbc.queryForObject("SELECT onboarded_at IS NOT NULL FROM \"user\" WHERE id = ?",
+                Boolean.class, fixture.invitee())).isTrue();
+    }
+
+    @Test
+    void linkDoesNotSettleAnExpiredInvitation() throws Exception {
+        var fixture = shareInvitation(1, true);
+        mvc.perform(join(fixture.code(), fixture.invitee())).andExpect(status().isOk());
+        assertJoinState(fixture, 1, "pending");
+    }
+
+    @Test
+    void concurrentJoinersCanOnlyClaimTheLastUseOnce() throws Exception {
+        var fixture = shareInvitation(1, false);
+        var first = join(fixture.code(), fixture.invitee());
+        var second = join(fixture.code(), createUser("other"));
+        var ready = new CyclicBarrier(2);
+        try (var clients = Executors.newVirtualThreadPerTaskExecutor()) {
+            var results = List.of(first, second).stream().map(request -> clients.submit(() -> {
+                ready.await();
+                return mvc.perform(request).andReturn().getResponse().getStatus();
+            })).toList();
+            int firstStatus = results.getFirst().get();
+            int secondStatus = results.getLast().get();
+            assertThat(List.of(firstStatus, secondStatus)).containsExactlyInAnyOrder(200, 404);
+            assertJoinState(fixture, 1, firstStatus == 200 ? "accepted" : "pending");
+        }
+    }
+
     @Test
     void invitationsRoleTransitionsGuestProjectsShareLinksAndProjectDeletion() throws Exception {
         UUID owner = createUser("owner");
@@ -459,6 +562,11 @@ class WorkspaceLifecycleAndMembersIntegrationTest {
                 .andReturn().getResponse().getContentAsByteArray());
         UUID guestMemberId = UUID.fromString(acceptedGuest.get("id").asText());
         assertThat(acceptedGuest.get("role").asText()).isEqualTo("guest");
+        assertThat(acceptedGuest.required("name").asText()).isNotBlank();
+        assertThat(acceptedGuest.required("email").asText()).contains("@");
+        assertThat(acceptedGuest.has("avatar_url")).isTrue();
+        assertThat(jdbc.queryForObject("SELECT onboarded_at IS NOT NULL FROM \"user\" WHERE id=?",
+                Boolean.class, guestInvitee)).isTrue();
         assertThat(jdbc.queryForObject(
                 "SELECT count(*) FROM project_member WHERE workspace_id = ? AND user_id = ?",
                 Integer.class, wsId, guestInvitee)).isEqualTo(2);
@@ -539,7 +647,13 @@ class WorkspaceLifecycleAndMembersIntegrationTest {
                         .content(json.writeValueAsString(Map.of("code", shareCode))))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsByteArray());
-        assertThat(joined.get("role").asText()).isEqualTo("member");
+        assertThat(joined.requiredAt("/member/role").asText()).isEqualTo("member");
+        assertThat(joined.requiredAt("/member/user_id").asText()).isEqualTo(shareJoiner.toString());
+        assertThat(joined.requiredAt("/member/name").asText()).isNotBlank();
+        assertThat(joined.requiredAt("/member/email").asText()).contains("@");
+        assertThat(joined.required("workspace_id").asText()).isEqualTo(wsId.toString());
+        assertThat(joined.required("workspace_slug").asText())
+                .isEqualTo(jdbc.queryForObject("SELECT slug FROM workspace WHERE id=?", String.class, wsId));
         assertThat(jdbc.queryForObject(
                 "SELECT status FROM workspace_invitation WHERE id = ?", String.class, pendingInv))
                 .isEqualTo("accepted");

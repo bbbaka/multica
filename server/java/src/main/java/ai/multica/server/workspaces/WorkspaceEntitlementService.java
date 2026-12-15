@@ -148,6 +148,11 @@ class WorkspaceEntitlementService {
                     .optional();
         }
 
+        OverLimitAttempt admitInTx(boolean reservationConfirmed) {
+            return reserved == reservationConfirmed ? admitInTx()
+                    : new MemberLimitCheck(workspaceId, gate, reservationConfirmed, decision).admitInTx();
+        }
+
         OverLimitAttempt admitInTx() {
             if (!active()) {
                 return null;

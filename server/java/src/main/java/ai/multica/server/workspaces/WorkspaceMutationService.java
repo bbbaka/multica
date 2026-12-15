@@ -5,6 +5,7 @@ import ai.multica.server.account.AvatarUrls;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.cloud.CloudClient;
 import ai.multica.server.cloud.FeatureDecision;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -16,15 +17,15 @@ import ai.multica.server.workspaces.WorkspaceModels.InvitationView;
 import ai.multica.server.workspaces.WorkspaceModels.MemberView;
 import ai.multica.server.workspaces.WorkspaceModels.MemberWithUserView;
 import ai.multica.server.workspaces.WorkspaceModels.WorkspaceView;
+import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import jakarta.servlet.http.HttpServletRequest;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
+import jakarta.servlet.http.HttpServletRequest;
 import java.sql.SQLException;
-import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
@@ -141,17 +142,17 @@ class WorkspaceMutationService {
 
     private record UserBasic(UUID id, String name, String email, String avatarUrl) {}
 
-    private record InvitationRow(
-            UUID id,
-            UUID workspaceId,
-            UUID inviterId,
-            String inviteeEmail,
-            UUID inviteeUserId,
-            String role,
-            List<UUID> projectIds,
-            String status,
-            Instant expiresAt,
-            InvitationView view) {}
+    private record InvitationRow(UUID id, UUID workspaceId, UUID inviterId, String inviteeEmail, UUID inviteeUserId,
+                                 String role, List<UUID> projectIds, String status, Instant expiresAt) {
+        static InvitationRow map(java.sql.ResultSet rs, int row) throws SQLException {
+            var expiresAt = rs.getTimestamp("expires_at");
+            return new InvitationRow(rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
+                    rs.getObject("inviter_id", UUID.class), rs.getString("invitee_email"),
+                    rs.getObject("invitee_user_id", UUID.class), rs.getString("role"),
+                    WorkspaceModels.readUuidArray(rs.getArray("project_ids")), rs.getString("status"),
+                    expiresAt == null ? null : expiresAt.toInstant());
+        }
+    }
 
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
@@ -278,6 +279,7 @@ class WorkspaceMutationService {
             throw HttpFailure.error(500, "failed to create workspace");
         }
 
+        BusinessEvent.WORKSPACE_CREATED.record(events, "manual");
         notifyDaemonsWorkspacesChanged(List.of(userId));
         return created;
     }
@@ -586,6 +588,7 @@ class WorkspaceMutationService {
         }
         entitlements.recordGuestFeatureObservedPostCommit(wsId, "invite", guestFeatureDecision);
         invitationRateLimiter.consumeAll(actorUserId, wsId, email);
+        BusinessEvent.TEAM_INVITE_SENT.record(events);
 
         InvitationView broadcastView = created.withoutProjectIds();
         WorkspaceEvent.publish(
@@ -905,324 +908,203 @@ class WorkspaceMutationService {
     // Route 14: POST /api/invitations/{id}/accept
     // =========================================================================
 
-    MemberView acceptInvitation(UUID userId, UUID invitationId) {
-        InvitationRow inv = loadInvitationRow(invitationId);
-        if (inv == null) {
-            throw HttpFailure.error(404, "invitation not found");
+    record JoinedMember(@JsonUnwrapped MemberView member, String name, String email, String avatarUrl) {}
+    record ShareJoin(JoinedMember member, UUID workspaceId, String workspaceSlug) {}
+    private record Pending(UUID id, String role) {
+        boolean reserved() {
+            return WorkspaceEntitlementService.roleTakesMemberSlot(role);
         }
-        UserBasic user = loadUserBasic(userId);
-        if (user == null) {
-            throw HttpFailure.error(401, "user not found");
-        }
-        boolean matchesUserId = inv.inviteeUserId() != null && inv.inviteeUserId().equals(userId);
-        boolean matchesEmail = user.email() != null
-                && inv.inviteeEmail() != null
-                && user.email().strip().equalsIgnoreCase(inv.inviteeEmail().strip());
-        if (!matchesUserId && !matchesEmail) {
-            throw HttpFailure.error(403, "this invitation belongs to another user");
-        }
+    }
 
-        // Idempotent re-accept when already accepted:
+    JoinedMember acceptInvitation(UUID userId, UUID invitationId) {
+        InvitationRow inv = loadInvitationRow(invitationId);
+        if (inv == null) throw HttpFailure.error(404, "invitation not found");
+        UserBasic user = requireJoiningUser(userId);
+        if (!userId.equals(inv.inviteeUserId()) && !user.email().toLowerCase(Locale.ROOT).equals(inv.inviteeEmail())) {
+            throw HttpFailure.error(403, "invitation does not belong to you");
+        }
+        UUID wsId = inv.workspaceId();
         if ("accepted".equals(inv.status())) {
-            MemberView existingMember = jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
-                    .param("user_id", userId)
-                    .param("workspace_id", inv.workspaceId())
-                    .query((rs, row) -> MemberView.map(rs))
-                    .optional()
-                    .orElse(null);
-            if (existingMember != null) {
-                markUserOnboardedBestEffort(userId);
-                return existingMember;
-            }
+            MemberView existing = findJoiningMember(userId, wsId);
+            if (existing != null) return joinedMember(existing, user);
         }
-        if (!"pending".equals(inv.status())) {
-            throw HttpFailure.error(409, "invitation is no longer pending");
-        }
-        if (inv.expiresAt() != null && Instant.now().isAfter(inv.expiresAt())) {
+        if (!"pending".equals(inv.status())) throw HttpFailure.error(400, "invitation is not pending");
+        if (inv.expiresAt() != null && inv.expiresAt().isBefore(Instant.now())) {
             throw HttpFailure.error(410, "invitation has expired");
         }
 
-        UUID wsId = inv.workspaceId();
-        MemberView alreadyMember = jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
-                .param("user_id", userId)
-                .param("workspace_id", wsId)
-                .query((rs, row) -> MemberView.map(rs))
-                .optional()
-                .orElse(null);
-        if (alreadyMember != null) {
-            transactions.executeWithoutResult(tx -> {
-                boolean transitioned = jdbc.sql(ACCEPT_INVITATION)
-                        .param("id", inv.id())
-                        .query((rs, row) -> true)
-                        .optional()
-                        .isPresent();
-                if (transitioned && WorkspaceEntitlementService.roleTakesMemberSlot(inv.role())) {
-                    entitlements.enqueueSeatReleaseInTx(wsId, inv.id(), inv.id());
-                }
-            });
-            if (WorkspaceEntitlementService.roleTakesMemberSlot(inv.role())) {
-                entitlements.releaseSeatBestEffort(wsId, inv.id());
-            }
-            markUserOnboardedBestEffort(userId);
-            publishInvitationAccepted(wsId, userId, inv.id());
-            return alreadyMember;
-        }
-
-        MemberLimitCheck limitCheck = entitlements.checkMemberLimit(wsId, inv.role(), true);
-        boolean takesSeat = WorkspaceEntitlementService.roleTakesMemberSlot(inv.role())
-                && entitlements.beginInvitationConsume(wsId, inv.id(), userId, inv.expiresAt());
-
-        record AcceptOutcome(MemberView member, boolean createdNew) {}
-        final OverLimitAttempt[] observedHolder = new OverLimitAttempt[1];
-        AcceptOutcome outcome;
+        var limit = entitlements.checkMemberLimit(wsId, inv.role(), true);
+        boolean guest = "guest".equals(inv.role());
+        var guestFeature = guest ? entitlements.requireGuestAdditionAllowed(wsId, userId, "accept_invitation") : null;
+        boolean takesSeat = !guest && entitlements.beginInvitationConsume(wsId, inv.id(), userId, inv.expiresAt());
+        record Accepted(MemberView member, boolean firstOnboarding, OverLimitAttempt observed) {}
+        Accepted accepted;
         try {
-            outcome = transactions.execute(tx -> {
-                limitCheck.lockInTx();
-                InvitationRow lockedInv = loadInvitationRow(inv.id());
-                if (lockedInv == null) {
-                    throw HttpFailure.error(404, "invitation not found");
-                }
-                if ("accepted".equals(lockedInv.status())) {
-                    MemberView concurrent = jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
-                            .param("user_id", userId)
-                            .param("workspace_id", wsId)
-                            .query((rs, row) -> MemberView.map(rs))
-                            .optional()
-                            .orElseThrow(() -> HttpFailure.error(409, "invitation is no longer pending"));
-                    return new AcceptOutcome(concurrent, false);
-                }
-                if (!"pending".equals(lockedInv.status())) {
-                    throw HttpFailure.error(409, "invitation is no longer pending");
-                }
-                if (lockedInv.expiresAt() != null && Instant.now().isAfter(lockedInv.expiresAt())) {
-                    throw HttpFailure.error(410, "invitation has expired");
-                }
-
-                boolean markedAccepted = jdbc.sql(ACCEPT_INVITATION)
-                        .param("id", inv.id())
-                        .query((rs, row) -> true)
-                        .optional()
-                        .isPresent();
-                if (!markedAccepted) {
-                    throw HttpFailure.error(409, "invitation is no longer pending");
-                }
-
-                MemberView racedMember = jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
-                        .param("user_id", userId)
-                        .param("workspace_id", wsId)
-                        .query((rs, row) -> MemberView.map(rs))
-                        .optional()
-                        .orElse(null);
-                if (racedMember != null) {
-                    if (takesSeat) {
-                        entitlements.enqueueSeatReleaseInTx(wsId, inv.id(), inv.id());
+            accepted = transactions.execute(tx -> {
+                limit.lockInTx();
+                var claimed = acceptPending(inv.id(), "failed to accept invitation");
+                if (claimed == null) throw HttpFailure.error(500, "failed to accept invitation");
+                var observed = limit.admitInTx();
+                var member = addJoiningMember(userId, wsId, claimed.role());
+                if (guest && !claimed.projectIds().isEmpty()) {
+                    try {
+                        jdbc.sql(ADD_USER_TO_PROJECTS)
+                                .param("workspace_id", wsId)
+                                .param("user_id", userId)
+                                .param("project_ids", new SqlArrayValue("uuid", claimed.projectIds().toArray()))
+                                .param("added_by", claimed.inviterId(), Types.OTHER)
+                                .query((rs, row) -> true).list();
+                    } catch (DataAccessException error) {
+                        throw HttpFailure.error(500, "failed to create membership");
                     }
-                    return new AcceptOutcome(racedMember, false);
                 }
-
-                observedHolder[0] = limitCheck.admitInTx();
-
-                MemberView createdMember = jdbc.sql(CREATE_MEMBER)
-                        .param("workspace_id", wsId)
-                        .param("user_id", userId)
-                        .param("role", inv.role())
-                        .query((rs, row) -> MemberView.map(rs))
-                        .optional()
-                        .orElseThrow(() -> HttpFailure.error(409, "workspace is no longer accepting members"));
-
-                if ("guest".equals(inv.role()) && !inv.projectIds().isEmpty()) {
-                    jdbc.sql(ADD_USER_TO_PROJECTS)
-                            .param("workspace_id", wsId)
-                            .param("user_id", userId)
-                            .param("project_ids", new SqlArrayValue("uuid", inv.projectIds().toArray()))
-                            .param("added_by", inv.inviterId(), Types.OTHER)
-                            .query((rs, row) -> true)
-                            .list();
-                }
-
-                if (takesSeat) {
-                    entitlements.transitionSeatIntentToConfirmInTx(inv.id(), "consume_invitation", createdMember.id());
-                }
-                return new AcceptOutcome(createdMember, true);
+                boolean first = markOnboarded(userId, "failed to mark user onboarded");
+                if (takesSeat) entitlements.transitionSeatIntentToConfirmInTx(inv.id(), "consume_invitation", member.id());
+                return new Accepted(member, first, observed);
             });
-        } catch (RuntimeException e) {
-            if (takesSeat) {
-                entitlements.releaseSeatBestEffort(wsId, inv.id());
-            }
-            throw e;
+        } catch (RuntimeException error) {
+            if (takesSeat) entitlements.releaseSeatBestEffort(wsId, inv.id());
+            throw error;
         }
-
-        if (observedHolder[0] != null) {
-            entitlements.recordOverLimitAsync(observedHolder[0]);
-        }
-        if (takesSeat) {
-            if (outcome.createdNew()) {
-                entitlements.confirmSeatBestEffort(wsId, inv.id(), outcome.member().id());
-            } else {
-                entitlements.releaseSeatBestEffort(wsId, inv.id());
-            }
-        }
-        markUserOnboardedBestEffort(userId);
-        publishInvitationAccepted(wsId, userId, inv.id());
-        if (outcome.createdNew()) {
-            publishMemberAdded(wsId, userId, outcome.member());
-            notifyDaemonsWorkspacesChanged(List.of(userId));
-        }
-        return outcome.member();
+        entitlements.recordOverLimitAsync(accepted.observed());
+        entitlements.recordGuestFeatureObservedPostCommit(wsId, "accept_invitation", guestFeature);
+        if (takesSeat) entitlements.confirmSeatBestEffort(wsId, inv.id(), accepted.member().id());
+        JoinedMember member = joinedMember(accepted.member(), user);
+        publishJoin(wsId, userId, member, inv.id(), workspaceField(wsId, "name"));
+        BusinessEvent.TEAM_INVITE_ACCEPTED.record(events);
+        if (accepted.firstOnboarding()) BusinessEvent.ONBOARDING_COMPLETED.record(events, "invite_accept");
+        return member;
     }
 
-    // =========================================================================
-    // Route 15: POST /api/share-links/join
-    // =========================================================================
-
-    MemberView joinByShareLink(UUID userId, JoinByShareLinkRequest req) {
+    ShareJoin joinByShareLink(UUID userId, JoinByShareLinkRequest req) {
         String code = req.code() == null ? "" : req.code().strip();
-        if (code.isEmpty()) {
-            throw HttpFailure.error(400, "code is required");
-        }
-
-        record ShareLinkRow(UUID id, UUID workspaceId, String role) {}
-        ShareLinkRow link = jdbc.sql(GET_ACTIVE_SHARE_LINK_BY_CODE)
-                .param("code", code)
-                .query((rs, row) -> new ShareLinkRow(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("workspace_id", UUID.class),
-                        rs.getString("role")))
-                .optional()
+        if (code.isEmpty()) throw HttpFailure.error(400, "code is required");
+        UserBasic user = requireJoiningUser(userId);
+        record Link(UUID id, UUID workspace, String role) {}
+        var link = jdbc.sql(GET_ACTIVE_SHARE_LINK_BY_CODE).param("code", code)
+                .query((rs, row) -> new Link(rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
+                        rs.getString("role"))).optional()
                 .orElseThrow(() -> HttpFailure.error(404, "share link not found or expired"));
-
-        UUID wsId = link.workspaceId();
-        MemberView existing = jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
-                .param("user_id", userId)
-                .param("workspace_id", wsId)
-                .query((rs, row) -> MemberView.map(rs))
-                .optional()
-                .orElse(null);
-        if (existing != null) {
-            return existing;
-        }
-
-        MemberLimitCheck limitCheck = entitlements.checkMemberLimit(wsId, link.role(), false);
+        UUID wsId = link.workspace();
+        if (findJoiningMember(userId, wsId) != null) throw alreadyMember();
+        var pending = pendingInvitation(wsId, user.email());
+        var limit = entitlements.checkMemberLimit(wsId, link.role(), pending != null && pending.reserved());
         UUID seatToken = entitlements.beginShareJoinCapacity(wsId, link.id(), userId);
-
-        UserBasic user = loadUserBasic(userId);
-        String userEmail = user != null && user.email() != null
-                ? user.email().strip().toLowerCase(Locale.ROOT)
-                : "";
-
-        record ShareJoinOutcome(MemberView member, boolean createdNew, UUID settledInvitationId, String settledInvRole) {}
-        final OverLimitAttempt[] observedHolder = new OverLimitAttempt[1];
-        ShareJoinOutcome outcome;
+        record Joined(MemberView member, UUID settled, OverLimitAttempt observed) {}
+        Joined joined;
         try {
-            outcome = transactions.execute(tx -> {
-                limitCheck.lockInTx();
-                MemberView raced = jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
-                        .param("user_id", userId)
-                        .param("workspace_id", wsId)
-                        .query((rs, row) -> MemberView.map(rs))
-                        .optional()
-                        .orElse(null);
-                if (raced != null) {
-                    if (seatToken != null) {
-                        entitlements.enqueueSeatReleaseInTx(wsId, seatToken, seatToken);
-                    }
-                    return new ShareJoinOutcome(raced, false, null, null);
-                }
-
-                observedHolder[0] = limitCheck.admitInTx();
-
-                boolean claimed = jdbc.sql(CLAIM_SHARE_LINK_BY_ID)
-                        .param("id", link.id())
-                        .query((rs, row) -> true)
-                        .optional()
-                        .isPresent();
-                if (!claimed) {
-                    throw HttpFailure.error(404, "share link not found or expired");
-                }
-
-                MemberView createdMember = jdbc.sql(CREATE_MEMBER)
-                        .param("workspace_id", wsId)
-                        .param("user_id", userId)
-                        .param("role", link.role())
-                        .query((rs, row) -> MemberView.map(rs))
-                        .optional()
-                        .orElseThrow(() -> HttpFailure.error(409, "workspace is no longer accepting members"));
-
+            joined = transactions.execute(tx -> {
+                limit.lockInTx();
+                String role = jdbc.sql(CLAIM_SHARE_LINK_BY_ID).param("id", link.id())
+                        .query((rs, row) -> rs.getString("role")).optional()
+                        .orElseThrow(() -> HttpFailure.error(404, "share link not found or expired"));
+                if (findJoiningMember(userId, wsId) != null) throw alreadyMember();
+                // Resolve the reservation again under the admission lock. An expired, revoked or
+                // concurrently accepted invitation must not make an unreserved join appear cheaper.
+                var current = pendingInvitation(wsId, user.email());
+                var settled = current == null ? null : acceptPending(current.id(), "failed to join workspace");
+                var observed = limit.admitInTx(settled != null && WorkspaceEntitlementService.roleTakesMemberSlot(settled.role()));
+                var member = addJoiningMember(userId, wsId, role);
+                markOnboarded(userId, "failed to finalize onboarding");
                 if (seatToken != null) {
-                    entitlements.transitionSeatIntentToConfirmInTx(seatToken, "claim_share_join", createdMember.id());
+                    entitlements.transitionSeatIntentToConfirmInTx(seatToken, "claim_share_join", member.id());
                 }
-
-                UUID settledInvId = null;
-                String settledInvRole = null;
-                if (!userEmail.isEmpty()) {
-                    record PendingInv(UUID id, String role) {}
-                    PendingInv pending = jdbc.sql("""
-                            UPDATE workspace_invitation
-                            SET status = 'accepted', updated_at = now()
-                            WHERE workspace_id = :ws
-                              AND invitee_email = :email
-                              AND status = 'pending'
-                            RETURNING id, role
-                            """)
-                            .param("ws", wsId)
-                            .param("email", userEmail)
-                            .query((rs, row) -> new PendingInv(rs.getObject("id", UUID.class), rs.getString("role")))
-                            .optional()
-                            .orElse(null);
-                    if (pending != null) {
-                        settledInvId = pending.id();
-                        settledInvRole = pending.role();
-                        if (WorkspaceEntitlementService.roleTakesMemberSlot(pending.role())) {
-                            entitlements.enqueueSeatReleaseInTx(wsId, pending.id(), pending.id());
-                        }
-                    }
+                if (settled != null && seatToken != null) {
+                    entitlements.enqueueSeatReleaseInTx(wsId, settled.id(), settled.id());
                 }
-                return new ShareJoinOutcome(createdMember, true, settledInvId, settledInvRole);
+                return new Joined(member, settled == null ? null : settled.id(), observed);
             });
-        } catch (DataAccessException e) {
-            if (isUniqueViolation(e)) {
-                if (seatToken != null) {
-                    entitlements.releaseSeatBestEffort(wsId, seatToken);
-                }
-                return jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
-                        .param("user_id", userId)
-                        .param("workspace_id", wsId)
-                        .query((rs, row) -> MemberView.map(rs))
-                        .single();
-            }
-            if (seatToken != null) {
-                entitlements.releaseSeatBestEffort(wsId, seatToken);
-            }
-            throw e;
-        } catch (RuntimeException e) {
-            if (seatToken != null) {
-                entitlements.releaseSeatBestEffort(wsId, seatToken);
-            }
-            throw e;
+        } catch (RuntimeException error) {
+            if (seatToken != null) entitlements.releaseSeatBestEffort(wsId, seatToken);
+            throw error;
         }
-
-        if (observedHolder[0] != null) {
-            entitlements.recordOverLimitAsync(observedHolder[0]);
-        }
+        entitlements.recordOverLimitAsync(joined.observed());
         if (seatToken != null) {
-            if (outcome.createdNew()) {
-                entitlements.confirmSeatBestEffort(wsId, seatToken, outcome.member().id());
-            } else {
-                entitlements.releaseSeatBestEffort(wsId, seatToken);
-            }
+            entitlements.confirmSeatBestEffort(wsId, seatToken, joined.member().id());
+            if (joined.settled() != null) entitlements.releaseSeatBestEffort(wsId, joined.settled());
         }
-        if (outcome.settledInvitationId() != null) {
-            if (WorkspaceEntitlementService.roleTakesMemberSlot(outcome.settledInvRole())) {
-                entitlements.releaseSeatBestEffort(wsId, outcome.settledInvitationId());
-            }
-            publishInvitationAccepted(wsId, userId, outcome.settledInvitationId());
+        JoinedMember member = joinedMember(joined.member(), user);
+        publishJoin(wsId, userId, member, joined.settled(), null);
+        return new ShareJoin(member, wsId, workspaceField(wsId, "slug"));
+    }
+
+    private Pending pendingInvitation(UUID workspace, String email) {
+        return jdbc.sql(GET_PENDING_INV_BY_EMAIL).param("workspace_id", workspace)
+                .param("invitee_email", email.toLowerCase(Locale.ROOT))
+                .query((rs, row) -> new Pending(rs.getObject("id", UUID.class), rs.getString("role")))
+                .optional().orElse(null);
+    }
+
+    private InvitationRow acceptPending(UUID invitation, String failure) {
+        try {
+            return jdbc.sql(ACCEPT_INVITATION).param("id", invitation)
+                    .query(InvitationRow::map).optional().orElse(null);
+        } catch (DataAccessException error) {
+            throw HttpFailure.error(500, failure);
         }
-        if (outcome.createdNew()) {
-            markUserOnboardedBestEffort(userId);
-            publishMemberAdded(wsId, userId, outcome.member());
-            notifyDaemonsWorkspacesChanged(List.of(userId));
+    }
+
+    private UserBasic requireJoiningUser(UUID userId) {
+        var user = loadUserBasic(userId);
+        if (user == null) throw HttpFailure.error(500, "failed to load user");
+        return user;
+    }
+
+    private MemberView findJoiningMember(UUID user, UUID workspace) {
+        return jdbc.sql(GET_MEMBER_BY_USER_AND_WS).param("user_id", user).param("workspace_id", workspace)
+                .query((rs, row) -> MemberView.map(rs)).optional().orElse(null);
+    }
+
+    private MemberView addJoiningMember(UUID user, UUID workspace, String role) {
+        try {
+            return jdbc.sql(CREATE_MEMBER).param("workspace_id", workspace).param("user_id", user).param("role", role)
+                    .query((rs, row) -> MemberView.map(rs)).optional()
+                    .orElseThrow(() -> HttpFailure.coded(409, "this workspace is being deleted", "workspace_deletion_pending"));
+        } catch (DataAccessException error) {
+            if (isUniqueViolation(error)) throw alreadyMember();
+            throw HttpFailure.error(500, "failed to create membership");
         }
-        return outcome.member();
+    }
+
+    private static HttpFailure alreadyMember() {
+        return HttpFailure.error(409, "you are already a member of this workspace");
+    }
+
+    private JoinedMember joinedMember(MemberView member, UserBasic user) {
+        return new JoinedMember(member, user.name(), user.email(), avatars.resolve(user.avatarUrl()));
+    }
+
+    private String workspaceField(UUID workspace, String field) {
+        try {
+            return jdbc.sql(GET_WORKSPACE).param("id", workspace).query((rs, row) -> rs.getString(field))
+                    .optional().orElse("");
+        } catch (DataAccessException unavailable) {
+            return "";
+        }
+    }
+
+    private boolean markOnboarded(UUID userId, String error) {
+        try {
+            return jdbc.sql("""
+                    WITH prior AS (SELECT id, onboarded_at FROM "user" WHERE id=? FOR UPDATE)
+                    UPDATE "user" u SET onboarded_at=COALESCE(u.onboarded_at,now()), updated_at=now()
+                      FROM prior WHERE u.id=prior.id RETURNING prior.onboarded_at IS NULL
+                    """).param(userId).query(Boolean.class).single();
+        } catch (DataAccessException unavailable) {
+            throw HttpFailure.error(500, error);
+        }
+    }
+
+    private void publishJoin(UUID workspace, UUID user, JoinedMember member, UUID invitation, String name) {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("member", member);
+        if (name != null && !name.isEmpty()) payload.put("workspace_name", name);
+        WorkspaceEvent.publish(events, new WorkspaceEvent("member:added", workspace, "member", user, payload, null));
+        if (invitation != null) {
+            WorkspaceEvent.publish(events, new WorkspaceEvent("invitation:accepted", workspace, "member", user,
+                    Map.of("invitation_id", invitation.toString(), "member", member), null));
+        }
+        notifyDaemonsWorkspacesChanged(List.of(user));
     }
 
     // =========================================================================
@@ -1368,22 +1250,6 @@ class WorkspaceMutationService {
                 new WorkspaceEvent("member:updated", wsId, "member", actorUserId, Map.of("member", payloadMember), null));
     }
 
-    private void publishMemberAdded(UUID wsId, UUID actorUserId, MemberView added) {
-        MemberWithUserView rich = loadMemberWithUser(wsId, added.id());
-        Object payloadMember = rich != null ? rich : added;
-        WorkspaceEvent.publish(
-                events,
-                new WorkspaceEvent("member:added", wsId, "member", actorUserId, Map.of("member", payloadMember), null));
-    }
-
-    private void publishInvitationAccepted(UUID wsId, UUID userId, UUID invitationId) {
-        Map<String, Object> payload = Map.of(
-                "invitation_id", invitationId.toString(),
-                "workspace_id", wsId.toString(),
-                "user_id", userId.toString());
-        WorkspaceEvent.publish(events, new WorkspaceEvent("invitation:accepted", wsId, "member", userId, payload, null));
-    }
-
     private MemberWithUserView loadMemberWithUser(UUID workspaceId, UUID memberId) {
         List<UUID> guestProjects = jdbc.sql("""
                 SELECT pm.project_id FROM project_member pm
@@ -1409,26 +1275,8 @@ class WorkspaceMutationService {
     }
 
     private InvitationRow loadInvitationRow(UUID invitationId) {
-        return jdbc.sql(GET_INVITATION)
-                .param("id", invitationId)
-                .query((rs, row) -> {
-                    Timestamp exp = rs.getTimestamp("expires_at");
-                    List<UUID> projects = WorkspaceModels.readUuidArray(rs.getArray("project_ids"));
-                    InvitationView view = InvitationView.map(rs, null, null, null, true);
-                    return new InvitationRow(
-                            rs.getObject("id", UUID.class),
-                            rs.getObject("workspace_id", UUID.class),
-                            rs.getObject("inviter_id", UUID.class),
-                            rs.getString("invitee_email"),
-                            rs.getObject("invitee_user_id", UUID.class),
-                            rs.getString("role"),
-                            projects,
-                            rs.getString("status"),
-                            exp == null ? null : exp.toInstant(),
-                            view);
-                })
-                .optional()
-                .orElse(null);
+        return jdbc.sql(GET_INVITATION).param("id", invitationId)
+                .query(InvitationRow::map).optional().orElse(null);
     }
 
     private UserBasic loadUserBasic(UUID userId) {
@@ -1459,22 +1307,6 @@ class WorkspaceMutationService {
                         rs.getString("avatar_url")))
                 .optional()
                 .orElse(null);
-    }
-
-    private void markUserOnboardedBestEffort(UUID userId) {
-        try {
-            jdbc.sql("""
-                    UPDATE "user"
-                    SET onboarded_at = COALESCE(onboarded_at, now()),
-                        onboarding_completed_via = COALESCE(onboarding_completed_via, 'invite'),
-                        updated_at = now()
-                    WHERE id = :id
-                    """)
-                    .param("id", userId)
-                    .update();
-        } catch (DataAccessException ignored) {
-            // Non-critical post-join onboarding stamp.
-        }
     }
 
     private void notifyDaemonsWorkspacesChanged(List<UUID> userIds) {
