@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import static ai.multica.server.reads.AgentStatsController.error;
 
 import ai.multica.server.auth.TaskActor;
@@ -22,14 +24,16 @@ class AgentStatsTasks {
     private static final String SNAPSHOT = AGENT.statement("ListWorkspaceAgentTaskSnapshot", "workspace");
     private static final String HISTORY = AGENT.statement("ListAgentTasks");
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final AgentStatsPrivacy privacy;
     private final TaskResponses responses;
     private final IssueTaskSupplements supplements;
     private final IssueTaskHistory usage;
 
-    AgentStatsTasks(JdbcClient jdbc, AgentStatsPrivacy privacy, TaskResponses responses,
+    AgentStatsTasks(JdbcClient jdbc, DatabaseReads databaseReads, AgentStatsPrivacy privacy, TaskResponses responses,
                     IssueTaskSupplements supplements, IssueTaskHistory usage) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.privacy = privacy;
         this.responses = responses;
         this.supplements = supplements;
@@ -79,10 +83,13 @@ class AgentStatsTasks {
         List<Run> rows;
         String next = null;
         try {
-            rows = jdbc.sql(HISTORY).param("agent_id", agent).param("page_limit", limit + 1)
-                    .param("before_created_at", cursor == null ? "infinity" : cursor.createdAt())
-                    .param("before_id", cursor == null ? agent : cursor.issueId())
-                    .query((rs, i) -> privacy.read(ctx, rs)).list();
+            int pageSize = limit + 1;
+            Cursor beforeTask = cursor;
+            rows = databaseReads.read(Business.AGENT_TASKS, db -> db.sql(HISTORY)
+                    .param("agent_id", agent).param("page_limit", pageSize)
+                    .param("before_created_at", beforeTask == null ? "infinity" : beforeTask.createdAt())
+                    .param("before_id", beforeTask == null ? agent : beforeTask.issueId())
+                    .query((rs, i) -> privacy.read(ctx, rs)).list());
             if (rows.size() > limit) {
                 rows = rows.subList(0, limit);
                 var last = rows.getLast();

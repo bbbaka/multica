@@ -1,5 +1,7 @@
 package ai.multica.server.daemon;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.daemon.DaemonAccessService.DaemonPrincipal;
 import ai.multica.server.daemon.DaemonModels.DaemonApiException;
 import ai.multica.server.daemon.DaemonModels.HeartbeatResponse;
@@ -119,6 +121,7 @@ public class DaemonLifecycleAndWorkspaceService {
             AGENT_SQL.statement("ListTaskGCStatuses");
 
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final TransactionTemplate requiresNewTx;
     private final ApplicationEventPublisher events;
     private final DaemonAccessService access;
@@ -129,7 +132,7 @@ public class DaemonLifecycleAndWorkspaceService {
     private final String extraGitCaCerts;
 
     public DaemonLifecycleAndWorkspaceService(
-            JdbcClient jdbc,
+            JdbcClient jdbc, DatabaseReads databaseReads,
             PlatformTransactionManager txManager,
             ApplicationEventPublisher events,
             DaemonAccessService access,
@@ -139,6 +142,7 @@ public class DaemonLifecycleAndWorkspaceService {
             ObjectMapper json,
             Environment env) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         TransactionTemplate tx = new TransactionTemplate(txManager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.requiresNewTx = tx;
@@ -607,7 +611,7 @@ public class DaemonLifecycleAndWorkspaceService {
         List<DaemonWorkspaceItem> items;
         if (principal.userId() != null) {
             record Row(UUID id, String name, Timestamp updatedAt, String profilesVersion, String role) {}
-            List<Row> rows = jdbc.sql("""
+            List<Row> rows = databaseReads.read(Business.DAEMON_WORKSPACES, db -> db.sql("""
                     SELECT w.id, w.name, w.updated_at, m.role,
                            COALESCE((
                                SELECT md5(COALESCE(string_agg(p.id::text || '@' || extract(epoch FROM p.updated_at)::text, ',' ORDER BY p.id), ''))
@@ -627,7 +631,7 @@ public class DaemonLifecycleAndWorkspaceService {
                             rs.getTimestamp("updated_at"),
                             rs.getString("runtime_profiles_version"),
                             rs.getString("role")))
-                    .list();
+                    .list());
             items = new ArrayList<>(rows.size());
             for (Row row : rows) {
                 if (principal.patBoundWorkspaceId() != null && !principal.patBoundWorkspaceId().equals(row.id())) {
@@ -644,14 +648,14 @@ public class DaemonLifecycleAndWorkspaceService {
                 throw new DaemonApiException(401, "daemon workspace identity required");
             }
             access.requireDaemonWorkspaceAccess(principal, principal.daemonWorkspaceId());
-            DaemonWorkspaceItem single = jdbc.sql(GET_DAEMON_WORKSPACE)
+            DaemonWorkspaceItem single = databaseReads.read(Business.DAEMON_WORKSPACES, db -> db.sql(GET_DAEMON_WORKSPACE)
                     .param("id", principal.daemonWorkspaceId())
                     .query((rs, i) -> new DaemonWorkspaceItem(
                             rs.getObject("id", UUID.class).toString(),
                             Objects.toString(rs.getString("name"), ""),
                             computeConfigVersion(rs.getTimestamp("updated_at")),
                             Objects.toString(rs.getString("runtime_profiles_version"), "")))
-                    .optional()
+                    .optional())
                     .orElseThrow(() -> new DaemonApiException(404, "workspace not found"));
             items = List.of(single);
         }

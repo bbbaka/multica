@@ -1,5 +1,7 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.channels.GitHubSnapshotClient.Snapshot;
 import ai.multica.server.channels.GitHubSnapshotRefresh.Address;
 import ai.multica.server.reads.SqlcQueries;
@@ -41,14 +43,16 @@ final class GitHubSnapshotWorker {
     private final GitHubSnapshotRefresh queue;
     private final GitHubSnapshotClient github;
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final TransactionTemplate transactions;
     private final ApplicationEventPublisher events;
 
-    GitHubSnapshotWorker(GitHubSnapshotRefresh queue, Environment env, JdbcClient jdbc,
+    GitHubSnapshotWorker(GitHubSnapshotRefresh queue, Environment env, JdbcClient jdbc, DatabaseReads databaseReads,
             TransactionTemplate transactions, ApplicationEventPublisher events) {
         this.queue = queue;
         this.github = new GitHubSnapshotClient(env);
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.transactions = transactions;
         this.events = events;
     }
@@ -81,9 +85,10 @@ final class GitHubSnapshotWorker {
             Thread.sleep(ThreadLocalRandom.current().nextInt(250));
             Snapshot snapshot = github.fetch(address);
             record Candidate(UUID id, UUID workspace, boolean open) {}
-            var rows = jdbc.sql(ROWS).params(address.params()).query((rs, index) -> new Candidate(
-                    rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
-                    Set.of("open", "draft").contains(rs.getString("state")))).list();
+            var rows = databaseReads.read(Business.GITHUB_PR_REFRESH, db ->
+                    db.sql(ROWS).params(address.params()).query((rs, index) -> new Candidate(
+                            rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class),
+                            Set.of("open", "draft").contains(rs.getString("state")))).list());
             boolean applied = false, openApplied = false, openMismatch = false;
             for (Candidate row : rows) {
                 try {

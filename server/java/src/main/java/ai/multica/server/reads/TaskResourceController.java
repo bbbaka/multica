@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.auth.TaskPermission;
@@ -61,14 +63,16 @@ class TaskResourceController {
     private final AgentStatsPrivacy privacy;
     private final IssueTaskHistory history;
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final ObjectMapper json;
 
     TaskResourceController(WorkspaceAccess access, AgentStatsPrivacy privacy, IssueTaskHistory history,
-                           JdbcClient jdbc, ObjectMapper json) {
+                           JdbcClient jdbc, DatabaseReads databaseReads, ObjectMapper json) {
         this.access = access;
         this.privacy = privacy;
         this.history = history;
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.json = json;
     }
 
@@ -106,17 +110,21 @@ class TaskResourceController {
     ResponseEntity<?> messages(HttpServletRequest request, @PathVariable String taskId) {
         return read(request, taskId, "failed to list task messages", (ctx, task) -> {
             String since = request.getParameter("since");
-            var query = jdbc.sql(FULL);
+            Integer seq = null;
             if (since != null && !since.isEmpty()) {
                 try {
-                    query = jdbc.sql(SINCE).param("seq", (int) Long.parseLong(since));
+                    seq = (int) Long.parseLong(since);
                 } catch (NumberFormatException e) {
                     return error(400, "invalid since parameter");
                 }
             }
             boolean details = allowsDetails(task.agent(), TaskActor.from(request) == null ? ctx.userId() : null);
-            return ResponseEntity.ok(query.param("task", task.id())
-                    .query((rs, i) -> message(rs, taskId, task.issue(), details)).list());
+            org.springframework.jdbc.core.RowMapper<ObjectNode> mapper =
+                    (rs, i) -> message(rs, taskId, task.issue(), details);
+            var rows = seq == null
+                    ? databaseReads.read(Business.TASK_MESSAGES, db -> db.sql(FULL).param("task", task.id()).query(mapper).list())
+                    : jdbc.sql(SINCE).param("seq", seq).param("task", task.id()).query(mapper).list();
+            return ResponseEntity.ok(rows);
         });
     }
 

@@ -1,5 +1,6 @@
 package ai.multica.server.ops;
 
+import ai.multica.server.DatabaseReads;
 import ai.multica.server.channels.media.ChannelMediaReconciler;
 import ai.multica.server.ws.RealtimeMetrics;
 import com.sun.net.httpserver.HttpExchange;
@@ -26,7 +27,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.ToIntFunction;
-import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -45,7 +45,7 @@ class MetricsListener {
     private final InetSocketAddress address;
 
     MetricsListener(@Value("${METRICS_ADDR:}") String address, @Value("${VERSION:dev}") String version,
-            @Value("${COMMIT:unknown}") String commit, DataSource source, RealtimeMetrics realtime,
+            @Value("${COMMIT:unknown}") String commit, DatabaseReads reads, RealtimeMetrics realtime,
             ChannelMediaReconciler media) {
         this.address = IsolatedServer.parseAddress(address);
         if (this.address == null) return;
@@ -56,12 +56,16 @@ class MetricsListener {
         Info.builder().name("multica_build").help("Build information for the Multica server binary.")
                 .labelNames("version", "commit").register(registry)
                 .setLabelValues(version.isBlank() ? "dev" : version, commit.isBlank() ? "unknown" : commit);
-        if (source instanceof HikariDataSource pool) {
-            poolMetric(pool, "acquired_conns", HikariPoolMXBean::getActiveConnections);
-            poolMetric(pool, "idle_conns", HikariPoolMXBean::getIdleConnections);
-            poolMetric(pool, "total_conns", HikariPoolMXBean::getTotalConnections);
-            poolMetric(pool, "max_conns", ignored -> pool.getMaximumPoolSize());
-        }
+        poolMetric(reads, "acquired_conns", active(HikariPoolMXBean::getActiveConnections));
+        poolMetric(reads, "idle_conns", active(HikariPoolMXBean::getIdleConnections));
+        poolMetric(reads, "total_conns", active(HikariPoolMXBean::getTotalConnections));
+        poolMetric(reads, "max_conns", HikariDataSource::getMaximumPoolSize);
+        CounterWithCallback.builder().name("multica_db_read_routes_total")
+                .help("Routing decisions including replica selection and primary retry.")
+                .labelNames("business", "role", "reason")
+                .callback(callback -> reads.routes().forEach((route, count) ->
+                        callback.call(count, route.business(), route.role(), route.reason())))
+                .register(registry);
         for (String key : media.counters().keySet()) {
             CounterWithCallback.builder().name("multica_channel_media_reconciler_" + key + "_total")
                     .help("Channel media reconciliation " + key + ".")
@@ -82,13 +86,18 @@ class MetricsListener {
         }
     }
 
-    private void poolMetric(HikariDataSource source, String name, ToIntFunction<HikariPoolMXBean> measure) {
+    private static ToIntFunction<HikariDataSource> active(ToIntFunction<HikariPoolMXBean> measure) {
+        return source -> {
+            var stats = source.getHikariPoolMXBean();
+            return stats == null ? 0 : measure.applyAsInt(stats);
+        };
+    }
+
+    private void poolMetric(DatabaseReads reads, String name, ToIntFunction<HikariDataSource> measure) {
         GaugeWithCallback.builder().name("multica_db_pool_" + name).help("Database pool " + name + ".")
-                .labelNames("role").callback(callback -> {
-                    var pool = source.getHikariPoolMXBean();
-                    if (pool != null) callback.call(measure.applyAsInt(pool), "primary");
-                    else if (name.equals("max_conns")) callback.call(source.getMaximumPoolSize(), "primary");
-                }).register(registry);
+                .labelNames("role").callback(callback -> reads.pools().forEach((role, source) -> {
+                    callback.call(measure.applyAsInt(source), role);
+                })).register(registry);
     }
 
     @Bean

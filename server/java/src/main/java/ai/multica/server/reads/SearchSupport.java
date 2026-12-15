@@ -33,23 +33,26 @@ class SearchSupport {
     }
 
     <T> List<T> list(HttpServletRequest request, String query, JdbcClient.StatementSpec statement, RowMapper<T> mapper) {
+        return transaction.execute(status -> inTransaction(jdbc, request, query, statement, mapper));
+    }
+
+    <T> List<T> inTransaction(JdbcClient db, HttpServletRequest request, String query,
+                              JdbcClient.StatementSpec statement, RowMapper<T> mapper) {
         String raw = ProjectQuery.lower(query);
         String phrase = escape(raw);
         String[] words = terms(raw);
         String[] patterns = Arrays.stream(words).map(term -> "%" + escape(term) + "%").toArray(String[]::new);
         long size = number(request.getParameter("limit"), 20);
-        return transaction.execute(status -> {
-            jdbc.sql("SET LOCAL statement_timeout = 8000").update();
-            if (memory > 0) {
-                jdbc.sql("SET LOCAL work_mem = '" + memory + "MB'").update();
-            }
-            return statement.param("raw", raw).param("anchor", words.length > 1 ? words[0] : raw)
-                    .param("phrase", phrase).param("prefix", phrase + "%").param("contains", "%" + phrase + "%")
-                    .param("multiple", words.length > 1).param("terms", new SqlArrayValue("text", (Object[]) patterns))
-                    .param("limit", size <= 0 ? 20 : Math.min(50, size))
-                    .param("offset", Math.max(0, number(request.getParameter("offset"), 0)))
-                    .query(mapper).list();
-        });
+        db.sql("SET LOCAL statement_timeout = 8000").update();
+        if (memory > 0) {
+            db.sql("SET LOCAL work_mem = '" + memory + "MB'").update();
+        }
+        return statement.param("raw", raw).param("anchor", words.length > 1 ? words[0] : raw)
+                .param("phrase", phrase).param("prefix", phrase + "%").param("contains", "%" + phrase + "%")
+                .param("multiple", words.length > 1).param("terms", new SqlArrayValue("text", (Object[]) patterns))
+                .param("limit", size <= 0 ? 20 : Math.min(50, size))
+                .param("offset", Math.max(0, number(request.getParameter("offset"), 0)))
+                .query(mapper).list();
     }
 
     static ResponseEntity<?> failure(NestedRuntimeException e, String resource) {

@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.auth.TaskPermission;
 import ai.multica.server.reads.IssueListParameters.Failure;
 import ai.multica.server.reads.IssueTableAccess.Input;
@@ -30,10 +32,12 @@ class IssueTableFacets {
             "assignee", "assignees", "creator", "creators", "project", "project_ids", "label", "label_ids");
     private final IssueTableAccess access;
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
 
-    IssueTableFacets(IssueTableAccess access, JdbcClient jdbc) {
+    IssueTableFacets(IssueTableAccess access, JdbcClient jdbc, DatabaseReads databaseReads) {
         this.access = access;
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
     }
 
     private record Value(String key, long count) {}
@@ -54,11 +58,12 @@ class IssueTableFacets {
             if (count < 1 || count > 32) {
                 throw new Failure("facets must contain between 1 and 32 entries");
             }
-            return access.snapshot("failed to list table facets", () -> page(input));
+            return IssueTableAccess.check("failed to list table facets", () ->
+                    databaseReads.snapshot(Business.ISSUE_TABLE_FACETS, 8, db -> page(db, input)));
         });
     }
 
-    private Response page(Input input) {
+    private Response page(JdbcClient db, Input input) {
         var query = input.body().path("query");
         var base = IssueTableFilters.compile(input.ctx(), input.task(), query);
         var facets = new LinkedHashMap<String, Facet>();
@@ -75,21 +80,21 @@ class IssueTableFacets {
             if (facet.batchable(query.path("filters"))) {
                 batch.add(facet);
             } else {
-                individual(input, query, facet);
+                individual(db, input, query, facet);
             }
         }
         boolean include = input.body().path("include_total").asBoolean(true);
         long total = 0;
         if (!batch.isEmpty()) {
-            total = grouped(base, batch, facets, include);
+            total = grouped(db, base, batch, facets, include);
         } else if (include) {
-            total = jdbc.sql("SELECT COUNT(*) FROM issue i WHERE " + base.where()).params(base.values).query(Long.class).single();
+            total = db.sql("SELECT COUNT(*) FROM issue i WHERE " + base.where()).params(base.values).query(Long.class).single();
         }
         facets.values().forEach(f -> f.values().sort(Comparator.comparing(Value::key)));
         return new Response(IssueTableInput.fingerprint(input.ctx().workspaceId(), query), total, List.copyOf(facets.values()));
     }
 
-    private long grouped(IssueListSql sql, List<Facet> batch, Map<String, Facet> facets, boolean includeTotal) {
+    private static long grouped(JdbcClient db, IssueListSql sql, List<Facet> batch, Map<String, Facet> facets, boolean includeTotal) {
         var identity = new StringBuilder("CASE ");
         var key = new StringBuilder("CASE ");
         var groups = new ArrayList<String>();
@@ -105,7 +110,7 @@ class IssueTableFacets {
         }
         String query = "SELECT " + identity + " ELSE '__total__' END, " + key + " ELSE '' END, COUNT(*) "
                 + "FROM issue i WHERE " + sql.where() + " GROUP BY GROUPING SETS (" + String.join(", ", groups) + ")";
-        return jdbc.sql(query).params(sql.values).query(rs -> {
+        return db.sql(query).params(sql.values).query(rs -> {
             long total = 0;
             while (rs.next()) {
                 String kind = rs.getString(1);
@@ -138,7 +143,7 @@ class IssueTableFacets {
         return copy;
     }
 
-    private void individual(Input input, JsonNode query, Facet facet) {
+    private void individual(JdbcClient db, Input input, JsonNode query, Facet facet) {
         var sql = IssueTableFilters.compile(input.ctx(), input.task(), without(query, facet));
         String statement = switch (facet.kind()) {
             case "status", "priority", "assignee", "creator", "project" ->
@@ -157,7 +162,7 @@ class IssueTableFacets {
             case "property" -> property(input.ctx(), facet.propertyId(), sql);
             default -> throw new Failure("invalid facets.kind");
         };
-        facet.values().addAll(jdbc.sql(statement).params(sql.values).query((rs, n) -> new Value(rs.getString(1), rs.getLong(2))).list());
+        facet.values().addAll(db.sql(statement).params(sql.values).query((rs, n) -> new Value(rs.getString(1), rs.getLong(2))).list());
     }
 
     private static IssueTableInput.Rejected unsupported(String code, String message) {

@@ -81,7 +81,21 @@ They receive no traffic from Go automatically.
 | GET | `/oauth/authorize` redirects to the configured web app |
 | POST, OPTIONS | `/oauth/register`, `/oauth/token`, `/oauth/revoke` |
 
-`DATABASE_URL` accepts a PostgreSQL URI with a host. Use `REDIS_URL` for shared public rate limits.
+`DATABASE_URL` accepts a PostgreSQL URI with a host. The active server defaults to 25 maximum and
+five minimum connections. A comparison process keeps zero idle connections by default.
+Set `DATABASE_MAX_CONNS` and `DATABASE_MIN_CONNS` or use the Go pool options in the URL.
+
+Set `DATABASE_REPLICA_URL` to enable the same eventual reads as Go. The replica pool defaults to
+10 maximum and zero minimum connections, configurable with `DATABASE_REPLICA_MAX_CONNS` and
+`DATABASE_REPLICA_MIN_CONNS`. Connections must be read-only. Set `target_session_attrs=standby`
+in the URL to require recovery mode. Authorization, writes, existing transactions and incremental
+message and comment reads stay on the primary. A recovery conflict retries once on the primary.
+Connectivity failures also suspend replica traffic for two seconds before one trial request.
+Use `multica_db_read_routes_total` and `multica_db_pool_*` on the metrics listener to check routing.
+The replica integration test uses two isolated schemas by default. Set
+`MULTICA_TEST_REPLICA_DATABASE_URL` to another migrated, writable test database to split the fixtures.
+
+Use `REDIS_URL` for shared public rate limits.
 The Redis client accepts `redis://` and `rediss://` with a database path or a `db` query parameter.
 For a cluster set `REDIS_CLUSTER_MODE=true` and use database zero. Separate seed addresses with commas.
 Unix sockets and other Redis query options are unsupported. Unset `REDIS_URL` for single-node operation.

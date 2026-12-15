@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskPermission;
 import ai.multica.server.reads.IssueListParameters.Failure;
@@ -42,14 +44,16 @@ class IssueListController {
 
     private final WorkspaceAccess access;
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final IssueDetails issues;
     private final IssueDetailsProjection projection;
     private final IssueListCatalog catalog;
 
-    IssueListController(WorkspaceAccess access, JdbcClient jdbc, IssueDetails issues, IssueDetailsProjection projection,
-                        IssueListCatalog catalog) {
+    IssueListController(WorkspaceAccess access, JdbcClient jdbc, DatabaseReads databaseReads, IssueDetails issues,
+                        IssueDetailsProjection projection, IssueListCatalog catalog) {
         this.access = access;
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.issues = issues;
         this.projection = projection;
         this.catalog = catalog;
@@ -164,22 +168,27 @@ class IssueListController {
         sql.dates(dates);
         sql.involved(involved);
         String where = sql.where();
-        var rows = jdbc.sql(PAGE + where + " ORDER BY " + order + " LIMIT :limit OFFSET :offset")
-                .params(sql.values).param("limit", p.limit(100, 100)).param("offset", p.offset())
-                .query(issues::row).list();
-        long total;
-        try {
-            // Named parameters keep sort-only operands out of the generated count statement.
-            total = jdbc.sql("SELECT COUNT(*) FROM issue i WHERE " + where).params(sql.values).query(Long.class).single();
-        } catch (DataAccessException e) {
-            throw new Failure(500, "failed to count issues");
-        }
-        return result(ctx, p, rows, total);
+        record Page(List<IssueDetails.Row> rows, long total) {}
+        var page = databaseReads.read(Business.ISSUE_LIST, db -> {
+            var rows = db.sql(PAGE + where + " ORDER BY " + order + " LIMIT :limit OFFSET :offset")
+                    .params(sql.values).param("limit", p.limit(100, 100)).param("offset", p.offset())
+                    .query(issues::row).list();
+            try {
+                long total = db.sql("SELECT COUNT(*) FROM issue i WHERE " + where).params(sql.values)
+                        .query(Long.class).single();
+                return new Page(rows, total);
+            } catch (DataAccessException e) {
+                var error = new Failure(500, "failed to count issues");
+                error.initCause(e);
+                throw error;
+            }
+        });
+        return result(ctx, p, page.rows(), page.total());
     }
 
     private ResponseEntity<?> result(ReadContext ctx, IssueListParameters p, List<IssueDetails.Row> rows, long total) {
         return ResponseEntity.ok(Map.of("created_by_user_id", p.get("created_by_user_id"),
-                "issues", projection.items(ctx, rows, true), "total", total));
+                "issues", projection.listItems(ctx, rows, true), "total", total));
     }
 
     static void actorFilters(IssueListSql sql, IssueListParameters p, String actor, boolean includeEmpty) {

@@ -1,5 +1,7 @@
 package ai.multica.server.events;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.workers.CronJob;
 import ai.multica.server.workers.CronJob.Policy;
@@ -33,18 +35,18 @@ class NotificationJobs {
     }
 
     @Bean
-    CronJob issueNotifications(JdbcClient jdbc, ObjectProvider<DomainEventListeners> handlers,
+    CronJob issueNotifications(JdbcClient jdbc, DatabaseReads reads, ObjectProvider<DomainEventListeners> handlers,
             PlatformTransactionManager transactions, ApplicationEventPublisher events, ObjectMapper mapper) {
         return CronJob.global("issue_notify_sweep", Duration.ofMinutes(5), Duration.ZERO,
                 Policy.seconds(60, 120, 20), run -> {
                     var listener = handlers.getIfAvailable(() -> new DomainEventListeners(jdbc, transactions, events, mapper));
-                    return Result.rows(sweep(jdbc, listener));
+                    return Result.rows(sweep(jdbc, reads, listener));
                 });
     }
 
     private record Pending(UUID workspace, UUID issue, Timestamp since) {}
 
-    private static long sweep(JdbcClient jdbc, DomainEventListeners listener) throws InterruptedException {
+    private static long sweep(JdbcClient jdbc, DatabaseReads reads, DomainEventListeners listener) throws InterruptedException {
         var cutoff = jdbc.sql("SELECT now() - interval '60 minutes'").query(Timestamp.class).single();
         Pending after = null;
         long count = 0;
@@ -57,7 +59,11 @@ class NotificationJobs {
             for (var row : batch) {
                 if (Thread.interrupted()) throw new InterruptedException();
                 try {
-                    if (listener.settlePending(row.workspace(), row.issue(), !row.since().after(cutoff))) count++;
+                    boolean overdue = !row.since().after(cutoff);
+                    // Replica lag can defer a notification. Only a primary recheck can release it.
+                    if (!overdue && reads.read(Business.ISSUE_NOTIFY_SWEEP,
+                            db -> DomainEventListeners.issueHasActiveWork(db, row.issue(), null))) continue;
+                    if (listener.settlePending(row.workspace(), row.issue(), overdue)) count++;
                 } catch (DataAccessException e) {
                     LOG.warn("Cannot settle pending notification for issue {} ({})", row.issue(), e.getClass().getSimpleName());
                 }

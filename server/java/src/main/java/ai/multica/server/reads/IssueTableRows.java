@@ -52,7 +52,7 @@ class IssueTableRows {
     Response query(Input input) {
         Page page = access.snapshot("failed to list table rows", () -> select(input));
         // Optional enrichment happens after closing the page snapshot, as in the Go handler.
-        var items = projection.items(input.ctx(), page.hits().stream().map(Hit::issue).toList(), true);
+        var items = projection.listItems(input.ctx(), page.hits().stream().map(Hit::issue).toList(), true);
         var rows = new ArrayList<Row>();
         for (int i = 0; i < items.size(); i++) {
             rows.add(new Row(items.get(i), page.hits().get(i).children()));

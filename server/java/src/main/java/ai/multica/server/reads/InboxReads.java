@@ -61,17 +61,20 @@ class InboxReads {
             Map<String, Long> types, Map<String, Long> projects, Map<String, Long> assignees,
             Map<String, Long> labels, long unreadCount) {}
 
-    ResponseEntity<?> list(ReadContext ctx, boolean archived) {
+    ResponseEntity<?> list(JdbcClient db, ReadContext ctx, boolean archived) {
         String prefix = ctx.issuePrefix(jdbc);
-        var query = scoped(ctx, archived ? ARCHIVED : ACTIVE);
+        var query = scoped(db, ctx, archived ? ARCHIVED : ACTIVE);
         if (!archived) {
             query.param("row_limit", ACTIVE_LIMIT);
         }
         var items = query.query((rs, row) -> item(rs, prefix, true, false)).list();
-        if (!archived && items.size() >= ACTIVE_LIMIT) {
+        return ResponseEntity.ok(items);
+    }
+
+    void markFullInbox(ReadContext ctx, ResponseEntity<?> response) {
+        if (response.getBody() instanceof List<?> items && items.size() >= ACTIVE_LIMIT) {
             trimmer.ifAvailable(worker -> worker.markFullInbox(ctx.workspaceId(), ctx.userId()));
         }
-        return ResponseEntity.ok(items);
     }
 
     Item changed(ReadContext ctx, UUID id) {
@@ -92,9 +95,9 @@ class InboxReads {
                 .query((rs, row) -> item(rs, prefix, false, false)).single();
     }
 
-    ResponseEntity<?> page(ReadContext ctx, InboxArchive archive) {
+    ResponseEntity<?> page(JdbcClient db, ReadContext ctx, InboxArchive archive) {
         String prefix = ctx.issuePrefix(jdbc);
-        var query = scoped(ctx, PAGE);
+        var query = scoped(db, ctx, PAGE);
         archive.bind(query);
         List<Item> items;
         try {
@@ -113,7 +116,7 @@ class InboxReads {
     }
 
     ResponseEntity<?> facets(ReadContext ctx, InboxArchive archive) {
-        var query = scoped(ctx, FACETS);
+        var query = scoped(jdbc, ctx, FACETS);
         archive.bind(query);
         var counts = query.query(rs -> {
             var maps = new TreeMap<String, Map<String, Long>>();
@@ -136,19 +139,19 @@ class InboxReads {
     }
 
     ResponseEntity<?> count(ReadContext ctx) {
-        long count = scoped(ctx, COUNT).query(Long.class).single();
+        long count = scoped(jdbc, ctx, COUNT).query(Long.class).single();
         return ResponseEntity.ok(Map.of("count", count));
     }
 
-    ResponseEntity<?> summary(ReadContext ctx, UUID bound) {
-        var rows = jdbc.sql(SUMMARY).param("recipient_id", ctx.userId())
+    ResponseEntity<?> summary(JdbcClient db, ReadContext ctx, UUID bound) {
+        var rows = db.sql(SUMMARY).param("recipient_id", ctx.userId())
                 .query((rs, row) -> new Unread(rs.getObject("workspace_id", UUID.class), rs.getLong("count"))).list();
         return ResponseEntity.ok(bound == null ? rows : rows.stream().filter(row -> bound.equals(row.workspaceId())).toList());
     }
 
     ResponseEntity<?> snoozed(ReadContext ctx) {
         String prefix = ctx.issuePrefix(jdbc);
-        var rows = scoped(ctx, SNOOZED).query((rs, row) -> new Snoozed(
+        var rows = scoped(jdbc, ctx, SNOOZED).query((rs, row) -> new Snoozed(
                 rs.getObject("issue_id", UUID.class), identifier(prefix, rs.getObject("issue_number", Integer.class)),
                 rs.getString("issue_title"), rs.getString("issue_status"), rs.getObject("item_id", UUID.class),
                 timestamp(rs.getTimestamp("snoozed_until")), timestamp(rs.getTimestamp("snoozed_at")),
@@ -156,7 +159,7 @@ class InboxReads {
         return ResponseEntity.ok(rows);
     }
 
-    private JdbcClient.StatementSpec scoped(ReadContext ctx, String statement) {
+    private static JdbcClient.StatementSpec scoped(JdbcClient jdbc, ReadContext ctx, String statement) {
         var hidden = ctx.hiddenProjectIds();
         return jdbc.sql(statement).param("workspace_id", ctx.workspaceId())
                 .param("recipient_type", "member").param("recipient_id", ctx.userId())

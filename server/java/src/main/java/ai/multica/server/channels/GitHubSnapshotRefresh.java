@@ -1,5 +1,7 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.workers.ReplicaJob;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -16,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
@@ -53,6 +56,7 @@ public final class GitHubSnapshotRefresh {
     }
 
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final boolean configured;
     private final boolean enabled;
     private final Map<Address, Instant> pending = new LinkedHashMap<>();
@@ -62,8 +66,9 @@ public final class GitHubSnapshotRefresh {
     private final Map<String, Address> cursors = new HashMap<>();
     private final Map<Address, Instant> afterMerge = new LinkedHashMap<>();
 
-    GitHubSnapshotRefresh(JdbcClient jdbc, Environment env) {
+    GitHubSnapshotRefresh(JdbcClient jdbc, DatabaseReads databaseReads, Environment env) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.configured = hasCredentials(env);
         this.enabled = configured && env.getProperty("MULTICA_JAVA_WORKERS", Boolean.class, false);
     }
@@ -259,11 +264,13 @@ public final class GitHubSnapshotRefresh {
         synchronized (this) {
             cursor = cursors.getOrDefault(statement, new Address(0, "", "", 0));
         }
-        var candidates = jdbc.sql(SQL.statement(statement))
+        Function<JdbcClient, List<Address>> scan = db -> db.sql(SQL.statement(statement))
                 .param("older_than", Timestamp.from(Instant.now().minusSeconds(ttlSeconds)))
                 .param("after_installation_id", cursor.installationId()).param("after_repo_owner", cursor.owner())
                 .param("after_repo_name", cursor.repo()).param("after_pr_number", cursor.number())
                 .param("max_rows", 200).query((rs, i) -> Address.read(rs)).list();
+        var candidates = "ListStaleChecksWatchedGitHubPRs".equals(statement)
+                ? databaseReads.read(Business.GITHUB_PR_CHECKS_SWEEP, scan) : scan.apply(jdbc);
         candidates.forEach(this::enqueue);
         synchronized (this) {
             if (!candidates.isEmpty()) cursors.put(statement, candidates.getLast());

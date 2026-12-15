@@ -112,7 +112,7 @@ class IssueTableGrouped {
         String query = WINDOW.formatted(IssueListController.COLUMNS, order, sql.where());
         var rows = jdbc.sql(query).params(sql.values).param("offset", p.offset()).param("limit", p.limit(50, 100))
                 .query((rs, n) -> new Ranked(issues.row(rs, n), rs.getLong("group_total"))).list();
-        var items = projection.items(ctx, rows.stream().map(Ranked::issue).toList(), true);
+        var items = projection.listItems(ctx, rows.stream().map(Ranked::issue).toList(), true);
         var groups = new LinkedHashMap<String, Group>();
         for (int i = 0; i < items.size(); i++) {
             var row = rows.get(i);

@@ -62,8 +62,12 @@ class IssueTableAccess {
     }
 
     <T> T snapshot(String error, Supplier<T> query) {
+        return check(error, () -> readOnly.execute(status -> query.get()));
+    }
+
+    static <T> T check(String error, Supplier<T> query) {
         try {
-            return readOnly.execute(status -> query.get());
+            return query.get();
         } catch (DataAccessException | TransactionException e) {
             if (e instanceof QueryTimeoutException || e instanceof TransactionTimedOutException
                     || e.getMostSpecificCause() instanceof SQLException cause && "57014".equals(cause.getSQLState())) {

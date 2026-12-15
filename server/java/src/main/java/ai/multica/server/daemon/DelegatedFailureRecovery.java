@@ -1,5 +1,7 @@
 package ai.multica.server.daemon;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.UuidV7;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -33,15 +35,17 @@ final class DelegatedFailureRecovery {
     private static final int MAX_ATTEMPTS = 3;
     private static final UUID SYSTEM = new UUID(0, 0);
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final TransactionTemplate tx;
     private final TaskQueueService queue;
     private final RuntimeRecoveryEvents events;
     private final ApplicationEventPublisher publisher;
     private final ObjectMapper json;
 
-    DelegatedFailureRecovery(JdbcClient jdbc, PlatformTransactionManager manager, TaskQueueService queue,
+    DelegatedFailureRecovery(JdbcClient jdbc, DatabaseReads databaseReads, PlatformTransactionManager manager, TaskQueueService queue,
             RuntimeRecoveryEvents events, ApplicationEventPublisher publisher, ObjectMapper json) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.tx = new TransactionTemplate(manager);
         this.tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.queue = queue;
@@ -58,10 +62,11 @@ final class DelegatedFailureRecovery {
     private record Comment(UUID id, String content) {}
 
     void sweep() {
-        List<Pending> pending = jdbc.sql(AGENT.statement("ListPendingDelegatedFailureRecoveries"))
-                .param("max_per_tick", 100)
-                .query((rs, i) -> new Pending(rs.getObject("id", UUID.class), rs.getObject("source_task_id", UUID.class)))
-                .list();
+        List<Pending> pending = databaseReads.read(Business.DELEGATED_FAILURE_RECOVERY,
+                db -> db.sql(AGENT.statement("ListPendingDelegatedFailureRecoveries"))
+                        .param("max_per_tick", 100)
+                        .query((rs, i) -> new Pending(rs.getObject("id", UUID.class), rs.getObject("source_task_id", UUID.class)))
+                        .list());
         for (Pending candidate : pending) RuntimeWorkers.stage("delegated replay", () -> dispatch(candidate));
     }
 

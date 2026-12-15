@@ -1,5 +1,7 @@
 package ai.multica.server.issues;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import static ai.multica.server.issues.IssueWakeup.SQL;
 
 import ai.multica.server.tasks.TaskQueueService;
@@ -12,6 +14,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
@@ -26,12 +29,14 @@ class IssueWakeupJobs {
     private static final long BUDGET = Duration.ofSeconds(15).toNanos();
     private static final int MAX_RULES = 1500;
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final TransactionTemplate transactions;
     private final IssueWakeupDispatcher dispatcher;
     private volatile boolean blockersBackfilled;
 
-    IssueWakeupJobs(JdbcClient jdbc, TransactionTemplate transactions, IssueWakeupDispatcher dispatcher) {
+    IssueWakeupJobs(JdbcClient jdbc, DatabaseReads databaseReads, TransactionTemplate transactions, IssueWakeupDispatcher dispatcher) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.transactions = transactions;
         this.dispatcher = dispatcher;
     }
@@ -118,10 +123,12 @@ class IssueWakeupJobs {
 
     private boolean fill(UUID scope, String name, List<UUID> claimed, ArrayDeque<IssueWakeup> queue, int batch) {
         int limit = Math.min(batch, MAX_RULES - claimed.size());
-        var rows = jdbc.sql(SQL.statement(name)).param("workspace_ids",
+        Function<JdbcClient, List<IssueWakeup>> scan = db -> db.sql(SQL.statement(name)).param("workspace_ids",
                         scope == null ? null : new SqlArrayValue("uuid", scope), Types.ARRAY)
                 .param("skip_ids", new SqlArrayValue("uuid", claimed.toArray()))
                 .param("row_limit", limit).query(IssueWakeup::read).list();
+        var rows = "ListDueWakeups".equals(name) ? databaseReads.read(Business.WAKEUP_DUE_SCAN, scan)
+                : scan.apply(jdbc);
         rows.forEach(w -> claimed.add(w.id()));
         queue.addAll(rows);
         return rows.size() < limit;

@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.reads.IssueDetails.Row;
 import ai.multica.server.reads.IssueStatusReads.Status;
 import ai.multica.server.reads.LabelReads.Label;
@@ -27,9 +29,11 @@ class IssueDetailsProjection {
     private static final String ORIGINALS = SqlcQueries.load("issue.sql").statement("ListIssueRefsInWorkspace");
     private static final String STATUSES = SqlcQueries.load("issue_status.sql").statement("ListIssueStatusEntries");
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
 
-    IssueDetailsProjection(JdbcClient jdbc) {
+    IssueDetailsProjection(JdbcClient jdbc, DatabaseReads databaseReads) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
     }
 
     record Ref(UUID id, String identifier, String title, String status) {}
@@ -60,6 +64,14 @@ class IssueDetailsProjection {
     }
 
     List<Item> items(ReadContext ctx, List<Row> rows, boolean detail) {
+        return items(ctx, rows, detail, false);
+    }
+
+    List<Item> listItems(ReadContext ctx, List<Row> rows, boolean detail) {
+        return items(ctx, rows, detail, true);
+    }
+
+    private List<Item> items(ReadContext ctx, List<Row> rows, boolean detail, boolean list) {
         if (rows.isEmpty()) {
             return List.of();
         }
@@ -67,7 +79,7 @@ class IssueDetailsProjection {
         var hidden = Set.copyOf(ctx.hiddenProjectIds());
         var statuses = statuses(ctx, rows);
         var originals = originals(ctx, rows, hidden, prefix);
-        var blockers = blockers(ctx, rows, hidden, prefix);
+        var blockers = blockers(ctx, rows, hidden, prefix, list);
         var labels = detail ? labels(ctx, rows) : null;
         return rows.stream().map(row -> {
             var custom = statuses.get(row.status());
@@ -134,7 +146,7 @@ class IssueDetailsProjection {
     private Map<UUID, List<Label>> labels(ReadContext ctx, List<Row> rows) {
         var labels = new HashMap<UUID, List<Label>>();
         try {
-            forIssues(LABELS, ctx, rows).query(rs -> {
+            forIssues(jdbc, LABELS, ctx, rows).query(rs -> {
                 labels.computeIfAbsent(rs.getObject("issue_id", UUID.class), ignored -> new ArrayList<>()).add(label(rs));
             });
             return labels;
@@ -175,27 +187,33 @@ class IssueDetailsProjection {
         int count;
     }
 
-    private Map<UUID, Blockers> blockers(ReadContext ctx, List<Row> rows, Set<UUID> hidden, String prefix) {
-        var refs = new HashMap<UUID, Blockers>();
+    private Map<UUID, Blockers> blockers(ReadContext ctx, List<Row> rows, Set<UUID> hidden, String prefix, boolean list) {
         try {
-            forIssues(BLOCKERS, ctx, rows).query(rs -> {
-                var blockers = refs.computeIfAbsent(rs.getObject("issue_id", UUID.class), ignored -> new Blockers());
-                boolean closed = rs.getBoolean("closed");
-                // Every unfinished blocker counts, including ones whose identity must stay hidden.
-                if (!closed) {
-                    blockers.count++;
-                }
-                if (!hidden.contains(IssueDetails.project(rs.getObject("project_id", UUID.class)))) {
-                    blockers.visible.add(new Blocker(ref(rs, prefix), rs.getString("via"), closed));
-                }
-            });
-            return refs;
+            return list ? databaseReads.read(Business.ISSUE_BLOCKERS, db -> loadBlockers(db, ctx, rows, hidden, prefix))
+                    : loadBlockers(jdbc, ctx, rows, hidden, prefix);
         } catch (DataAccessException e) {
             return Map.of();
         }
     }
 
-    private JdbcClient.StatementSpec forIssues(String sql, ReadContext ctx, List<Row> rows) {
+    private static Map<UUID, Blockers> loadBlockers(JdbcClient db, ReadContext ctx, List<Row> rows,
+                                                    Set<UUID> hidden, String prefix) {
+        var refs = new HashMap<UUID, Blockers>();
+        forIssues(db, BLOCKERS, ctx, rows).query(rs -> {
+            var blockers = refs.computeIfAbsent(rs.getObject("issue_id", UUID.class), ignored -> new Blockers());
+            boolean closed = rs.getBoolean("closed");
+            // Every unfinished blocker counts, including ones whose identity must stay hidden.
+            if (!closed) {
+                blockers.count++;
+            }
+            if (!hidden.contains(IssueDetails.project(rs.getObject("project_id", UUID.class)))) {
+                blockers.visible.add(new Blocker(ref(rs, prefix), rs.getString("via"), closed));
+            }
+        });
+        return refs;
+    }
+
+    private static JdbcClient.StatementSpec forIssues(JdbcClient jdbc, String sql, ReadContext ctx, List<Row> rows) {
         return jdbc.sql(sql).param("workspace_id", ctx.workspaceId())
                 .param("issue_ids", new SqlArrayValue("uuid", rows.stream().map(Row::id).toArray()));
     }

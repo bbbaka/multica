@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.auth.TaskActor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -40,12 +42,14 @@ class IssueTaskHistory {
     private static final String USAGE = SqlcQueries.load("task_usage.sql").statement("ListTaskUsageByIDs");
 
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final ObjectMapper json;
     private final TaskResponses responses;
     private final IssueTaskSupplements supplements;
 
-    IssueTaskHistory(JdbcClient jdbc, ObjectMapper json, TaskResponses responses, IssueTaskSupplements supplements) {
+    IssueTaskHistory(JdbcClient jdbc, DatabaseReads databaseReads, ObjectMapper json, TaskResponses responses, IssueTaskSupplements supplements) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.json = json;
         this.responses = responses;
         this.supplements = supplements;
@@ -68,11 +72,13 @@ class IssueTaskHistory {
             }
             boolean activeOnly = "true".equals(active);
             boolean subtree = "subtree".equals(scope);
-            var query = subtree
+            var rows = subtree
                     ? jdbc.sql(SUBTREE).param("workspace_id", ctx.workspaceId()).param("root_issue_id", issue.id())
-                            .param("active_only", activeOnly)
-                    : jdbc.sql(activeOnly ? ACTIVE : ALL).param("id", issue.id());
-            var rows = query.query((rs, i) -> run(ctx, rs, subtree)).list();
+                            .param("active_only", activeOnly).query((rs, i) -> run(ctx, rs, true)).list()
+                    : activeOnly
+                            ? jdbc.sql(ACTIVE).param("id", issue.id()).query((rs, i) -> run(ctx, rs, false)).list()
+                            : databaseReads.read(Business.ISSUE_TASK_RUNS, db -> db.sql(ALL).param("id", issue.id())
+                                    .query((rs, i) -> run(ctx, rs, false)).list());
             var tasks = rows.stream().filter(Objects::nonNull).toList();
             supplements.hydrate(ctx, actor, tasks);
             responses.attribute(tasks);
@@ -141,7 +147,7 @@ class IssueTaskHistory {
     void requireUsage(List<ObjectNode> tasks) {
         if (tasks.isEmpty()) return;
         var byId = tasks.stream().collect(Collectors.toMap(t -> UUID.fromString(t.required("id").asText()), Function.identity()));
-        var rows = jdbc.sql(USAGE).param("task_ids", new SqlArrayValue("uuid", byId.keySet().toArray()))
+        var rows = databaseReads.read(Business.AGENT_TASK_USAGE, db -> db.sql(USAGE).param("task_ids", new SqlArrayValue("uuid", byId.keySet().toArray()))
                 .query((rs, index) -> {
                     var usage = json.createObjectNode().put("model", rs.getString("model"));
                     String provider = rs.getString("provider");
@@ -156,7 +162,7 @@ class IssueTaskHistory {
                         }
                     }
                     return Map.entry(rs.getObject("task_id", UUID.class), usage);
-                }).list();
+                }).list());
         rows.forEach(row -> byId.get(row.getKey()).withArray("usage").add(row.getValue()));
     }
 

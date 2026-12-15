@@ -156,7 +156,8 @@ class RuntimeHeartbeatsDatabaseTest {
         var stores = mock(RuntimeRedisStores.class);
         var id = runtime("online", 1);
         when(stores.recordHeartbeat(id)).thenReturn(true, true, false);
-        var service = new DaemonLifecycleAndWorkspaceService(schema.client, schema.transactions.getTransactionManager(),
+        var service = new DaemonLifecycleAndWorkspaceService(schema.client,
+                ai.multica.server.DatabaseReads.primaryOnly(schema.client), schema.transactions.getTransactionManager(),
                 events::add, null, stores, beats, hub, new ObjectMapper(), new MockEnvironment());
         var observed = new ArrayList<Instant>();
         var current = new RuntimeLease(id, workspace, "daemon", owner, "online", Instant.now());

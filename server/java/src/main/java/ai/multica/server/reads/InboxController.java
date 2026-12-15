@@ -1,5 +1,6 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.auth.TaskPermission;
 import ai.multica.server.auth.SessionTokens;
@@ -37,13 +38,23 @@ class InboxController {
     @TaskPermission(TaskPermission.Mode.INBOX)
     @GetMapping({"", "/"})
     ResponseEntity<?> active(HttpServletRequest request) {
-        return read(request, "failed to list inbox", ctx -> inbox.list(ctx, false));
+        long start = System.nanoTime();
+        UUID user = (UUID) request.getAttribute(SessionTokens.USER_ID);
+        return access.handle(request, user, "inbox", "", ctx -> {
+            var response = guard.read(start, "failed to list inbox", Business.INBOX_LIST,
+                    db -> inbox.list(db, ctx, false));
+            inbox.markFullInbox(ctx, response);
+            return response;
+        });
     }
 
     @TaskPermission(TaskPermission.Mode.INBOX)
     @GetMapping("/archived")
     ResponseEntity<?> archived(HttpServletRequest request) {
-        return read(request, "failed to list archived inbox", ctx -> inbox.list(ctx, true));
+        long start = System.nanoTime();
+        UUID user = (UUID) request.getAttribute(SessionTokens.USER_ID);
+        return access.handle(request, user, "inbox", "", ctx -> guard.read(start,
+                "failed to list archived inbox", null, db -> inbox.list(db, ctx, true)));
     }
 
     @TaskPermission(TaskPermission.Mode.INBOX)
@@ -68,8 +79,9 @@ class InboxController {
             } catch (IllegalArgumentException e) {
                 return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
             }
-            return page ? guard.read(start, "failed to load archived inbox page", () -> inbox.page(ctx, filters))
-                    : guard.read(start, "failed to load archived inbox filters", () -> inbox.facets(ctx, filters));
+            return page ? guard.read(start, "failed to load archived inbox page", Business.ARCHIVED_INBOX_PAGE,
+                    db -> inbox.page(db, ctx, filters))
+                    : guard.read(start, "failed to load archived inbox filters", null, db -> inbox.facets(ctx, filters));
         });
     }
 
@@ -87,7 +99,8 @@ class InboxController {
         TaskActor task = TaskActor.from(request);
         UUID bound = task == null ? (UUID) request.getAttribute("multica.patWorkspaceId") : task.workspaceId();
         return access.handle(request, user, "inbox-summary", "", ctx ->
-                guard.read(start, "failed to summarize unread inbox", () -> inbox.summary(ctx, bound)));
+                guard.read(start, "failed to summarize unread inbox", Business.INBOX_UNREAD_SUMMARY,
+                        db -> inbox.summary(db, ctx, bound)));
     }
 
     @TaskPermission(TaskPermission.Mode.INBOX)
@@ -100,7 +113,7 @@ class InboxController {
             Function<ReadContext, ResponseEntity<?>> query) {
         long start = System.nanoTime();
         UUID user = (UUID) request.getAttribute(SessionTokens.USER_ID);
-        return access.handle(request, user, "inbox", "", ctx -> guard.read(start, message, () -> query.apply(ctx)));
+        return access.handle(request, user, "inbox", "", ctx -> guard.read(start, message, null, db -> query.apply(ctx)));
     }
 
     @TaskPermission(TaskPermission.Mode.INBOX)

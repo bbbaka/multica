@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import static ai.multica.server.reads.AgentCatalogAccess.error;
 
 import ai.multica.server.account.AvatarUrls;
@@ -29,12 +31,14 @@ class AgentCatalogWorking {
     private final WorkspaceAccess workspace;
     private final AgentStatsPrivacy privacy;
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final AvatarUrls avatars;
 
-    AgentCatalogWorking(WorkspaceAccess workspace, AgentStatsPrivacy privacy, JdbcClient jdbc, AvatarUrls avatars) {
+    AgentCatalogWorking(WorkspaceAccess workspace, AgentStatsPrivacy privacy, JdbcClient jdbc, DatabaseReads databaseReads, AvatarUrls avatars) {
         this.workspace = workspace;
         this.privacy = privacy;
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.avatars = avatars;
     }
 
@@ -111,9 +115,12 @@ class AgentCatalogWorking {
                 return ResponseEntity.ok(List.of());
             }
             failure = "failed to list workspace working agents";
-            var rows = jdbc.sql(LIST).param("workspace", ctx.workspaceId()).param("work_type", type)
-                    .param("mine_relation", relation).param("member_id", scope.isEmpty() ? null : ctx.userId())
-                    .param("parent_issue_id", parent).param("project_id", project).query((rs, index) -> {
+            String filter = relation;
+            UUID parentId = parent;
+            UUID projectId = project;
+            var rows = databaseReads.read(Business.WORKING_AGENTS, db -> db.sql(LIST).param("workspace", ctx.workspaceId()).param("work_type", type)
+                    .param("mine_relation", filter).param("member_id", scope.isEmpty() ? null : ctx.userId())
+                    .param("parent_issue_id", parentId).param("project_id", projectId).query((rs, index) -> {
                         var array = rs.getArray("issue_ids");
                         try {
                             return new Row(rs.getObject("id", UUID.class), rs.getString("name"),
@@ -122,7 +129,7 @@ class AgentCatalogWorking {
                         } finally {
                             array.free();
                         }
-                    }).list();
+                    }).list());
             failure = "failed to resolve agent access";
             Set<UUID> allowed = privacy.visibleAgents(ctx, TaskActor.from(request));
             var visible = rows.stream().filter(row -> allowed.contains(row.id())).toList();

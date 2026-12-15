@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.auth.TaskActor;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
@@ -22,9 +24,11 @@ class IssueTaskSupplements {
     private static final String TARGETS = SqlcQueries.load("agent_invocation_target.sql")
             .statement("ListAgentInvocationTargetsByAgentIDs");
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
 
-    IssueTaskSupplements(JdbcClient jdbc) {
+    IssueTaskSupplements(JdbcClient jdbc, DatabaseReads databaseReads) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
     }
 
     private record Metadata(UUID task, String capability, UUID[] comments) {}
@@ -43,7 +47,8 @@ class IssueTaskSupplements {
             return;
         }
         try {
-            var metadata = jdbc.sql(METADATA).param("workspace_id", ctx.workspaceId())
+            var metadata = databaseReads.read(Business.TASK_SUPPLEMENT_METADATA, db -> db.sql(METADATA)
+                    .param("workspace_id", ctx.workspaceId())
                     .param("task_ids", new SqlArrayValue("uuid", byId.keySet().toArray()))
                     .query((rs, i) -> {
                         var comments = rs.getArray("comment_ids");
@@ -53,7 +58,7 @@ class IssueTaskSupplements {
                         } finally {
                             comments.free();
                         }
-                    }).list();
+                    }).list());
             Map<UUID, List<ObjectNode>> running = new HashMap<>();
             for (var row : metadata) {
                 var task = byId.get(row.task());

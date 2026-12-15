@@ -1,5 +1,7 @@
 package ai.multica.server.chat;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.UuidV7;
 import ai.multica.server.channels.SlackChatHistory;
 import ai.multica.server.chat.ChatAccessSupport.GatedSession;
@@ -65,6 +67,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.function.Function;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -196,6 +199,7 @@ public class ChatService {
             AGENT_SQL.statement("RefreshAgentStatusFromTasks", "agent_id");
 
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final TransactionTemplate transactions;
     private final ChatAccessSupport access;
     private final SlackChatHistory slack;
@@ -212,6 +216,7 @@ public class ChatService {
 
     public ChatService(
             JdbcClient jdbc,
+            DatabaseReads databaseReads,
             TransactionTemplate transactions,
             ChatAccessSupport access,
             SlackChatHistory slack,
@@ -222,6 +227,7 @@ public class ChatService {
             ObjectMapper json,
             Environment env) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         this.transactions = transactions;
         this.access = access;
         this.slack = slack;
@@ -474,7 +480,7 @@ public class ChatService {
         String sql = "all".equals(statusParam) ? LIST_ALL_SESSIONS : LIST_ACTIVE_SESSIONS;
 
         record ListedRow(SessionRow session, int unreadCount, ChatLastMessageView lastMessage) {}
-        List<ListedRow> rows = jdbc.sql(sql)
+        Function<JdbcClient, List<ListedRow>> query = db -> db.sql(sql)
                 .param("workspace_id", ctx.workspaceId())
                 .param("creator_id", ctx.userId())
                 .query((rs, i) -> {
@@ -488,8 +494,9 @@ public class ChatService {
                             rs.getString("last_message_kind"));
                     return new ListedRow(s, unread, lm);
                 })
-                .list()
-                .stream()
+                .list();
+        List<ListedRow> rows = ("all".equals(statusParam)
+                ? databaseReads.read(Business.CHAT_SESSION_LIST, query) : query.apply(jdbc)).stream()
                 .filter(r -> allowed.contains(r.session().agentId()))
                 .toList();
 

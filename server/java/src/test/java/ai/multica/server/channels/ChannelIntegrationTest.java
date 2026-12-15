@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+import ai.multica.server.DatabaseReads;
 import ai.multica.server.IsolatedTestSchema;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.channels.ChannelCryptoSupport.SecretBox;
@@ -91,7 +92,7 @@ class ChannelIntegrationTest {
         GitHubSnapshotRefresh queue(JdbcClient jdbc) {
             var env = new MockEnvironment().withProperty("GITHUB_APP_ID", "123")
                     .withProperty("GITHUB_APP_PRIVATE_KEY", pem).withProperty("MULTICA_JAVA_WORKERS", "true");
-            return new GitHubSnapshotRefresh(jdbc, env);
+            return new GitHubSnapshotRefresh(jdbc, DatabaseReads.primaryOnly(jdbc), env);
         }
     }
 
@@ -1746,11 +1747,11 @@ class ChannelIntegrationTest {
     void queuePausesOnlyTheRateLimitedInstallationAndStopsWhenDisabled() throws Exception {
         var config = new MockEnvironment().withProperty("GITHUB_APP_ID", "123")
                 .withProperty("GITHUB_APP_PRIVATE_KEY", pem);
-        var disabled = new GitHubSnapshotRefresh(client, config);
+        var disabled = new GitHubSnapshotRefresh(client, DatabaseReads.primaryOnly(client), config);
         assertThat(disabled.enabled()).isFalse();
         assertThat(disabled.configured()).isTrue();
         config.withProperty("MULTICA_JAVA_WORKERS", "true").withProperty("GITHUB_APP_PRIVATE_KEY", "invalid");
-        assertThat(new GitHubSnapshotRefresh(client, config).enabled()).isFalse();
+        assertThat(new GitHubSnapshotRefresh(client, DatabaseReads.primaryOnly(client), config).enabled()).isFalse();
         UUID issue = UUID.randomUUID();
         jdbc.update("""
                 INSERT INTO issue (id, workspace_id, number, title, status, priority, creator_type, creator_id)

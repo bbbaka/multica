@@ -3,6 +3,7 @@ package ai.multica.server.ops;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import ai.multica.server.DatabaseReads;
 import ai.multica.server.ws.RealtimeMetrics;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -15,11 +16,12 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"METRICS_ADDR=127.0.0.1:0", "REDIS_URL=", "JWT_SECRET=local-metrics", "MULTICA_CLOUD_URL="})
+        properties = {"METRICS_ADDR=127.0.0.1:0", "REDIS_URL=", "DATABASE_REPLICA_URL=", "JWT_SECRET=local-metrics", "MULTICA_CLOUD_URL="})
 class MetricsListenerTest {
     @LocalServerPort int port;
     @Autowired @Qualifier("metricsListener") IsolatedServer metrics;
     @Autowired RealtimeMetrics realtime;
+    @Autowired DatabaseReads reads;
 
     private HttpResponse<String> get(HttpClient client, int target, String path, String accept) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + target + path))
@@ -36,6 +38,7 @@ class MetricsListenerTest {
             assertThat(get(client, port, "/api/config", "*/*").statusCode()).isEqualTo(200);
             get(client, port, "/api/issues/custom-private-value", "*/*");
             get(client, port, "/healthz", "*/*");
+            reads.read(DatabaseReads.Business.ISSUE_LIST, ignored -> 1);
             realtime.recordConnect();
             realtime.recordDaemonConnect();
             try {
@@ -46,7 +49,8 @@ class MetricsListenerTest {
                         "multica_realtime_active_connections 1", "multica_daemonws_active_connections 1",
                         "multica_channel_media_reconciler_objects_deleted_total 0",
                         "multica_channel_media_reconciler_tombstone_referenced_total 0",
-                        "multica_db_pool_max_conns", "jvm_memory").doesNotContain("custom-private-value", "/healthz");
+                        "multica_db_pool_max_conns{role=\"primary\"}", "multica_db_read_routes_total",
+                        "business=\"issue_list\"", "reason=\"replica_disabled\"", "jvm_memory").doesNotContain("custom-private-value", "/healthz");
                 var open = get(client, scrape, "/metrics", "application/openmetrics-text");
                 assertThat(open.headers().firstValue("Content-Type").orElse("")).startsWith("application/openmetrics-text");
                 assertThat(open.body().stripTrailing()).endsWith("# EOF");

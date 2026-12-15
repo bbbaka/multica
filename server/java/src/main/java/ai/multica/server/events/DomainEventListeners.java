@@ -1493,6 +1493,10 @@ public class DomainEventListeners {
     }
 
     private boolean issueHasActiveWork(UUID issueId, UUID excludeTaskId) {
+        return issueHasActiveWork(jdbc, issueId, excludeTaskId);
+    }
+
+    static boolean issueHasActiveWork(JdbcClient jdbc, UUID issueId, UUID excludeTaskId) {
         return Boolean.TRUE.equals(jdbc.sql(ISSUE_HAS_ACTIVE_WORK)
                 .param("issue_id", issueId)
                 .param("exclude_task_id", excludeTaskId, Types.OTHER)

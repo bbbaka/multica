@@ -2,6 +2,7 @@ package ai.multica.server.reads;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ai.multica.server.DatabaseReads;
 import ai.multica.server.auth.TaskActor;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -221,18 +222,20 @@ class IssueTaskSupplementsTest {
         supplements.hydrate(ctx, null, tasks);
         granted(target);
         var database = JdbcClient.create(jdbc);
-        var unavailableGrants = new IssueTaskSupplements(sql -> {
+        JdbcClient noGrants = sql -> {
             if (sql.contains("task_supplement_capability")) {
                 return database.sql(sql);
             }
             throw new DataAccessResourceFailureException("grant lookup failed");
-        });
+        };
+        var unavailableGrants = new IssueTaskSupplements(noGrants, DatabaseReads.primaryOnly(noGrants));
         unavailableGrants.hydrate(ctx, null, tasks);
         denied(target);
         assertThat(target.required("supplement_capability").asText()).isEqualTo(V1);
-        var unavailableMetadata = new IssueTaskSupplements(sql -> {
+        JdbcClient noMetadata = sql -> {
             throw new DataAccessResourceFailureException("metadata lookup failed");
-        });
+        };
+        var unavailableMetadata = new IssueTaskSupplements(noMetadata, DatabaseReads.primaryOnly(noMetadata));
         unavailableMetadata.hydrate(ctx, null, tasks);
         denied(target);
         assertThat(target.has("supplement_capability")).isFalse();

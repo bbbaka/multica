@@ -2,6 +2,8 @@ package ai.multica.server.reads;
 
 import static ai.multica.server.reads.IssueCommentQuery.CAP;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.reads.IssueCommentProjection.Row;
 import ai.multica.server.reads.IssueCommentProjection.Stats;
 import java.sql.Timestamp;
@@ -38,9 +40,11 @@ class IssueCommentThreads {
             .appendPattern("uuuu-MM-dd'T'HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)
             .appendOffsetId().toFormatter().withZone(ZoneOffset.UTC);
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
 
-    IssueCommentThreads(JdbcClient jdbc) {
+    IssueCommentThreads(JdbcClient jdbc, DatabaseReads databaseReads) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
     }
 
     record Cursor(Timestamp time, UUID id) {
@@ -51,21 +55,29 @@ class IssueCommentThreads {
 
     record Page(List<Row> rows, Map<UUID, Stats> stats, Cursor next, boolean truncated, boolean partialThread) {}
 
-    private JdbcClient.StatementSpec scoped(String sql, IssueDetails.Row issue) {
+    private static JdbcClient.StatementSpec scoped(JdbcClient jdbc, String sql, IssueDetails.Row issue) {
         return jdbc.sql(sql).param("workspace_id", issue.workspaceId()).param("issue_id", issue.id());
     }
 
     Page list(IssueDetails.Row issue, IssueCommentQuery query) {
         if (query.thread() != null || query.recent() > 0) {
             boolean thread = query.thread() != null;
-            var stmt = scoped(thread ? THREAD : RECENT, issue).param("has_cursor", query.before() != null)
+            var stmt = scoped(jdbc, thread ? THREAD : RECENT, issue).param("has_cursor", query.before() != null)
                     .param("before_at", IssueCommentQuery.sqlTime(query.before())).param("before_id", query.beforeId());
             return thread ? thread(stmt, query) : recent(stmt, query);
         }
 
+        if (query.since() != null) {
+            return load(jdbc, issue, query);
+        }
+        var business = query.roots() ? Business.ISSUE_COMMENT_ROOTS : Business.ISSUE_COMMENT_LIST;
+        return databaseReads.read(business, db -> load(db, issue, query));
+    }
+
+    private static Page load(JdbcClient db, IssueDetails.Row issue, IssueCommentQuery query) {
         boolean incremental = query.since() != null;
         String sql = query.roots() ? (incremental ? NEW_ROOTS : ROOTS) : (incremental ? SINCE : NEWEST);
-        var stmt = scoped(sql, issue).param("row_limit", CAP + 1);
+        var stmt = scoped(db, sql, issue).param("row_limit", CAP + 1);
         if (incremental) {
             stmt.param("since", IssueCommentQuery.sqlTime(query.since()));
         }
@@ -83,7 +95,7 @@ class IssueCommentThreads {
             // Incremental reads consume a prefix. Display reads keep the newest suffix instead.
             rows = incremental ? rows.subList(0, CAP) : rows.subList(1, rows.size());
             if (!incremental && !query.roots()) {
-                rows = complete(issue, rows);
+                rows = complete(db, issue, rows);
             }
         }
         return new Page(rows, stats, null, truncated, false);
@@ -171,7 +183,7 @@ class IssueCommentThreads {
 
     // Restore only complete threads. Both walks share one context budget and scope every
     // level to the issue and workspace, including malformed cross-issue parent pointers.
-    private List<Row> complete(IssueDetails.Row issue, List<Row> window) {
+    private static List<Row> complete(JdbcClient db, IssueDetails.Row issue, List<Row> window) {
         var rows = new HashMap<UUID, Row>();
         window.forEach(row -> rows.put(row.id(), row));
         Set<UUID> initial = Set.copyOf(rows.keySet());
@@ -186,7 +198,7 @@ class IssueCommentThreads {
             if (missing.isEmpty() || missing.size() > budget) {
                 break;
             }
-            var parents = scoped(PARENTS, issue).param("ids", new SqlArrayValue("uuid", missing.toArray()))
+            var parents = scoped(db, PARENTS, issue).param("ids", new SqlArrayValue("uuid", missing.toArray()))
                     .query(Row::read).list();
             if (parents.isEmpty()) {
                 break;
@@ -198,7 +210,7 @@ class IssueCommentThreads {
         rows.keySet().retainAll(connected.keySet());
         var restored = new HashSet<>(connected.values());
         restored.removeAll(initial);
-        if (!restored.isEmpty() && !descendants(issue, rows, restored, window.getLast(), budget)) {
+        if (!restored.isEmpty() && !descendants(db, issue, rows, restored, window.getLast(), budget)) {
             var finalRoots = roots(rows);
             rows.keySet().removeIf(id -> !finalRoots.containsKey(id) || restored.contains(finalRoots.get(id)));
         }
@@ -206,10 +218,11 @@ class IssueCommentThreads {
         return rows.values().stream().sorted(Comparator.comparing(Row::created).thenComparing(row -> row.id().toString())).toList();
     }
 
-    private boolean descendants(IssueDetails.Row issue, Map<UUID, Row> rows, Set<UUID> frontier, Row through, int budget) {
+    private static boolean descendants(JdbcClient db, IssueDetails.Row issue, Map<UUID, Row> rows, Set<UUID> frontier,
+                                       Row through, int budget) {
         int scan = rows.size() + budget;
         for (int depth = 0; depth <= MAX_DEPTH; depth++) {
-            var children = scoped(CHILDREN, issue).param("parent_ids", new SqlArrayValue("uuid", frontier.toArray()))
+            var children = scoped(db, CHILDREN, issue).param("parent_ids", new SqlArrayValue("uuid", frontier.toArray()))
                     .param("through_at", through.created()).param("through_id", through.id())
                     .param("row_limit", scan + 1).query(Row::read).list();
             if (children.isEmpty()) {

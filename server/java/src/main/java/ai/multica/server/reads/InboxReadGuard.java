@@ -1,19 +1,19 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import java.sql.SQLException;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
+import java.util.function.Function;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.ResponseEntity;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionException;
-import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
 class InboxReadGuard {
@@ -21,21 +21,18 @@ class InboxReadGuard {
     private final Semaphore queue = new Semaphore(20);
     private final int statementMs;
     private final int requestMs;
-    private final TransactionTemplate transaction;
-    private final JdbcTemplate jdbc;
+    private final DatabaseReads reads;
 
-    InboxReadGuard(Environment env, PlatformTransactionManager manager, JdbcTemplate jdbc) {
+    InboxReadGuard(Environment env, DatabaseReads reads) {
         active = new Semaphore(setting(env, "INBOX_READ_CONCURRENCY", 2, 1, 20));
         statementMs = setting(env, "INBOX_READ_STATEMENT_TIMEOUT_MS", 3000, 1, 60000);
         int budget = setting(env, "INBOX_READ_TIMEOUT_MS", 5000, 1000, 120000);
         requestMs = budget < statementMs + 1000 ? statementMs + 2000 : budget;
-        transaction = new TransactionTemplate(manager);
-        transaction.setReadOnly(true);
-        transaction.setTimeout((requestMs + 999) / 1000);
-        this.jdbc = jdbc;
+        this.reads = reads;
     }
 
-    ResponseEntity<?> read(long start, String message, Supplier<ResponseEntity<?>> query) {
+    ResponseEntity<?> read(long start, String message, Business business,
+            Function<JdbcClient, ResponseEntity<?>> query) {
         try {
             if (!acquire()) {
                 return busy();
@@ -45,13 +42,13 @@ class InboxReadGuard {
             return ResponseEntity.status(499).build();
         }
         try {
-            return transaction.execute(status -> {
+            return reads.transaction(business, (requestMs + 999) / 1000, db -> {
                 if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) > requestMs - statementMs - 750) {
                     return busy();
                 }
-                jdbc.queryForObject("SELECT set_config('statement_timeout', ?, true)",
-                        String.class, statementMs + "ms");
-                return query.get();
+                db.sql("SELECT set_config('statement_timeout', ?, true)")
+                        .param(statementMs + "ms").query(String.class).single();
+                return query.apply(db);
             });
         } catch (DataAccessException | TransactionException e) {
             if (e instanceof QueryTimeoutException

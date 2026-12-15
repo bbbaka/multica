@@ -1,5 +1,7 @@
 package ai.multica.server.reads;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskPermission;
 import ai.multica.server.reads.IssueListParameters.Failure;
@@ -27,15 +29,17 @@ class IssueSearchController {
     private final IssueListCatalog catalog;
     private final SearchSupport search;
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
 
     IssueSearchController(WorkspaceAccess access, IssueDetails issues, IssueDetailsProjection projection,
-                          IssueListCatalog catalog, SearchSupport search, JdbcClient jdbc) {
+                          IssueListCatalog catalog, SearchSupport search, JdbcClient jdbc, DatabaseReads databaseReads) {
         this.access = access;
         this.issues = issues;
         this.projection = projection;
         this.catalog = catalog;
         this.search = search;
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
     }
 
     private record Hit(IssueDetails.Row issue, String source, String comment) {}
@@ -66,11 +70,12 @@ class IssueSearchController {
                         sql.filters.add("NOT (i.status = ANY(" + sql.array("text", excluded) + "))");
                     }
                     String query = IssueSearchSql.build(sql, q, terms, project != null || !excluded.isEmpty());
-                    matches = search.list(request, q, jdbc.sql(query).params(sql.values),
-                            (rs, n) -> new Hit(issues.row(rs, n), rs.getString("match_source"),
-                                    rs.getString("matched_comment_content")));
+                    matches = databaseReads.transaction(Business.ISSUE_SEARCH, 8,
+                            db -> search.inTransaction(db, request, q, db.sql(query).params(sql.values),
+                                    (rs, n) -> new Hit(issues.row(rs, n), rs.getString("match_source"),
+                                            rs.getString("matched_comment_content"))));
                 }
-                var items = projection.items(ctx, matches.stream().map(Hit::issue).toList(), false);
+                var items = projection.listItems(ctx, matches.stream().map(Hit::issue).toList(), false);
                 var results = new ArrayList<Result>(items.size());
                 for (int i = 0; i < items.size(); i++) {
                     var hit = matches.get(i);

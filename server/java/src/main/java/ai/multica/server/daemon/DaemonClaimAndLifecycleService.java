@@ -1,5 +1,7 @@
 package ai.multica.server.daemon;
 
+import ai.multica.server.DatabaseReads;
+import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.channels.delivery.ChannelReplyPending;
 import ai.multica.server.UuidV7;
 import ai.multica.server.chat.ChatWakeupDispatcher;
@@ -220,6 +222,7 @@ public class DaemonClaimAndLifecycleService {
             ENV_SQL.statement("CompleteIssueEnvironmentCommand");
 
     private final JdbcClient jdbc;
+    private final DatabaseReads databaseReads;
     private final TransactionTemplate requiresNewTx;
     private final ApplicationEventPublisher events;
     private final TaskQueueService taskQueueService;
@@ -239,7 +242,7 @@ public class DaemonClaimAndLifecycleService {
     private final ObjectProvider<DomainEventListeners> domainListeners;
 
     public DaemonClaimAndLifecycleService(
-            JdbcClient jdbc,
+            JdbcClient jdbc, DatabaseReads databaseReads,
             PlatformTransactionManager txManager,
             ApplicationEventPublisher events,
             TaskQueueService taskQueueService,
@@ -258,6 +261,7 @@ public class DaemonClaimAndLifecycleService {
             QoderIssueLifecycle qoderIssues,
             ObjectProvider<DomainEventListeners> domainListeners) {
         this.jdbc = jdbc;
+        this.databaseReads = databaseReads;
         TransactionTemplate tx = new TransactionTemplate(txManager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.requiresNewTx = tx;
@@ -1370,10 +1374,10 @@ public class DaemonClaimAndLifecycleService {
                     .query((rs, i) -> mapTaskMessageRow(rs))
                     .list();
         }
-        return jdbc.sql(LIST_TASK_MESSAGES)
+        return databaseReads.read(Business.TASK_MESSAGES, db -> db.sql(LIST_TASK_MESSAGES)
                 .param("task_id", auth.task().id())
                 .query((rs, i) -> mapTaskMessageRow(rs))
-                .list();
+                .list());
     }
 
     public record TaskUsageEntry(
