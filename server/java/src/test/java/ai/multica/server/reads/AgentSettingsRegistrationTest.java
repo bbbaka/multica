@@ -8,7 +8,7 @@ import org.springframework.mock.env.MockEnvironment;
 
 class AgentSettingsRegistrationTest {
     @Test
-    void kmsRemovesBothSidesOfMcpAssignmentsAndAllEnvironmentHandlers() {
+    void kmsDeploymentsRegisterAllMcpAssignmentsAndEnvironmentHandlers() {
         for (String value : new String[]{"", "configured"}) {
             try (var context = new AnnotationConfigApplicationContext()) {
                 context.setEnvironment(new MockEnvironment().withProperty("MULTICA_DATA_KEY_KMS_KEY_ID", value));
@@ -16,11 +16,8 @@ class AgentSettingsRegistrationTest {
                         AgentEnvironmentController.class, AgentEnvironment.class, AgentBuilderSessions.class,
                         AgentBuilderRuntime.class, AgentConnectedApps.class, AgentDingTalkGroups.class);
                 for (String name : new String[]{"workspaceMcpServers", "agentMcpAssignments", "agentRestoreController",
-                        "agentEnvironmentController", "agentEnvironment"}) {
-                    assertThat(context.containsBeanDefinition(name)).as(name).isEqualTo(value.isEmpty());
-                }
-                for (String name : new String[]{"agentBuilderSessions", "agentBuilderRuntime", "agentConnectedApps",
-                        "agentDingTalkGroups"}) {
+                        "agentEnvironmentController", "agentEnvironment", "agentBuilderSessions",
+                        "agentBuilderRuntime", "agentConnectedApps", "agentDingTalkGroups"}) {
                     assertThat(context.containsBeanDefinition(name)).as(name).isTrue();
                 }
             }

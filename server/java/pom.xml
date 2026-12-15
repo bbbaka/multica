@@ -41,8 +41,34 @@
             </exclusions>
         </dependency>
         <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>kms</artifactId>
+            <version>${aws.sdk.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>commons-logging</groupId>
+                    <artifactId>commons-logging</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3</artifactId>
+            <version>${aws.sdk.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>commons-logging</groupId>
+                    <artifactId>commons-logging</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-websocket</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -81,7 +107,14 @@
             <resource>
                 <directory>../internal/service/builtin_agents</directory>
                 <targetPath>builtin_agents</targetPath>
-                <includes><include>mika/INSTRUCTIONS.md</include></includes>
+                <includes><include>**/*</include></includes>
+            </resource>
+            <resource>
+                <directory>../internal/handler</directory>
+                <includes>
+                    <include>attachment_text_preview.json</include>
+                    <include>reserved_slugs.json</include>
+                </includes>
             </resource>
             <resource>
                 <directory>../migrations</directory>
@@ -94,56 +127,7 @@
                 <directory>../pkg/db/queries</directory>
                 <targetPath>queries</targetPath>
                 <includes>
-                    <include>inbox.sql</include>
-                    <include>inbox_archive.sql</include>
-                    <include>task_usage.sql</include>
-                    <include>project_subscriber.sql</include>
-                    <include>project_resource.sql</include>
-                    <include>project.sql</include>
-                    <include>project_owner_recovery.sql</include>
-                    <include>share_link.sql</include>
-                    <include>invitation.sql</include>
-                    <include>seat_capacity.sql</include>
-                    <include>issue.sql</include>
-                    <include>issue_label.sql</include>
-                    <include>quick_action.sql</include>
-                    <include>search_index.sql</include>
-                    <include>agent_builder.sql</include>
-                    <include>mcp_oauth.sql</include>
-                    <include>squad.sql</include>
-                    <include>workspace_mcp.sql</include>
-                    <include>workspace.sql</include>
-                    <include>dingtalk.sql</include>
-                    <include>connected_apps.sql</include>
-                    <include>mcp_call_log.sql</include>
-                    <include>skill.sql</include>
-                    <include>runtime.sql</include>
-                    <include>task_context_receipt.sql</include>
-                    <include>task_message.sql</include>
-                    <include>member.sql</include>
-                    <include>chat.sql</include>
-                    <include>project_member.sql</include>
-                    <include>issue_property.sql</include>
-                    <include>supplement.sql</include>
-                    <include>agent_invocation_target.sql</include>
-                    <include>agent.sql</include>
-                    <include>user.sql</include>
-                    <include>issue_reaction.sql</include>
-                    <include>attachment.sql</include>
-                    <include>source_context.sql</include>
-                    <include>comment.sql</include>
-                    <include>autopilot.sql</include>
-                    <include>activity.sql</include>
-                    <include>reaction.sql</include>
-                    <include>comment_idempotency.sql</include>
-                    <include>subscriber.sql</include>
-                    <include>issue_unread.sql</include>
-                    <include>notification_preference.sql</include>
-                    <include>issue_status.sql</include>
-                    <include>issue_blocker.sql</include>
-                    <include>issue_workflow.sql</include>
-                    <include>doc.sql</include>
-                    <include>doc_task.sql</include>
+                    <include>*.sql</include>
                 </includes>
             </resource>
         </resources>

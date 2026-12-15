@@ -103,7 +103,8 @@ class HttpBoundary extends OncePerRequestFilter {
                 allowed.addAll(route.getMethodsCondition().getMethods());
             }
         }
-        if (allowed.isEmpty() || allowed.contains(RequestMethod.valueOf(request.getMethod()))) {
+        RequestMethod resolved = RequestMethod.resolve(request.getMethod());
+        if (allowed.isEmpty() || (resolved != null && allowed.contains(resolved))) {
             return true;
         }
         response.setStatus(405);
@@ -114,7 +115,8 @@ class HttpBoundary extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        if (!pluginHost.isEmpty() && pluginHost.equalsIgnoreCase(request.getHeader("Host"))) {
+        if (!pluginHost.isEmpty() && pluginHost.equalsIgnoreCase(request.getHeader("Host"))
+                && !request.getRequestURI().startsWith("/plugin-surfaces/")) {
             response.setStatus(404);
             response.setContentType("text/plain; charset=utf-8");
             response.setHeader("X-Content-Type-Options", "nosniff");

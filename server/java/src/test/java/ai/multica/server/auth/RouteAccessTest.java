@@ -34,7 +34,11 @@ class RouteAccessTest {
             "POST /oauth/register", "POST /oauth/token", "POST /oauth/revoke",
             "OPTIONS /oauth/register", "OPTIONS /oauth/token", "OPTIONS /oauth/revoke",
             "OPTIONS /.well-known/oauth-authorization-server", "OPTIONS /.well-known/openid-configuration",
-            "OPTIONS /.well-known/oauth-protected-resource/{*suffix}", "POST /internal/dispatch");
+            "OPTIONS /.well-known/oauth-protected-resource/{*suffix}", "POST /internal/dispatch",
+            "GET /api/attachments/{id}/signed-download", "GET /api/avatars/{sig}/{*key}",
+            "POST /api/webhooks/autopilots/{token}", "GET /ws", "GET /health/realtime",
+            "GET /api/github/setup", "POST /api/webhooks/github",
+            "POST /api/webhooks/vcs/{connectionId}", "POST /api/webhooks/stripe");
 
     @Autowired RequestMappingHandlerMapping mapping;
     @Autowired MockMvc mvc;

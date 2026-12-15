@@ -1,6 +1,7 @@
 package ai.multica.server.reads;
 
 import ai.multica.server.auth.TaskPermission;
+import ai.multica.server.cloud.EntitlementClient;
 import ai.multica.server.reads.DashboardRuntimeSupport.Bucket;
 import ai.multica.server.reads.DashboardRuntimeSupport.Dimension;
 import ai.multica.server.reads.DashboardRuntimeSupport.Query;
@@ -12,7 +13,6 @@ import java.time.Clock;
 import java.util.LinkedHashMap;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Conditional;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -21,7 +21,6 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/dashboard")
-@Conditional(DashboardRuntimeSupport.SelfHosted.class)
 class DashboardRuntimeController {
     private static final Query DAILY = new Query(Dimension.DAILY, "ListDashboardRunTimeDaily",
             "failed to list daily runtime");
@@ -38,12 +37,16 @@ class DashboardRuntimeController {
     private final DashboardRuntimeSupport reports;
 
     @Autowired
-    DashboardRuntimeController(WorkspaceAccess access, JdbcClient jdbc) {
-        this(access, jdbc, Clock.systemUTC());
+    DashboardRuntimeController(WorkspaceAccess access, JdbcClient jdbc, EntitlementClient entitlements) {
+        this(access, jdbc, entitlements, Clock.systemUTC());
     }
 
     DashboardRuntimeController(WorkspaceAccess access, JdbcClient jdbc, Clock clock) {
-        reports = new DashboardRuntimeSupport(access, jdbc, clock);
+        this(access, jdbc, new EntitlementClient("", ""), clock);
+    }
+
+    DashboardRuntimeController(WorkspaceAccess access, JdbcClient jdbc, EntitlementClient entitlements, Clock clock) {
+        reports = new DashboardRuntimeSupport(access, jdbc, entitlements, clock);
     }
 
     @TaskPermission

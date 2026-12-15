@@ -5,6 +5,8 @@ import static ai.multica.server.reads.AgentCatalogAccess.error;
 import ai.multica.server.RequestJson;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.auth.TaskPermission;
+import ai.multica.server.crypto.AgentSecretCodec;
+import ai.multica.server.crypto.DataKeyException;
 import ai.multica.server.reads.AgentCatalogAccess.Agent;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
@@ -12,7 +14,9 @@ import java.io.IOException;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.function.BiFunction;
-import org.springframework.context.annotation.Conditional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -29,11 +33,10 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/agents/{id}/mcp-servers")
-@Conditional(AgentCatalogController.Unsealed.class)
 class AgentMcpAssignments {
+    private static final Logger LOG = LoggerFactory.getLogger(AgentMcpAssignments.class);
     private static final SqlcQueries MCP = SqlcQueries.load("workspace_mcp.sql");
     private static final String LIST = MCP.statement("ListAgentMcpServers", "agent")
-            .replace("s.config, s.config_sealed", "CASE WHEN s.config_sealed IS NULL THEN s.config END AS config")
             .replace("WHERE ams.agent_id", "WHERE s.workspace_id = :workspace AND ams.agent_id");
     private static final String WORKSPACE = SqlcQueries.load("workspace.sql")
             .statement("LockWorkspaceForChatSessionCreate", "workspace");
@@ -44,11 +47,15 @@ class AgentMcpAssignments {
     private final AgentCatalogAccess access;
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
+    private final AgentSecretCodec secrets;
 
-    AgentMcpAssignments(AgentCatalogAccess access, JdbcClient jdbc, PlatformTransactionManager transactions) {
+    @Autowired
+    AgentMcpAssignments(AgentCatalogAccess access, JdbcClient jdbc, PlatformTransactionManager transactions,
+                        AgentSecretCodec secrets) {
         this.access = access;
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(transactions);
+        this.secrets = secrets == null ? AgentSecretCodec.unconfigured() : secrets;
     }
 
     private record Entry(String type, JsonNode command, JsonNode url) {}
@@ -80,6 +87,19 @@ class AgentMcpAssignments {
         return "unknown";
     }
 
+    static String transport(AgentSecretCodec secrets, UUID workspaceId, UUID serverId, String plain, byte[] sealed) {
+        String config;
+        try {
+            config = (secrets == null ? AgentSecretCodec.unconfigured() : secrets)
+                    .readString(AgentSecretCodec.FIELD_WORKSPACE_MCP_SERVER_CONFIG, workspaceId, plain, sealed);
+        } catch (DataKeyException e) {
+            LOG.error("agent secret: cannot open sealed value field={} row_id={} error={}",
+                    AgentSecretCodec.FIELD_WORKSPACE_MCP_SERVER_CONFIG, serverId, e.getMessage());
+            return "unknown";
+        }
+        return transport(config);
+    }
+
     @TaskPermission
     @GetMapping
     ResponseEntity<?> list(HttpServletRequest request, @PathVariable String id) {
@@ -89,10 +109,14 @@ class AgentMcpAssignments {
     private ResponseEntity<?> servers(ReadContext ctx, Agent agent) {
         try {
             return ResponseEntity.ok(jdbc.sql(LIST).param("agent", agent.id()).param("workspace", ctx.workspaceId())
-                    .query((rs, row) -> new Server(rs.getObject("id", UUID.class), ctx.workspaceId(),
-                            rs.getString("name"), transport(rs.getString("config")), rs.getBoolean("enabled"),
-                            ReadContext.timestamp(rs.getTimestamp("created_at")),
-                            ReadContext.timestamp(rs.getTimestamp("updated_at")))).list());
+                    .query((rs, row) -> {
+                        UUID serverId = rs.getObject("id", UUID.class);
+                        String transport = transport(secrets, ctx.workspaceId(), serverId,
+                                rs.getString("config"), rs.getBytes("config_sealed"));
+                        return new Server(serverId, ctx.workspaceId(), rs.getString("name"), transport,
+                                rs.getBoolean("enabled"), ReadContext.timestamp(rs.getTimestamp("created_at")),
+                                ReadContext.timestamp(rs.getTimestamp("updated_at")));
+                    }).list());
         } catch (DataAccessException e) {
             return error(500, "failed to list the agent's MCP servers");
         }

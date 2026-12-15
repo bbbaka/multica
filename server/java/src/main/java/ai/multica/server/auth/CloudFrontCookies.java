@@ -129,6 +129,15 @@ public final class CloudFrontCookies {
                 + "&Signature=" + encode(signature) + "&Key-Pair-Id=" + keyPair;
     }
 
+    public String signedUrlWithContentDisposition(String raw, String disposition, Instant expiry) {
+        if (raw == null || disposition == null || disposition.isEmpty()) {
+            return signedUrl(raw, expiry);
+        }
+        String encoded = java.net.URLEncoder.encode(disposition, UTF_8);
+        String target = raw + (raw.contains("?") ? "&" : "?") + "response-content-disposition=" + encoded;
+        return signedUrl(target, expiry);
+    }
+
     private static byte[] policy(String resource, Instant expiry) {
         return String.format(Locale.ROOT, POLICY, resource, expiry.getEpochSecond()).getBytes(UTF_8);
     }

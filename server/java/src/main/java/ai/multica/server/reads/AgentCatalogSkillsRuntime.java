@@ -14,7 +14,6 @@ import java.util.ArrayDeque;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.annotation.Conditional;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -27,7 +26,6 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
-@Conditional(AgentCatalogController.Unsealed.class)
 class AgentCatalogSkillsRuntime {
     private static final SqlcQueries AGENTS = SqlcQueries.load("agent.sql");
     private static final String LOCK = AgentCatalogProjection.select(AGENTS.statement("GetAgentForUpdate", "id"))

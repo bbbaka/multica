@@ -5,6 +5,8 @@ import static ai.multica.server.reads.AgentCatalogAccess.error;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.auth.TaskPermission;
+import ai.multica.server.crypto.AgentSecretCodec;
+import ai.multica.server.crypto.DataKeyException;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
@@ -15,7 +17,9 @@ import java.util.HashMap;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.regex.Pattern;
-import org.springframework.context.annotation.Conditional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.ResponseEntity;
@@ -34,12 +38,12 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/workspaces/{id}/mcp-servers")
-@Conditional(AgentCatalogController.Unsealed.class)
 class WorkspaceMcpServers {
+    private static final Logger LOG = LoggerFactory.getLogger(WorkspaceMcpServers.class);
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_-]+");
     private static final SqlcQueries SQL = SqlcQueries.load("workspace_mcp.sql");
     private static final String FIELDS = """
-            id, workspace_id, name, created_at, updated_at, CASE WHEN config_sealed IS NULL THEN config END AS config
+            id, workspace_id, name, created_at, updated_at, config, config_sealed
             """;
     private static final String LIST = SQL.statement("ListWorkspaceMcpServers", "workspace")
             .replace("SELECT *", "SELECT " + FIELDS);
@@ -56,20 +60,28 @@ class WorkspaceMcpServers {
     private final WorkspaceAccess workspace;
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
+    private final AgentSecretCodec secrets;
 
-    WorkspaceMcpServers(WorkspaceAccess workspace, JdbcClient jdbc, PlatformTransactionManager manager) {
+    @Autowired
+    WorkspaceMcpServers(WorkspaceAccess workspace, JdbcClient jdbc, PlatformTransactionManager manager,
+                        AgentSecretCodec secrets) {
         this.workspace = workspace;
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(manager);
         this.tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        this.secrets = secrets == null ? AgentSecretCodec.unconfigured() : secrets;
     }
 
     private record Server(UUID id, UUID workspaceId, String name, String transport,
                           @JsonInclude(JsonInclude.Include.NON_NULL) Long agentCount, String createdAt, String updatedAt) {}
 
-    private static Server project(ResultSet rs, Long count) throws SQLException {
-        return new Server(rs.getObject("id", UUID.class), rs.getObject("workspace_id", UUID.class), rs.getString("name"),
-                AgentMcpAssignments.transport(rs.getString("config")), count, ReadContext.timestamp(rs.getTimestamp("created_at")),
+    private Server project(ResultSet rs, Long count) throws SQLException {
+        UUID serverId = rs.getObject("id", UUID.class);
+        UUID workspaceId = rs.getObject("workspace_id", UUID.class);
+        String transport = AgentMcpAssignments.transport(secrets, workspaceId, serverId,
+                rs.getString("config"), rs.getBytes("config_sealed"));
+        return new Server(serverId, workspaceId, rs.getString("name"), transport, count,
+                ReadContext.timestamp(rs.getTimestamp("created_at")),
                 ReadContext.timestamp(rs.getTimestamp("updated_at")));
     }
 
@@ -140,6 +152,18 @@ class WorkspaceMcpServers {
                 return error(400, "config must be a JSON object");
             }
         }
+        AgentSecretCodec.Columns cols = new AgentSecretCodec.Columns(null, null);
+        if (create || body.data() != null) {
+            try {
+                cols = secrets.writeString(AgentSecretCodec.FIELD_WORKSPACE_MCP_SERVER_CONFIG,
+                        ctx.workspaceId(), body.data(), null);
+            } catch (DataKeyException e) {
+                LOG.error("agent secret: cannot seal value field={} workspace_id={} error={}",
+                        AgentSecretCodec.FIELD_WORKSPACE_MCP_SERVER_CONFIG, ctx.workspaceId(), e.getMessage());
+                return error(500, create ? "failed to create the MCP server" : "failed to update the MCP server");
+            }
+        }
+        var sealedCols = cols;
         try {
             return tx.execute(status -> {
                 if (create && jdbc.sql(WORKSPACE).param("workspace", ctx.workspaceId())
@@ -148,7 +172,8 @@ class WorkspaceMcpServers {
                 }
                 var query = jdbc.sql(create ? CREATE : UPDATE).param("workspace", ctx.workspaceId())
                         .param("name", body.name().isEmpty() ? null : body.name())
-                        .param("config", body.data(), Types.OTHER).param("config_sealed", null, Types.BINARY);
+                        .param("config", sealedCols.plainJson(), Types.OTHER)
+                        .param("config_sealed", sealedCols.sealed(), Types.BINARY);
                 if (create) {
                     query.param("user", ctx.userId());
                 } else {
@@ -160,7 +185,7 @@ class WorkspaceMcpServers {
         } catch (DuplicateKeyException e) {
             return error(409, "an MCP server with this name already exists in the workspace");
         } catch (DataAccessException | TransactionException e) {
-            return create ? error(500, "failed to create the MCP server") : error(404, "MCP server not found");
+            return create ? error(500, "failed to create the MCP server") : error(500, "failed to update the MCP server");
         }
     }
 

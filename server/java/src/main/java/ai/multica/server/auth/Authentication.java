@@ -16,9 +16,17 @@ import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 @Configuration(proxyBeanMethods = false)
-class Authentication implements WebMvcConfigurer, HandlerInterceptor {
-    static final String PAT = "multica.pat";
-    static final String WORKSPACE = "multica.patWorkspaceId";
+public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
+    public static final String PAT = "multica.pat";
+    public static final String WORKSPACE = "multica.patWorkspaceId";
+    public static final String DAEMON_AUTH_PATH = "multica.daemon.authPath";
+    public static final String DAEMON_WORKSPACE_ID = "multica.daemon.workspaceId";
+    public static final String DAEMON_ID = "multica.daemon.id";
+    public static final String DAEMON_OWNER_ID = "multica.daemon.ownerId";
+    public static final String DAEMON_TOKEN_HASH = "multica.daemon.tokenHash";
+    public static final String PLUGIN_BEARER_TOKEN = "multica.plugin.bearerToken";
+    public static final String APPS_RUN_TOKEN = "multica.apps.runToken";
+    public static final String MCP_AUTH = "multica.mcp.auth";
     private final TaskAccess tasks;
     private final SessionTokens sessions;
     private final JdbcClient jdbc;
@@ -39,7 +47,9 @@ class Authentication implements WebMvcConfigurer, HandlerInterceptor {
     }
 
     private record Account(String email, boolean deleted) {}
-    record PersonalToken(UUID id, UUID userId, UUID workspaceId, boolean rest) {}
+    public record PersonalToken(UUID id, UUID userId, UUID workspaceId, boolean rest) {}
+    public record McpPrincipal(String authType, UUID tokenId, UUID grantId, String name, String tokenPrefix,
+                               UUID userId, UUID workspaceId, java.util.List<String> scopes) {}
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws IOException {
@@ -48,6 +58,19 @@ class Authentication implements WebMvcConfigurer, HandlerInterceptor {
                 || method.hasMethodAnnotation(NoSessionRequired.class)
                 || BasicErrorController.class.isAssignableFrom(method.getBeanType())) {
             return true;
+        }
+        String uri = request.getRequestURI();
+        if (uri.equals("/api/daemon") || uri.startsWith("/api/daemon/")) {
+            return authenticateDaemon(request, response);
+        }
+        if (uri.equals("/v1") || uri.startsWith("/v1/")) {
+            return authenticatePluginV1(request, response);
+        }
+        if (isMcpGatewayPath(uri)) {
+            return authenticateMcpGateway(request, response);
+        }
+        if (uri.equals("/api/apps/mcp") || uri.startsWith("/api/apps/mcp/") || uri.equals("/api/apps/lark/proxy")) {
+            return authenticateAppsRunToken(request, response);
         }
         if (!sessions.enabled()) {
             return error(response, 503, "session authentication unavailable");
@@ -223,6 +246,275 @@ class Authentication implements WebMvcConfigurer, HandlerInterceptor {
             return error(response, 401, "user not found");
         }
         return true;
+    }
+
+    private static boolean isMcpGatewayPath(String uri) {
+        if ("/mcp".equals(uri) || "/mcp/".equals(uri) || "/api/mcp".equals(uri) || "/api/mcp/".equals(uri)) {
+            return true;
+        }
+        return uri.matches("^(/api)?/w/[^/]+/mcp/?$");
+    }
+
+    private boolean authenticatePluginV1(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        String header = request.getHeader("Authorization");
+        if (header != null && header.startsWith("Bearer ")) {
+            String raw = header.substring(7).strip();
+            if (raw.startsWith("mpi_") || raw.startsWith("mpc_")) {
+                request.setAttribute(PLUGIN_BEARER_TOKEN, raw);
+                return true;
+            }
+        }
+        String reqId = request.getHeader("X-Request-Id");
+        if (reqId == null || reqId.isBlank()) {
+            reqId = UUID.randomUUID().toString();
+        }
+        response.setHeader("X-Request-Id", reqId);
+        response.setContentType("application/problem+json");
+        response.setStatus(401);
+        response.getOutputStream().write(json.writeValueAsBytes(Map.of(
+                "type", "urn:multica:problem:plugin_bearer_required",
+                "title", "Unauthorized",
+                "status", 401,
+                "code", "plugin_bearer_required",
+                "detail", "plugin bearer token required",
+                "request_id", reqId,
+                "error", "plugin bearer token required")));
+        response.getOutputStream().write('\n');
+        return false;
+    }
+
+    private boolean authenticateAppsRunToken(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        String header = request.getHeader("Authorization");
+        if (header == null || !header.startsWith("Bearer ")) {
+            return plain(response, 401, "missing authorization");
+        }
+        String raw = header.substring(7).strip();
+        if (!raw.startsWith("mca_")) {
+            return plain(response, 401, "invalid token");
+        }
+        request.setAttribute(APPS_RUN_TOKEN, raw);
+        return true;
+    }
+
+    private boolean authenticateDaemon(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        String header = request.getHeader("Authorization");
+        if (header == null || header.isBlank()) {
+            return error(response, 401, "missing authorization header");
+        }
+        if (!header.startsWith("Bearer ")) {
+            return error(response, 401, "invalid authorization format");
+        }
+        String raw = header.substring(7).strip();
+        if (raw.isEmpty()) {
+            return error(response, 401, "invalid authorization format");
+        }
+        if (raw.startsWith("mdt_")) {
+            record DaemonTokenRow(UUID workspaceId, String daemonId, UUID ownerId, java.sql.Timestamp createdAt) {}
+            String hash = AccountPolicy.hash(raw);
+            DaemonTokenRow dt;
+            try {
+                dt = jdbc.sql("""
+                        SELECT workspace_id, daemon_id, owner_id, created_at
+                        FROM daemon_token WHERE token_hash = ? AND expires_at > now()
+                        """).param(hash).query(DaemonTokenRow.class).optional().orElse(null);
+            } catch (DataAccessException e) {
+                return error(response, 503, "daemon token lookup unavailable");
+            }
+            if (dt == null) {
+                return error(response, 401, "invalid or expired daemon token");
+            }
+            UUID ownerId = dt.ownerId();
+            if (ownerId == null && (dt.daemonId() == null || !dt.daemonId().startsWith("qoder-managed-"))) {
+                try {
+                    var owners = jdbc.sql("""
+                            SELECT DISTINCT tt.user_id FROM task_token tt
+                            JOIN agent_task_queue q ON q.id = tt.task_id
+                            JOIN agent_runtime rt ON rt.id = q.runtime_id
+                            WHERE tt.workspace_id = ? AND tt.created_at = ? AND tt.expires_at > now()
+                              AND rt.workspace_id = ? AND rt.daemon_id = ?
+                            LIMIT 2
+                            """).params(dt.workspaceId(), dt.createdAt(), dt.workspaceId(), dt.daemonId()).query(UUID.class).list();
+                    if (owners.size() == 1) {
+                        ownerId = owners.getFirst();
+                    }
+                } catch (DataAccessException ignored) {
+                }
+            }
+            if (ownerId != null && !checkAccount(response, ownerId, null)) {
+                return false;
+            }
+            request.setAttribute(DAEMON_AUTH_PATH, "daemon_token");
+            request.setAttribute(DAEMON_WORKSPACE_ID, dt.workspaceId());
+            request.setAttribute(DAEMON_ID, dt.daemonId());
+            request.setAttribute(DAEMON_OWNER_ID, ownerId);
+            request.setAttribute(DAEMON_TOKEN_HASH, hash);
+            return true;
+        }
+        if (raw.startsWith("mul_")) {
+            PersonalToken token;
+            try {
+                token = jdbc.sql("""
+                        SELECT id, user_id, workspace_id,
+                            (coalesce(cardinality(scopes), 0) = 0 OR 'full' = ANY(scopes)) AS rest
+                        FROM personal_access_token WHERE token_hash = ? AND NOT revoked
+                          AND (expires_at IS NULL OR expires_at > now())
+                        """).param(AccountPolicy.hash(raw)).query(PersonalToken.class).optional().orElse(null);
+            } catch (DataAccessException e) {
+                return error(response, 503, "pat lookup unavailable");
+            }
+            if (token == null) {
+                return error(response, 401, "invalid or expired personal access token");
+            }
+            if (!checkAccount(response, token.userId(), null)) {
+                return false;
+            }
+            if (!token.rest()) {
+                return error(response, 403, "token scope does not allow daemon access");
+            }
+            request.setAttribute(SessionTokens.USER_ID, token.userId());
+            request.setAttribute(PAT, token);
+            request.setAttribute(WORKSPACE, token.workspaceId());
+            request.setAttribute(DAEMON_AUTH_PATH, "pat");
+            return true;
+        }
+        if (raw.startsWith("mat_")) {
+            return error(response, 401, "invalid token");
+        }
+        if (!sessions.enabled()) {
+            return error(response, 503, "session authentication unavailable");
+        }
+        var claims = sessions.parse(raw);
+        if (claims.isEmpty()) {
+            return error(response, 401, "invalid token");
+        }
+        UUID id = parseId(claims.get().userId());
+        if (id == null) {
+            return error(response, 401, "invalid token claims");
+        }
+        if (!checkAccount(response, id, claims.get().email())) {
+            return false;
+        }
+        request.setAttribute(SessionTokens.USER_ID, id);
+        request.setAttribute(DAEMON_AUTH_PATH, "jwt");
+        return true;
+    }
+
+    private boolean authenticateMcpGateway(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        response.setHeader("Access-Control-Allow-Origin", "*");
+        response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, MCP-Protocol-Version");
+        response.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate");
+        String reqPath = request.getRequestURI().replaceFirst("/+$", "");
+        if (reqPath.isEmpty()) {
+            reqPath = "/mcp";
+        }
+        String proto = request.getHeader("X-Forwarded-Proto");
+        proto = proto != null && (proto.startsWith("https") || proto.startsWith("http"))
+                ? proto.split(",")[0].strip() : (request.isSecure() ? "https" : "http");
+        String host = request.getHeader("X-Forwarded-Host");
+        host = host != null && !host.isBlank() ? host.split(",")[0].strip()
+                : (request.getHeader("Host") != null ? request.getHeader("Host") : request.getServerName() + ":" + request.getServerPort());
+        String pub = System.getenv("MULTICA_PUBLIC_URL");
+        String origin = pub != null && !pub.isBlank() ? pub.strip().replaceFirst("/+$", "") : proto + "://" + host;
+        String metaUrl = origin + "/.well-known/oauth-protected-resource" + reqPath;
+
+        String header = request.getHeader("Authorization");
+        if (header == null || !header.startsWith("Bearer ") || header.substring(7).isBlank()) {
+            response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\"");
+            return error(response, 401, "missing bearer token");
+        }
+        String raw = header.substring(7).strip();
+        if (!raw.startsWith("moa_") && !raw.startsWith("mul_")) {
+            response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\", error=\"invalid_token\"");
+            return error(response, 401, "MCP requires an OAuth access token (moa_) or personal access token (mul_)");
+        }
+        String hash = AccountPolicy.hash(raw);
+        if (raw.startsWith("moa_")) {
+            record OAuthRow(UUID tokenId, UUID grantId, UUID userId, UUID workspaceId, String clientName, String tokenPrefix, java.sql.Array scopes) {}
+            OAuthRow row;
+            try {
+                row = jdbc.sql("""
+                        SELECT t.id AS token_id, g.id AS grant_id, g.user_id, g.workspace_id,
+                               COALESCE(c.client_name, '') AS client_name, COALESCE(t.access_token_prefix, 'moa_') AS token_prefix, g.scopes
+                        FROM mcp_oauth_token t
+                        JOIN mcp_oauth_grant g ON g.id = t.grant_id
+                        LEFT JOIN mcp_oauth_client c ON c.client_id = g.client_id
+                        WHERE t.access_token_hash = ? AND t.revoked_at IS NULL AND g.revoked_at IS NULL
+                          AND t.access_expires_at > now()
+                        """).param(hash).query((rs, i) -> new OAuthRow(
+                        rs.getObject("token_id", UUID.class), rs.getObject("grant_id", UUID.class),
+                        rs.getObject("user_id", UUID.class), rs.getObject("workspace_id", UUID.class),
+                        rs.getString("client_name"), rs.getString("token_prefix"), rs.getArray("scopes")))
+                        .optional().orElse(null);
+            } catch (DataAccessException e) {
+                return error(response, 503, "oauth token lookup unavailable");
+            }
+            if (row == null) {
+                response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\", error=\"invalid_token\"");
+                return error(response, 401, "invalid or expired token");
+            }
+            java.util.List<String> scopes = extractScopes(row.scopes());
+            if (!checkAccount(response, row.userId(), null)) {
+                return false;
+            }
+            if (!allowsMcpRead(scopes)) {
+                return error(response, 403, "token scope does not allow MCP access");
+            }
+            request.setAttribute(SessionTokens.USER_ID, row.userId());
+            request.setAttribute(WORKSPACE, row.workspaceId());
+            request.setAttribute(MCP_AUTH, new McpPrincipal("oauth", row.tokenId(), row.grantId(), row.clientName(),
+                    row.tokenPrefix(), row.userId(), row.workspaceId(), scopes));
+            return true;
+        }
+        record PatMcpRow(UUID id, UUID userId, UUID workspaceId, String name, String prefix, java.sql.Array scopes) {}
+        PatMcpRow pat;
+        try {
+            pat = jdbc.sql("""
+                    SELECT id, user_id, workspace_id, name, token_prefix AS prefix, scopes
+                    FROM personal_access_token WHERE token_hash = ? AND NOT revoked
+                      AND (expires_at IS NULL OR expires_at > now())
+                    """).param(hash).query((rs, i) -> new PatMcpRow(
+                    rs.getObject("id", UUID.class), rs.getObject("user_id", UUID.class),
+                    rs.getObject("workspace_id", UUID.class), rs.getString("name"),
+                    rs.getString("prefix"), rs.getArray("scopes"))).optional().orElse(null);
+        } catch (DataAccessException e) {
+            return error(response, 503, "pat lookup unavailable");
+        }
+        if (pat == null) {
+            response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\", error=\"invalid_token\"");
+            return error(response, 401, "invalid token");
+        }
+        java.util.List<String> scopes = extractScopes(pat.scopes());
+        if (!checkAccount(response, pat.userId(), null)) {
+            return false;
+        }
+        if (!allowsMcpRead(scopes)) {
+            return error(response, 403, "token scope does not allow MCP access");
+        }
+        request.setAttribute(SessionTokens.USER_ID, pat.userId());
+        request.setAttribute(WORKSPACE, pat.workspaceId());
+        request.setAttribute(MCP_AUTH, new McpPrincipal("pat", pat.id(), null, pat.name(), pat.prefix(),
+                pat.userId(), pat.workspaceId(), scopes));
+        return true;
+    }
+
+    private static java.util.List<String> extractScopes(java.sql.Array sqlArray) {
+        if (sqlArray == null) {
+            return java.util.List.of();
+        }
+        try {
+            Object raw = sqlArray.getArray();
+            sqlArray.free();
+            if (raw instanceof String[] arr) {
+                return java.util.List.of(arr);
+            }
+        } catch (java.sql.SQLException ignored) {
+        }
+        return java.util.List.of();
+    }
+
+    private static boolean allowsMcpRead(java.util.List<String> scopes) {
+        return scopes.isEmpty() || scopes.contains("full") || scopes.contains("mcp:read") || scopes.contains("mcp:write");
     }
 
     private boolean plain(HttpServletResponse response, int status, String message) throws IOException {

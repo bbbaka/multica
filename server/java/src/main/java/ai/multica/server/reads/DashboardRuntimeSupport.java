@@ -2,6 +2,9 @@ package ai.multica.server.reads;
 
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskActor;
+import ai.multica.server.cloud.EntitlementClient;
+import ai.multica.server.cloud.GateDecision;
+import ai.multica.server.cloud.GateName;
 import jakarta.servlet.http.HttpServletRequest;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -16,21 +19,12 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.UnaryOperator;
-import org.springframework.context.annotation.Condition;
-import org.springframework.context.annotation.ConditionContext;
-import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 final class DashboardRuntimeSupport {
-    // Cloud deployments require a per-workspace entitlement decision and range-view recording.
-    static class SelfHosted implements Condition {
-        @Override
-        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            return context.getEnvironment().getProperty("MULTICA_CLOUD_URL", "").isBlank();
-        }
-    }
+    static final String HEADER_HISTORY_LIMIT = "X-Dashboard-History-Limit-Days";
 
     private static final SqlcQueries QUERIES = SqlcQueries.load("task_usage.sql");
     private static final UUID UNRESOLVED = new UUID(-1L, -1L);
@@ -51,11 +45,17 @@ final class DashboardRuntimeSupport {
             """;
     private final WorkspaceAccess access;
     private final JdbcClient jdbc;
+    private final EntitlementClient entitlements;
     private final Clock clock;
 
     DashboardRuntimeSupport(WorkspaceAccess access, JdbcClient jdbc, Clock clock) {
+        this(access, jdbc, new EntitlementClient("", ""), clock);
+    }
+
+    DashboardRuntimeSupport(WorkspaceAccess access, JdbcClient jdbc, EntitlementClient entitlements, Clock clock) {
         this.access = access;
         this.jdbc = jdbc;
+        this.entitlements = entitlements == null ? new EntitlementClient("", "") : entitlements;
         this.clock = clock;
     }
 
@@ -89,12 +89,18 @@ final class DashboardRuntimeSupport {
     }
 
     <T> ResponseEntity<?> report(HttpServletRequest request, Query report, Mapper<T> mapper, UnaryOperator<List<T>> fold) {
+        return report(request, report, mapper, fold, false);
+    }
+
+    <T> ResponseEntity<?> report(HttpServletRequest request, Query report, Mapper<T> mapper,
+                                 UnaryOperator<List<T>> fold, boolean recordRangeView) {
         UUID actor = (UUID) request.getAttribute(SessionTokens.USER_ID);
-        return access.handle(request, actor, "dashboard-usage", "", ctx -> read(request, ctx, report, mapper, fold));
+        return access.handle(request, actor, "dashboard-usage", "",
+                ctx -> read(request, ctx, report, mapper, fold, recordRangeView));
     }
 
     private <T> ResponseEntity<?> read(HttpServletRequest request, ReadContext ctx, Query report,
-                                        Mapper<T> mapper, UnaryOperator<List<T>> fold) {
+                                        Mapper<T> mapper, UnaryOperator<List<T>> fold, boolean recordRangeView) {
         String projectParam = request.getParameter("project_id");
         UUID project = ReadContext.parseId(projectParam);
         if (project == null && projectParam != null && !projectParam.isEmpty()) {
@@ -129,6 +135,18 @@ final class DashboardRuntimeSupport {
         // The daily chart trims one extra day on the client. The two rankings need exactly N days.
         int daysBack = report.dimension == Dimension.DAILY ? days : days - 1;
         var since = LocalDate.now(clock.withZone(zone)).minusDays(daysBack).atStartOfDay(zone);
+        GateDecision decision = null;
+        int limitDays = 0;
+        if (entitlements.enabled()) {
+            decision = entitlements.gate(ctx.workspaceId(), GateName.DASHBOARD_HISTORY_DAYS);
+            if (decision != null && decision.enforced() && decision.limit() != null && decision.limit() >= 1) {
+                limitDays = (int) Math.min(Integer.MAX_VALUE, decision.limit());
+                var floor = LocalDate.now(clock.withZone(zone)).minusDays(limitDays - 1L).atStartOfDay(zone);
+                if (since.isBefore(floor)) {
+                    since = floor;
+                }
+            }
+        }
         try {
             var query = jdbc.sql(report.sql).param("workspace", ctx.workspaceId())
                     .param("since", Timestamp.from(since.toInstant())).param("project_id", project)
@@ -137,7 +155,16 @@ final class DashboardRuntimeSupport {
                 query.param("tz", zone.getId());
             }
             var rows = query.query((rs, index) -> mapper.map(rs, Bucket.of(rs, report.dimension, restricted))).list();
-            return ResponseEntity.ok(restricted.isEmpty() ? rows : fold.apply(rows));
+            var body = restricted.isEmpty() ? rows : fold.apply(rows);
+            if (recordRangeView && entitlements.enabled() && decision != null) {
+                int returnedDays = (limitDays > 0 && days > limitDays) ? limitDays : days;
+                entitlements.recordDashboardRangeView(ctx.workspaceId(), days, returnedDays, decision);
+            }
+            var response = ResponseEntity.ok();
+            if (limitDays > 0) {
+                response.header(HEADER_HISTORY_LIMIT, Integer.toString(limitDays));
+            }
+            return response.body(body);
         } catch (DataAccessException e) {
             return error(500, report.failure);
         }

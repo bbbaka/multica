@@ -59,9 +59,9 @@ They receive no traffic from Go automatically.
 
 | Method | Paths |
 | --- | --- |
-| GET | `/health`, `/readyz`, `/healthz`, `/api/config` |
-| GET | `/api/share-links/{code}`, `/api/site/star` |
-| POST | `/api/site/star/turns`, `/api/contact-sales`, `/auth/logout` |
+| GET | `/health`, `/readyz`, `/healthz`, `/health/realtime`, `/api/config`, `/api/avatars/{sig}/{*key}`, `/api/themes/store` |
+| GET | `/api/share-links/{code}`, `/api/site/star`, `/api/github/callback`, `/api/webhooks/wecom/{installationId}` |
+| POST | `/api/site/star/turns`, `/api/contact-sales`, `/auth/logout`, `/api/autopilot-webhooks/{token}`, `/api/webhooks/github`, `/api/webhooks/vcs/{connectionId}`, `/api/webhooks/stripe`, `/api/webhooks/lark/{installationId}`, `/api/webhooks/slack/{installationId}`, `/api/webhooks/telegram/{installationId}`, `/api/webhooks/wecom/{installationId}` |
 | GET, OPTIONS | `/.well-known/oauth-protected-resource` and its subpaths, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` |
 | GET | `/oauth/authorize` redirects to the configured web app |
 | POST, OPTIONS | `/oauth/register`, `/oauth/token`, `/oauth/revoke` |
@@ -87,28 +87,34 @@ The delegated routes listed in the next section can also be called directly with
 | Area | Additional direct routes |
 | --- | --- |
 | Login | POST `/auth/send-code`, `/auth/verify-code`, `/auth/google`, `/api/auth/refresh`, `/api/cli-token` |
-| Profile | GET and PATCH `/api/me`, onboarding, cloud waitlist, release notes and star prompt actions |
+| Profile | GET, PATCH and DELETE `/api/me`, account deletion flow, feedback, client usage, theme store, onboarding, cloud waitlist, release notes and star prompt actions |
 | Personal access tokens | GET and POST `/api/tokens`, POST `/api/tokens/current/renew`, DELETE `/api/tokens/{id}` |
+| Workspaces | Create, edit, delete, leave, members, invitations, share links and cloud seat synchronization under `/api/workspaces` |
 | Inbox | List, count, summary, archive pages and facets, snoozed items, individual and bulk updates under `/api/inbox` |
 | Preferences and pins | `/api/issue-view-preferences`, auto-archive prompt, `/api/pins`, `/api/chat/pinned-agents`, workspace pin |
-| Organization | Label and issue view mutations, invitation decline and revocation, share link rotation and revocation |
-| Projects | Create, edit, archive, restore, join, manage members, search, private project overview, activity, subscriptions, resources and optional folders |
-| Issues | List, query, search, grouping, table rows, groups, facets, saved views, detail, children, child progress, duplicates, attachment inventory and timeline |
+| Organization | Label and issue view mutations, invitation acceptance, decline and revocation, share link acceptance, rotation and revocation |
+| Projects | Create, edit, archive, restore, delete, join, manage members, search, private project overview, activity, subscriptions, resources and optional folders |
+| Issues | List, query, search, grouping, table rows, groups, facets, saved views, detail, create, edit, delete, batch mutations, cross-workspace move, collaboration tickets, pull requests, environments, wakeups, children, child progress, duplicates, attachment inventory and timeline |
 | Issue updates | Metadata, labels, reactions, property values, subscribers, subscribe, unsubscribe, subtree opt-out, undo, read and unread |
 | Properties | List, create, read, change and archive definitions under `/api/properties` |
-| Comments | List, pinned comments, idempotency lookup and comment pin, resolution and reaction changes |
-| Task history | Issue active tasks, run history, usage, per-task messages and context receipts |
-| Agents | List, detail, restore, working agents, labels, assigned skills, environment, MCP servers, runtime skill selection, activity and task history |
+| Comments | List, create, edit, delete, sub-issue conversion, pinned comments, idempotency lookup and comment pin, resolution and reaction changes |
+| Tasks and wakeups | Issue active tasks, run history, cancel, rerun, reassign, transcript purge, usage, per-task messages, context receipts and system wakeups |
+| Attachments | Upload, metadata, download, thumbnail and delete under `/api/upload-file` and `/api/attachments`, plus signed public avatars |
+| Agents | List, detail, create, edit, archive, restore, working agents, labels, assigned skills, KMS-enveloped environment and MCP servers, runtime skill selection, activity and task history |
 | Agent Builder | List and create sessions, change runtime, save a draft |
+| Daemon and runtimes | Daemon registration, heartbeat, workspaces, batch task claim, task lifecycle, `/api/daemon/ws`, runtime CRUD, visibility revocation, usage analytics, local skills, model discovery, CLI updates, custom runtime profiles and Qoder Cloud Agents |
+| Chat and realtime | Chat sessions, idempotent message submission, steering supplements, transcript pagination, draft restores, Mika onboarding, chat wakeups and `/ws` |
+| Autopilots | CRUD, collaborators, schedule and webhook triggers, manual trigger, run history and public webhook delivery |
+| Channels, VCS and billing | DingTalk, Lark, Slack, Telegram, WeCom and Weixin integrations, GitHub and self-hosted VCS connections and webhooks, and cloud billing and subscription proxies |
 | Squads | List, involved IDs, detail, create, edit, archive, briefs, roster, member status and role changes |
-| Quick actions | List, create, edit, delete and render a preview on an issue. Keep execution on Go |
+| Quick actions | List, create, edit, delete, render a preview and execute on an issue |
 | Search index | Manifest, initial snapshot and incremental changes under `/api/search-index` |
 | MCP | Call logs, OAuth consent and grant management, workspace MCP server settings |
-| Skills | Catalog, create, edit, delete, supporting files, labels, version history, restore and ClawHub search |
+| Skills | Catalog, create, edit, delete, remote import and refresh, supporting files, labels, version history, restore and ClawHub search |
 | Issue statuses | Create, update, reorder and archive under `/api/issue-statuses` |
 | Workflows | Create, update, delete, handoffs and brief under `/api/issue-workflows`, switch via POST `/api/projects/{id}/workflow` |
-| Documents | Create, edit, search, reorder, collaboration ticket, versions, thread resolution and task runs under `/api/docs`, plus folder creation, rename and deletion |
-| Dashboard | Daily, agent and squad reports for usage, runtime and failures under `/api/dashboard` on self-hosted instances |
+| Documents | Create, edit, move, delete, search, reorder, collaboration ticket, versions, discussion comments, thread resolution and task runs under `/api/docs`, plus folder CRUD and move |
+| Dashboard | Daily, agent and squad reports for usage, runtime and failures under `/api/dashboard` (including cloud entitlement checks when `MULTICA_CLOUD_URL` is configured) |
 
 Verification messages use `SMTP_HOST` and the associated SMTP settings, or `RESEND_API_KEY`.
 With no mail provider, code requests return 503 unless a six-digit `MULTICA_DEV_VERIFICATION_CODE` is explicitly set
@@ -119,29 +125,26 @@ Signed CloudFront cookies require `COOKIE_DOMAIN`, `CLOUDFRONT_DOMAIN`, `CLOUDFR
 Use a Secrets Manager name in `CLOUDFRONT_PRIVATE_KEY_SECRET` or a base64 PEM in `CLOUDFRONT_PRIVATE_KEY`.
 A specified secret takes precedence. A key load failure disables signing.
 
-Issue attachment metadata uses local storage when `S3_BUCKET` is empty. With the `stable_attachment_urls`
-client capability, download links use `MULTICA_PUBLIC_URL` or a relative path if unset.
+Object storage uses local disk under `LOCAL_STORAGE_DIR` when `S3_BUCKET` is empty, or S3 when `S3_BUCKET` is configured.
+With the `stable_attachment_urls` client capability, download links use `MULTICA_PUBLIC_URL` or a relative path if unset.
 For signed CloudFront links, `ATTACHMENT_DOWNLOAD_URL_TTL` accepts a positive Go duration and defaults to 30 minutes.
-A link that requires signing returns 503 if it cannot be signed safely. Keep upload, download and thumbnail routes on Go.
+A link that requires signing returns 503 if it cannot be signed safely.
 
 Direct task tokens (`mat_`) require an active database task and a handler marked with `@TaskPermission`.
 The server validates workspace selectors and checks the participants' roles and project access.
 Triggers can access their own preferences and pins. Inbox access also requires runtime ownership.
-Task tokens cannot delete notifications. Unmarked routes refuse them. Keep daemon traffic and the MCP tool gateway on Go.
+Task tokens cannot delete notifications. Unmarked routes refuse them. Keep the MCP tool gateway, plugin HTTP routes and connected-app routes on Go until ported.
 
 Keep production clients on Go during comparison. Set both `COLLAB_INTERNAL_URL` and `COLLAB_SECRET` to use
-the collaboration service for document edits and flushes. Direct task reads and reads with `flush=true` request a flush.
-Go still handles collaboration callbacks, document moves and deletion, and creating or deleting discussion comments.
+the collaboration service for document and issue edits and flushes. Direct task reads and reads with `flush=true` request a flush.
+Go still handles collaboration callbacks on `COLLAB_CALLBACK_ADDR` and scheduled background workers.
 OAuth consent requires an interactive session. The two servers share authorization codes, grants and token digests.
 The comparison exchanges codes and rotates refresh tokens in both directions on an isolated database.
-WebSocket connections, daemon notifications and cloud seat release still depend on Go.
 Direct inbox summaries for workspace-bound personal tokens are restricted to their bound workspace.
-Dashboard reporting is disabled on the Java listener when `MULTICA_CLOUD_URL` is set.
 
-When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, keep agent list, detail, restore, runtime skill selection,
-agent environment and both agent and workspace MCP server settings on Go. Java excludes these 15 handlers. Keep skill imports and refresh on Go.
+When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, the Java keyring unwraps and seals AES-256-GCM data keys through AWS KMS compatibly with Go `datakey`/`agentsecret`.
 Skill updates accept `base_revision` and return 409 on a conflict. Reload the skill before retrying.
-Cloud project writes requiring entitlement checks return 503 on Java. Use Go for these operations.
+Cloud workspace and entitlement checks talk to `MULTICA_CLOUD_URL` with `MULTICA_CLOUD_INTERNAL_TOKEN` when configured.
 
 ## Private realtime updates
 
@@ -188,7 +191,7 @@ Remove any direct Java routes from the proxy first. No schema rollback is needed
 
 ## Remaining boundaries
 
-The Java listener does not yet run the complete API, identity provider, live collaboration, WebSockets, object storage,
-external integrations or background workers. Keep those on Go. Public storage settings are derived from configuration
-and assume the Go storage service is initialized. The sales form stores an inquiry and publishes a local Spring event.
-External analytics and metrics delivery remain in Go. Keep sales traffic on Go where those consumers are required.
+The Java listener currently serves 594 of the 708 router entries. Keep plugin HTTP controllers and `/v1` plugin endpoints (39 routes),
+the MCP tool gateway (`/mcp`, `/api/mcp`, `/w/{slug}/mcp`, `/api/w/{slug}/mcp`, 40 method entries), connected apps and Composio integrations (35 routes),
+secondary listeners (`COLLAB_CALLBACK_ADDR`, `MAINTENANCE_PORT`, `METRICS_ADDR`) and scheduled background workers on Go until ported.
+External analytics and metrics delivery remain in Go.

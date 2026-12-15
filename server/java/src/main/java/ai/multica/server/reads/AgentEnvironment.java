@@ -2,6 +2,8 @@ package ai.multica.server.reads;
 
 import static ai.multica.server.reads.AgentCatalogAccess.error;
 
+import ai.multica.server.crypto.AgentSecretCodec;
+import ai.multica.server.crypto.DataKeyException;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -14,8 +16,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.annotation.Conditional;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -26,16 +30,15 @@ import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
-@Conditional(AgentCatalogController.Unsealed.class)
 class AgentEnvironment {
+    private static final Logger LOG = LoggerFactory.getLogger(AgentEnvironment.class);
     private static final String READ = """
-            SELECT id, name, owner_id, runtime_id, custom_env_sealed IS NOT NULL AS sealed,
-                CASE WHEN custom_env_sealed IS NULL THEN custom_env END AS custom_env
+            SELECT id, name, owner_id, runtime_id, custom_env, custom_env_sealed
             FROM agent WHERE id = :id AND workspace_id = :workspace AND kind = 'user'
             """;
     private static final SqlcQueries AGENTS = SqlcQueries.load("agent.sql");
     private static final String UPDATE = AGENTS.statement("UpdateAgentCustomEnv", "id", "custom_env")
-            .replace("WHERE id = :id", "WHERE id = :id AND workspace_id = :workspace AND custom_env_sealed IS NULL")
+            .replace("WHERE id = :id", "WHERE id = :id AND workspace_id = :workspace")
             .replace("RETURNING *", "RETURNING id");
     private static final String PROJECT = AgentCatalogProjection.select(
             AGENTS.statement("GetAgentInWorkspace", "id", "workspace"));
@@ -47,15 +50,19 @@ class AgentEnvironment {
     private final TransactionTemplate tx;
     private final AgentCatalogProjection projection;
     private final ApplicationEventPublisher events;
+    private final AgentSecretCodec secrets;
 
+    @Autowired
     AgentEnvironment(JdbcClient jdbc, ObjectMapper json, PlatformTransactionManager manager,
-                     AgentCatalogProjection projection, ApplicationEventPublisher events) {
+                     AgentCatalogProjection projection, ApplicationEventPublisher events,
+                     AgentSecretCodec secrets) {
         this.jdbc = jdbc;
         this.json = json;
         this.tx = new TransactionTemplate(manager);
         this.tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
         this.projection = projection;
         this.events = events;
+        this.secrets = secrets == null ? AgentSecretCodec.unconfigured() : secrets;
     }
 
     private static final class Denied extends RuntimeException {
@@ -77,25 +84,33 @@ class AgentEnvironment {
             if (!AgentCatalogAccess.manager(ctx) && !ctx.userId().equals(rs.getObject("owner_id", UUID.class))) {
                 throw new Denied(403, "only the agent owner or a workspace owner/admin can manage this agent's env", "forbidden");
             }
-            if (rs.getBoolean("sealed")) {
+            String rawEnv;
+            try {
+                rawEnv = secrets.readString(AgentSecretCodec.FIELD_AGENT_CUSTOM_ENV, ctx.workspaceId(),
+                        rs.getString("custom_env"), rs.getBytes("custom_env_sealed"));
+            } catch (DataKeyException e) {
+                LOG.error("agent secret: cannot open sealed value field={} row_id={} error={}",
+                        AgentSecretCodec.FIELD_AGENT_CUSTOM_ENV, agent, e.getMessage());
                 throw new Denied(500, "failed to read env", "error");
             }
             Map<String, String> env = new HashMap<>();
-            try {
-                var values = json.readTree(rs.getString("custom_env"));
-                if (values.isObject()) {
-                    var fields = values.fields();
-                    while (fields.hasNext()) {
-                        var field = fields.next();
-                        if (!field.getValue().isTextual() && !field.getValue().isNull()) {
-                            env.clear();
-                            break;
+            if (rawEnv != null && !rawEnv.isBlank()) {
+                try {
+                    var values = json.readTree(rawEnv);
+                    if (values != null && values.isObject()) {
+                        var fields = values.fields();
+                        while (fields.hasNext()) {
+                            var field = fields.next();
+                            if (!field.getValue().isTextual() && !field.getValue().isNull()) {
+                                env.clear();
+                                break;
+                            }
+                            env.put(field.getKey(), field.getValue().asText(""));
                         }
-                        env.put(field.getKey(), field.getValue().asText(""));
                     }
+                } catch (JsonProcessingException invalid) {
+                    throw new Denied(500, "failed to read env", "error");
                 }
-            } catch (JsonProcessingException invalid) {
-                throw new Denied(500, "failed to read env", "error");
             }
             return new Row(agent, rs.getString("name"), rs.getObject("runtime_id", UUID.class), env);
         }).optional().orElseThrow(() -> new Denied(404, "agent not found", "not_found"));
@@ -181,9 +196,18 @@ class AgentEnvironment {
     }
 
     private ObjectNode persist(ReadContext ctx, Row row, Plan plan, boolean batch) {
+        AgentSecretCodec.Columns cols;
+        try {
+            cols = secrets.writeString(AgentSecretCodec.FIELD_AGENT_CUSTOM_ENV, ctx.workspaceId(),
+                    json.valueToTree(plan.env()).toString(), "{}");
+        } catch (DataKeyException e) {
+            LOG.error("agent secret: cannot seal value field={} row_id={} error={}",
+                    AgentSecretCodec.FIELD_AGENT_CUSTOM_ENV, row.id(), e.getMessage());
+            throw new Denied(500, "failed to encrypt env", "error");
+        }
         jdbc.sql(UPDATE).param("workspace", ctx.workspaceId()).param("id", row.id())
-                .param("custom_env", json.valueToTree(plan.env()).toString(), Types.OTHER)
-                .param("custom_env_sealed", null, Types.BINARY).query(UUID.class).single();
+                .param("custom_env", cols.plainJson(), Types.OTHER)
+                .param("custom_env_sealed", cols.sealed(), Types.BINARY).query(UUID.class).single();
         var details = json.createObjectNode();
         keys(details, "added_keys", plan.added(), batch);
         keys(details, "changed_keys", plan.changed(), batch);

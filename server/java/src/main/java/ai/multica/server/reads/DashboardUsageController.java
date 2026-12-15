@@ -1,6 +1,7 @@
 package ai.multica.server.reads;
 
 import ai.multica.server.auth.TaskPermission;
+import ai.multica.server.cloud.EntitlementClient;
 import ai.multica.server.reads.DashboardRuntimeSupport.Bucket;
 import ai.multica.server.reads.DashboardRuntimeSupport.Dimension;
 import ai.multica.server.reads.DashboardRuntimeSupport.Query;
@@ -12,7 +13,6 @@ import java.time.Clock;
 import java.util.LinkedHashMap;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Conditional;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -21,7 +21,6 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/dashboard/usage")
-@Conditional(DashboardRuntimeSupport.SelfHosted.class)
 class DashboardUsageController {
     private static final Query DAILY = new Query(Dimension.DAILY, "ListDashboardUsageDaily", "failed to list usage");
     private static final Query AGENT = new Query(Dimension.AGENT, "ListDashboardUsageByAgent", "failed to list usage by agent");
@@ -29,34 +28,39 @@ class DashboardUsageController {
     private final DashboardRuntimeSupport reports;
 
     @Autowired
-    DashboardUsageController(WorkspaceAccess access, JdbcClient jdbc) {
-        this(access, jdbc, Clock.systemUTC());
+    DashboardUsageController(WorkspaceAccess access, JdbcClient jdbc, EntitlementClient entitlements) {
+        this(access, jdbc, entitlements, Clock.systemUTC());
     }
 
     DashboardUsageController(WorkspaceAccess access, JdbcClient jdbc, Clock clock) {
-        reports = new DashboardRuntimeSupport(access, jdbc, clock);
+        this(access, jdbc, new EntitlementClient("", ""), clock);
+    }
+
+    DashboardUsageController(WorkspaceAccess access, JdbcClient jdbc, EntitlementClient entitlements, Clock clock) {
+        reports = new DashboardRuntimeSupport(access, jdbc, entitlements, clock);
     }
 
     @TaskPermission
     @GetMapping("/daily")
     ResponseEntity<?> daily(HttpServletRequest request) {
-        return report(request, DAILY);
+        return report(request, DAILY, false);
     }
 
     @TaskPermission
     @GetMapping("/by-agent")
     ResponseEntity<?> byAgent(HttpServletRequest request) {
-        return report(request, AGENT);
+        return report(request, AGENT, true);
     }
 
     @TaskPermission
     @GetMapping("/by-squad")
     ResponseEntity<?> bySquad(HttpServletRequest request) {
-        return report(request, SQUAD);
+        return report(request, SQUAD, false);
     }
 
-    private ResponseEntity<?> report(HttpServletRequest request, Query query) {
-        return reports.report(request, query, DashboardUsageController::row, DashboardUsageController::fold);
+    private ResponseEntity<?> report(HttpServletRequest request, Query query, boolean recordRangeView) {
+        return reports.report(request, query, DashboardUsageController::row, DashboardUsageController::fold,
+                recordRangeView);
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

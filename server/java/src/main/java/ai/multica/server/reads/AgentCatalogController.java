@@ -13,11 +13,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
-import org.springframework.context.annotation.Condition;
-import org.springframework.context.annotation.ConditionContext;
-import org.springframework.context.annotation.Conditional;
 import org.springframework.core.env.Environment;
-import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -28,14 +24,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/agents")
-@Conditional(AgentCatalogController.Unsealed.class)
 class AgentCatalogController {
-    static class Unsealed implements Condition {
-        @Override
-        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
-            return context.getEnvironment().getProperty("MULTICA_DATA_KEY_KMS_KEY_ID", "").isBlank();
-        }
-    }
 
     private static final SqlcQueries AGENTS = SqlcQueries.load("agent.sql");
     private static final String ACTIVE = AGENTS.statement("ListAgents", "workspace");

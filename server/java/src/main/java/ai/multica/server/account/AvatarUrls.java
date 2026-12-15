@@ -117,6 +117,36 @@ public class AvatarUrls {
         return value;
     }
 
+    public boolean verifySignature(String key, String sig) {
+        return signingKey != null && key != null && !key.isEmpty() && sig != null
+                && MessageDigest.isEqual(signature(key).getBytes(StandardCharsets.UTF_8),
+                        sig.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public boolean isPublishable(String key) {
+        return key != null && publishable(key);
+    }
+
+    public static String contentType(String key) {
+        if (key == null) {
+            return null;
+        }
+        int dot = key.lastIndexOf('.');
+        if (dot < 0) {
+            return null;
+        }
+        return switch (key.substring(dot).toLowerCase(Locale.ROOT)) {
+            case ".png" -> "image/png";
+            case ".jpg", ".jpeg" -> "image/jpeg";
+            case ".gif" -> "image/gif";
+            case ".webp" -> "image/webp";
+            case ".avif" -> "image/avif";
+            case ".bmp" -> "image/bmp";
+            case ".ico" -> "image/x-icon";
+            default -> null;
+        };
+    }
+
     private static boolean image(String key) {
         int dot = key.lastIndexOf('.');
         return dot >= 0 && IMAGES.contains(key.substring(dot).toLowerCase(Locale.ROOT));

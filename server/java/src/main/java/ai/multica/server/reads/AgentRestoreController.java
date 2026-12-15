@@ -12,7 +12,6 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.annotation.Conditional;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
@@ -25,7 +24,6 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
-@Conditional(AgentCatalogController.Unsealed.class)
 class AgentRestoreController {
     private static final SqlcQueries AGENTS = SqlcQueries.load("agent.sql");
     private static final String RESTORE = AGENTS.statement("RestoreAgent", "id")

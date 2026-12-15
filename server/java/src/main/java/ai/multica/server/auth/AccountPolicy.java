@@ -12,7 +12,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 @Component
-final class AccountPolicy {
+public final class AccountPolicy {
     private static final Pattern LOCAL = Pattern.compile("[a-z0-9!#$%&'+/=?^_`{|}~-]+(?:\\.[a-z0-9!#$%&'+/=?^_`{|}~-]+)*");
     private static final Pattern LABEL = Pattern.compile("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?");
     // Hashes of the temporary account restrictions in internal/auth/temporary_disabled_users.go.
@@ -48,11 +48,11 @@ final class AccountPolicy {
         }
     }
 
-    static String normalize(String value) {
+    public static String normalize(String value) {
         return value == null ? "" : value.strip().toLowerCase(Locale.ROOT);
     }
 
-    static String hash(String value) {
+    public static String hash(String value) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest);
@@ -61,12 +61,12 @@ final class AccountPolicy {
         }
     }
 
-    static boolean disabled(String userId, String email) {
+    public static boolean disabled(String userId, String email) {
         return (userId != null && DISABLED_IDS.contains(hash(normalize(userId))))
                 || (email != null && DISABLED_EMAILS.contains(hash(normalize(email))));
     }
 
-    boolean allows(String email) {
+    public boolean allows(String email) {
         if (emails.isEmpty() && domains.isEmpty()) {
             return true;
         }

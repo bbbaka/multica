@@ -1,6 +1,8 @@
 package ai.multica.server.reads;
 
 import ai.multica.server.account.AvatarUrls;
+import ai.multica.server.auth.TaskActor;
+import ai.multica.server.crypto.AgentSecretCodec;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -16,13 +18,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Service;
 
 @Service
-class AgentCatalogProjection {
+public class AgentCatalogProjection {
     private static final String TARGETS = SqlcQueries.load("agent_invocation_target.sql")
             .statement("ListAgentInvocationTargetsByAgentIDs");
     private static final String RUNTIMES = SqlcQueries.load("runtime.sql").statement("GetAgentRuntimes")
@@ -38,34 +42,55 @@ class AgentCatalogProjection {
     private final JdbcClient jdbc;
     private final ObjectMapper json;
     private final AvatarUrls avatars;
+    private final AgentSecretCodec secrets;
     private final String mika;
 
-    AgentCatalogProjection(JdbcClient jdbc, ObjectMapper json, AvatarUrls avatars) throws IOException {
+    @Autowired
+    public AgentCatalogProjection(JdbcClient jdbc, ObjectMapper json, AvatarUrls avatars, AgentSecretCodec secrets)
+            throws IOException {
         this.jdbc = jdbc;
         this.json = json;
         this.avatars = avatars;
+        this.secrets = secrets == null ? AgentSecretCodec.unconfigured() : secrets;
         this.mika = new ClassPathResource("builtin_agents/mika/INSTRUCTIONS.md")
                 .getContentAsString(StandardCharsets.UTF_8).replaceFirst("\n+$", "");
     }
 
-    // Never transfer a sealed field's plaintext twin to the application. A deployment
-    // configured for KMS uses the Go catalog handlers instead.
-    static String select(String sql) {
+    AgentCatalogProjection(JdbcClient jdbc, ObjectMapper json, AvatarUrls avatars) throws IOException {
+        this(jdbc, json, avatars, AgentSecretCodec.unconfigured());
+    }
+
+    public static String select(String sql) {
         return sql.replace("SELECT * FROM agent", """
                 SELECT id, workspace_id, runtime_id, name, description, instructions, conversation_starters,
                        system_key, avatar_url, runtime_mode, runtime_config, composio_toolkit_allowlist,
                        visibility, permission_mode, status, max_concurrent_tasks, model, thinking_level,
                        service_tier, tool_details_visibility, owner_id, disabled_runtime_skills,
                        created_at, updated_at, archived_at, archived_by,
-                       CASE WHEN custom_env_sealed IS NULL THEN custom_env END AS custom_env,
-                       CASE WHEN custom_args_sealed IS NULL THEN custom_args END AS custom_args,
-                       CASE WHEN mcp_config_sealed IS NULL THEN mcp_config END AS mcp_config
+                       custom_env, custom_env_sealed, custom_args, custom_args_sealed, mcp_config, mcp_config_sealed
                 FROM agent""");
     }
 
-    record Viewer(UUID member, boolean manager, boolean alwaysRedact, boolean apps) {
-        static Viewer broadcast() {
+    public record Viewer(UUID member, boolean manager, boolean alwaysRedact, boolean apps) {
+        public static Viewer broadcast() {
             return new Viewer(null, false, true, true);
+        }
+    }
+
+    public String mikaInstructions(String name) {
+        String trimmed = name == null ? "" : name.strip();
+        return mika.replace("{{AGENT_NAME}}", trimmed.isEmpty() ? "Mika" : trimmed);
+    }
+
+    public Viewer viewer(ReadContext ctx, TaskActor task, boolean apps) {
+        try {
+            boolean always = Boolean.TRUE.equals(jdbc.sql("""
+                    SELECT COALESCE(settings->'always_redact_env' = 'true'::jsonb, false) FROM workspace WHERE id = ?
+                    """).param(ctx.workspaceId()).query(Boolean.class).single());
+            return new Viewer(task == null ? ctx.userId() : null, AgentCatalogAccess.manager(ctx),
+                    task != null || always, apps);
+        } catch (DataAccessException e) {
+            return Viewer.broadcast();
         }
     }
 
@@ -93,7 +118,7 @@ class AgentCatalogProjection {
         return item;
     }
 
-    ObjectNode project(ResultSet rs, Viewer viewer) throws SQLException {
+    public ObjectNode project(ResultSet rs, Viewer viewer) throws SQLException {
         var item = identity(rs);
         for (String key : STRINGS) {
             String value = rs.getString(key);
@@ -108,8 +133,7 @@ class AgentCatalogProjection {
         if (system != null && !system.isEmpty()) {
             item.put("system_key", system);
             if ("mika".equals(system)) {
-                String name = rs.getString("name").strip();
-                item.put("system_instructions", mika.replace("{{AGENT_NAME}}", name.isEmpty() ? "Mika" : name));
+                item.put("system_instructions", mikaInstructions(rs.getString("name")));
             }
         }
         item.putArray("invocation_targets");
@@ -118,7 +142,7 @@ class AgentCatalogProjection {
         item.set("disabled_runtime_skills", typedArray(rs.getString("disabled_runtime_skills"), RUNTIME_FIELDS));
         boolean owner = viewer.member() != null && viewer.member().equals(rs.getObject("owner_id", UUID.class));
         boolean redact = viewer.alwaysRedact() || (!owner && !viewer.manager());
-        AgentCatalogSecrets.populate(json, rs, item, redact, viewer.apps(), owner);
+        AgentCatalogSecrets.populate(json, secrets, rs, item, redact, viewer.apps(), owner);
         return item;
     }
 
@@ -154,7 +178,7 @@ class AgentCatalogProjection {
         return result;
     }
 
-    void targets(Map<UUID, ObjectNode> agents) {
+    public void targets(Map<UUID, ObjectNode> agents) {
         if (agents.isEmpty()) {
             return;
         }
@@ -179,7 +203,7 @@ class AgentCatalogProjection {
         }
     }
 
-    void skills(UUID workspace, Map<UUID, ObjectNode> agents, UUID agentId) {
+    public void skills(UUID workspace, Map<UUID, ObjectNode> agents, UUID agentId) {
         if (agents.isEmpty()) {
             return;
         }
@@ -193,7 +217,7 @@ class AgentCatalogProjection {
         });
     }
 
-    void runtimes(ReadContext ctx, Map<UUID, ObjectNode> agents) {
+    public void runtimes(ReadContext ctx, Map<UUID, ObjectNode> agents) {
         if (AgentCatalogAccess.manager(ctx)) {
             return;
         }
