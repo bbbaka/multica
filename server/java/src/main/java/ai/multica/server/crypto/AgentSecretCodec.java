@@ -68,6 +68,7 @@ public final class AgentSecretCodec {
     private final DataKeyKeyring keyring;
     private final boolean writeSealed;
     private final JdbcClient jdbc;
+    private volatile boolean missingConfiguration;
 
     @Autowired
     public AgentSecretCodec(
@@ -432,8 +433,14 @@ public final class AgentSecretCodec {
         LOG.warn("agent secret encryption is not configured: agent env, args and MCP config are stored unencrypted");
     }
 
+    /** Block new plaintext writes immediately while an unconfigured replica drains. */
+    boolean checkForKeyActivation() {
+        if (keyring == null && jdbc != null && queryKeyCount() > 0) missingConfiguration = true;
+        return missingConfiguration;
+    }
+
     private boolean cannotSeal() {
-        return keyring != null && writeSealed && keyring.inUse() && !keyring.hasKey();
+        return missingConfiguration || (keyring != null && writeSealed && keyring.inUse() && !keyring.hasKey());
     }
 
     private long queryKeyCount() {

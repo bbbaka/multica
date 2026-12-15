@@ -157,7 +157,11 @@ OAuth consent requires an interactive session. The two servers share authorizati
 The comparison exchanges codes and rotates refresh tokens in both directions on an isolated database.
 Direct inbox summaries for workspace-bound personal tokens are restricted to their bound workspace.
 
-When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, the Java keyring unwraps and seals AES-256-GCM data keys through AWS KMS compatibly with Go `datakey`/`agentsecret`.
+When `MULTICA_DATA_KEY_KMS_KEY_ID` is set, the Java keyring uses AWS KMS for the same data keys as the Go server.
+The primary and worker roles check for encrypted agent settings before startup. Without KMS configuration
+they refuse to start if keys or sealed settings are present. If the first key appears after startup,
+the five-minute watcher blocks new plaintext secret writes and closes that instance. Configure all
+writers before adding a key. Standalone comparison processes retain lazy database initialization.
 Skill updates accept `base_revision` and return 409 on a conflict. Reload the skill before retrying.
 Cloud workspace and entitlement checks talk to `MULTICA_CLOUD_URL` with `MULTICA_CLOUD_INTERNAL_TOKEN` when configured.
 

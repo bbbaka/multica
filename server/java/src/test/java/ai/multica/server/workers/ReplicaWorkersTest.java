@@ -41,6 +41,31 @@ class ReplicaWorkersTest {
     }
 
     @Test
+    void shutdownLetsAnInFlightOperationCommitWithoutStartingAnother() throws Exception {
+        var started = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var completed = new AtomicInteger();
+        var workers = new ReplicaWorkers(List.of(new ReplicaJob("short", Duration.ZERO,
+                Duration.ofMillis(1), Duration.ofSeconds(30), () -> {
+                    started.countDown();
+                    finish.await();
+                    completed.incrementAndGet();
+                })));
+        workers.start();
+        try {
+            assertThat(started.await(15, TimeUnit.SECONDS)).isTrue();
+            Thread stopping = Thread.startVirtualThread(workers::stop);
+            org.awaitility.Awaitility.await().pollInterval(Duration.ofMillis(5)).until(() -> !workers.isRunning());
+            finish.countDown();
+            stopping.join();
+            assertThat(completed).hasValue(1);
+        } finally {
+            finish.countDown();
+            workers.stop();
+        }
+    }
+
+    @Test
     void deadlineAndShutdownInterruptActiveWorkWithoutConcurrentReentry() throws Exception {
         var second = new CountDownLatch(1);
         var attempts = new AtomicInteger();

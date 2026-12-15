@@ -36,11 +36,13 @@ final class ReplicaWorkers implements SmartLifecycle {
 
     private void loop(ReplicaJob job) {
         Thread action = null;
+        long deadline = 0;
         try {
             Thread.sleep(job.initialDelay());
             int remainingRuns = job.runLimit();
             while (running && !Thread.currentThread().isInterrupted()) {
                 long start = System.nanoTime();
+                deadline = start + job.timeout().toNanos();
                 action = Thread.ofVirtual().name("worker-" + job.name()).start(() -> {
                     try {
                         job.action().run();
@@ -62,11 +64,15 @@ final class ReplicaWorkers implements SmartLifecycle {
             }
         } catch (InterruptedException stop) {
             if (action != null && action.isAlive()) {
-                action.interrupt();
                 try {
-                    action.join(Duration.ofSeconds(4));
+                    // Interrupting a virtual thread in JDBC closes the socket. Let a short query finish first.
+                    long drain = Math.min(deadline - System.nanoTime(), TimeUnit.SECONDS.toNanos(1));
+                    if (drain <= 0 || !action.join(Duration.ofNanos(drain))) {
+                        action.interrupt();
+                        action.join(Duration.ofSeconds(3));
+                    }
                 } catch (InterruptedException ignored) {
-                    // The shutdown signal is restored below.
+                    action.interrupt();
                 }
             }
             Thread.currentThread().interrupt();
