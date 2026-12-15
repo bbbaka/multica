@@ -1,6 +1,7 @@
 package ai.multica.server.channels;
 
 import java.time.Duration;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -9,6 +10,8 @@ import java.util.UUID;
  */
 public interface ChannelTextSender {
     default boolean ownsConnection(UUID installationId) { return true; }
+
+    default Set<UUID> ownedWecomInstallations() { return Set.of(); }
 
     String send(UUID taskId, String body, String placeholderId) throws DeliveryException, InterruptedException;
 

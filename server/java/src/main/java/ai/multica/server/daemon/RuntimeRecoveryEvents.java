@@ -1,5 +1,6 @@
 package ai.multica.server.daemon;
 
+import ai.multica.server.channels.delivery.ChannelReplyPending;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.tasks.TaskRecord;
 import ai.multica.server.tasks.TaskWakeupBroadcaster;
@@ -51,6 +52,9 @@ final class RuntimeRecoveryEvents {
         UUID workspace = jdbc.sql("SELECT workspace_id FROM agent WHERE id=:agent").param("agent", task.agentId())
                 .query(UUID.class).optional().orElse(null);
         if (workspace == null) return;
+        if (task.chatSessionId() != null && "task:failed".equals(type) && Boolean.FALSE.equals(extra.get("retry_pending"))) {
+            events.publishEvent(new ChannelReplyPending(workspace, task.id()));
+        }
         TaskAudience audience = TaskAudience.resolve(jdbc, task, workspace);
         if (!audience.allowed()) return;
         var payload = new LinkedHashMap<>(extra);

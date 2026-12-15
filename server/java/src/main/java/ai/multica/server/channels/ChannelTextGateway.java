@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -18,6 +19,14 @@ final class ChannelTextGateway implements ChannelTextSender {
     ChannelTextGateway(JdbcClient jdbc, List<ChannelProvider> providers) {
         this.jdbc = jdbc;
         this.providers = providers;
+    }
+
+    @Override
+    public Set<UUID> ownedWecomInstallations() {
+        for (var provider : providers) {
+            if (provider instanceof WecomProvider wecom) return wecom.ownedInstallations();
+        }
+        return Set.of();
     }
 
     @Override

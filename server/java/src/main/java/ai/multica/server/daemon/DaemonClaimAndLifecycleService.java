@@ -1,5 +1,6 @@
 package ai.multica.server.daemon;
 
+import ai.multica.server.channels.delivery.ChannelReplyPending;
 import ai.multica.server.UuidV7;
 import ai.multica.server.chat.ChatWakeupDispatcher;
 import ai.multica.server.daemon.DaemonAccessService.AuthorizedTask;
@@ -2079,6 +2080,7 @@ public class DaemonClaimAndLifecycleService {
                         req == null || req.session_id() == null || req.session_id().isBlank() ? null : sessionId,
                         req == null || req.work_dir() == null || req.work_dir().isBlank() ? null : workDir,
                         retiredSession);
+                events.publishEvent(new ChannelReplyPending(auth.workspaceId(), row.id()));
             }
             return new Completion(row, queued);
         });
@@ -2255,6 +2257,9 @@ public class DaemonClaimAndLifecycleService {
 
             TaskRecord retryRow = taskRecovery.retryInTransaction(failedRow);
             if (retryRow != null && failedRow.chatSessionId() != null) taskRecovery.retainChatForRetry(failedRow);
+            if (retryRow == null && failedRow.chatSessionId() != null) {
+                events.publishEvent(new ChannelReplyPending(auth.workspaceId(), failedRow.id()));
+            }
             return new FailOutcome(failedRow, retryRow, chatRecovery.requeueSupplements(failedRow));
         });
 

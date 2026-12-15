@@ -38,6 +38,10 @@ final class WecomProvider implements ChannelProvider {
 
     @Override public String platform() { return "wecom"; }
 
+    java.util.Set<UUID> ownedInstallations() {
+        return links.keySet().stream().filter(this::ownsConnection).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
     boolean ownsConnection(UUID id) {
         Link link = links.get(id);
         return link != null && link.owner().getAsBoolean();
