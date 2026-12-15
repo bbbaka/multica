@@ -49,31 +49,22 @@ The default build in `server/bin/java` excludes this code and its queries.
 Without the database and Redis variables, Maven skips the corresponding integration suites.
 Database tests use rollback transactions or committed, isolated fixtures with explicit cleanup for multi-connection tests.
 Redis tests remove their own keys. SMTP, Resend and OAuth tests use local fixtures.
-Reserve an additional disposable loopback Redis database for the router comparison. It leaves a bounded test stream.
-The Go tests bind the mail port on loopback to capture the code in memory.
-The router comparison below creates fixtures in the test database. Never run it against a live deployment.
+After building both profiles, run the live comparison from the repository root with Python 3.9 or later.
+Keep `MULTICA_TEST_DATABASE_URL` and `MULTICA_TEST_JAVA_ROUTES` from the builds above. Select two
+additional disposable loopback Redis databases. The comparison creates fixtures and leaves bounded streams.
+Use disposable data only.
 
 ```sh
-(
-  set -eu
-  export JWT_SECRET="$(openssl rand -hex 32)"
-  export MULTICA_JAVA_SECRET="$(openssl rand -hex 32)"
-  export MULTICA_VERIFICATION_CODE_SECRET="$(openssl rand -hex 32)"
-  export MULTICA_TEST_JAVA_PORT=8081
-  export MULTICA_TEST_MAIL_PORT=8082
-  export MULTICA_TEST_JAVA_RELAY_REDIS_URL=redis://127.0.0.1:6379/3
-  export MULTICA_JAVA_PREFERENCE_WRITES=true
-  REDIS_URL="$MULTICA_TEST_JAVA_RELAY_REDIS_URL" MULTICA_JAVA_REALTIME_RELAY=true REALTIME_RELAY_SHARDS=1 \
-  SMTP_HOST="" RESEND_API_KEY=local-test RESEND_BASE_URL="http://127.0.0.1:$MULTICA_TEST_MAIL_PORT/" \
-    PORT="$MULTICA_TEST_JAVA_PORT" java -jar server/bin/java/multica-server.jar &
-  pid=$!
-  trap 'kill "$pid" 2>/dev/null || true' EXIT
-  curl --retry 30 --retry-all-errors --retry-delay 1 -fsS "http://127.0.0.1:$MULTICA_TEST_JAVA_PORT/readyz"
-  cd server
-  go test -race -v -count=1 ./cmd/server -run '^TestJava(Backend|AppsParity|DaemonLiveClient)'
-  go test -race -v -count=1 ./internal/daemon -run '^TestJavaServerWebSocketClient$'
-)
+export MULTICA_TEST_JAVA_RELAY_REDIS_URL=redis://127.0.0.1:6379/3
+export MULTICA_TEST_REALTIME_REDIS_URL=redis://127.0.0.1:6379/4
+python3 server/java/verify-live.py
 ```
+
+The runner starts the standard jar on loopback with generated credentials and calls it with Go clients
+under the race detector. It exercises both feature configurations, the daemon control transport, and
+sharded, dual and legacy realtime relays across three JVMs. Local HTTP servers handle mail, app provider
+and collaboration traffic. Worker and event processing stay off during this comparison.
+The runner fails on skipped comparisons or missing required tests.
 
 ## HTTP endpoints
 

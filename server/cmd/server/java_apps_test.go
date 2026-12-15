@@ -143,7 +143,8 @@ func TestJavaAppsParity(t *testing.T) {
 			t.Fatalf("invalid state redirect differs at %s", path)
 		}
 	}
-	if os.Getenv("COMPOSIO_BASE_URL") == "http://127.0.0.1:18143" {
+	provider, err := url.Parse(os.Getenv("COMPOSIO_BASE_URL"))
+	if err == nil && provider.Scheme == "http" && provider.Hostname() == "127.0.0.1" && provider.Port() != "" {
 		for range 2 {
 			rec := authenticatedRequest(direct, "POST", "/api/apps/mcp", token, `{"id":1,"method":"tools/call","params":{"name":"apps_request_connection","arguments":{"app":"gmail","summary":"Read mail"}}}`)
 			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "requested:") {
@@ -162,7 +163,9 @@ func TestJavaAppsParity(t *testing.T) {
 		}
 		compare("POST", "/api/app-requests/"+request+"/approve", memberToken, "{}", 403)
 		compare("POST", "/api/app-requests/"+request+"/approve", testToken, "{}", 409)
-		testJavaAppsProvider(t, fx, direct, original, agent, token, request)
+		t.Run("LoopbackProvider", func(t *testing.T) {
+			testJavaAppsProvider(t, fx, direct, original, agent, token, request, provider.Port())
+		})
 		compare("POST", "/api/app-requests/"+request+"/reject", testToken, "{}", 409)
 		compare("GET", "/api/app-calls?issue_id="+issue, memberToken, "", 200)
 		compare("GET", "/api/app-requests?issue_id="+issue, testToken, "", 200)
@@ -174,9 +177,9 @@ func TestJavaAppsParity(t *testing.T) {
 	}
 }
 
-func testJavaAppsProvider(t *testing.T, fx *testutil.Fixture, direct, original http.Handler, agent, token, request string) {
+func testJavaAppsProvider(t *testing.T, fx *testutil.Fixture, direct, original http.Handler, agent, token, request, port string) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:18143")
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
 	if err != nil {
 		t.Fatal(err)
 	}
