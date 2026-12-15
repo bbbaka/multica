@@ -32,8 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
@@ -69,7 +68,6 @@ class WorkspaceEntitlementService {
     private static final String GET_SEAT_INTENT = SEAT_SQL.statement("GetSeatCapacityIntent", "operation_token");
     private static final String MARK_SEAT_DELIVERED =
             SEAT_SQL.statement("MarkSeatCapacityIntentDelivered", "operation_token", "action");
-    private static final String MARK_SEAT_FAILED = SEAT_SQL.statement("MarkSeatCapacityIntentFailed");
     private static final String TRANSITION_SEAT_INTENT = SEAT_SQL.statement("TransitionSeatCapacityIntent");
     private static final String DELETE_SEAT_INTENT_FOR_ACTION =
             SEAT_SQL.statement("DeleteSeatCapacityIntentForAction", "operation_token", "action");
@@ -189,19 +187,24 @@ class WorkspaceEntitlementService {
     private final CloudClient cloudClient;
     private final FeatureFlagHelper featureFlags;
     private final ObjectMapper json;
-    private final ConcurrentHashMap<UUID, ReentrantLock> seatLocks = new ConcurrentHashMap<>();
+    private final WorkspaceSeatLocks seatLocks;
+    private final SeatCapacityWorker seatWorker;
 
     WorkspaceEntitlementService(
             JdbcClient jdbc,
             PlatformTransactionManager txManager,
             EntitlementClient entitlements,
             SeatCapacityClient seatCapacity,
+            WorkspaceSeatLocks seatLocks,
+            SeatCapacityWorker seatWorker,
             CloudClient cloudClient,
             FeatureFlagHelper featureFlags,
             ObjectMapper json) {
         this.jdbc = jdbc;
         this.entitlements = entitlements;
         this.seatCapacity = seatCapacity;
+        this.seatLocks = seatLocks;
+        this.seatWorker = seatWorker;
         this.cloudClient = cloudClient;
         this.featureFlags = featureFlags;
         this.json = json;
@@ -471,128 +474,100 @@ class WorkspaceEntitlementService {
     // 4. Seat Capacity Protocol & Outbox Coordination
     // =========================================================================
 
-    void reserveInvitationCapacity(UUID workspaceId, UUID invitationId, Instant expiresAt) {
-        if (!seatCapacityEnabled()) {
-            return;
-        }
-        ReentrantLock lock = workspaceSeatLock(workspaceId);
-        lock.lock();
+    private <T> T withSeatLock(UUID workspace, Function<JdbcClient, T> action) {
         try {
-            OffsetDateTime leaseUntil = OffsetDateTime.now(ZoneOffset.UTC).plusSeconds(30);
-            OffsetDateTime expiresTs = OffsetDateTime.ofInstant(expiresAt, ZoneOffset.UTC);
-            newTx.executeWithoutResult(status -> jdbc.sql(UPSERT_SEAT_INTENT)
-                    .param("workspace_id", workspaceId)
-                    .param("operation_token", invitationId)
-                    .param("action", "reserve_invitation")
-                    .param("subject_id", invitationId, Types.OTHER)
-                    .param("member_id", null, Types.OTHER)
-                    .param("invitation_id", invitationId, Types.OTHER)
-                    .param("share_link_id", null, Types.OTHER)
-                    .param("user_id", null, Types.OTHER)
-                    .param("expires_at", expiresTs, Types.TIMESTAMP_WITH_TIMEZONE)
-                    .param("next_attempt_at", leaseUntil, Types.TIMESTAMP_WITH_TIMEZONE)
-                    .query((rs, row) -> true)
-                    .optional());
-            try {
-                SeatCapacityDecision decision =
-                        seatCapacity.reserveInvitation(workspaceId, invitationId, expiresAt);
-                decision.requireReservationAllowed();
-                markSeatDelivered(invitationId, "reserve_invitation");
-            } catch (SeatCapacityException sce) {
-                if (sce.isCapacityFull() || sce.isCapacityOvercommitted()) {
-                    deleteSeatIntent(invitationId, "reserve_invitation");
-                } else {
-                    markSeatFailed(invitationId, "reserve_invitation", sce.getMessage());
-                }
-                throw new HttpFailure(sce.toResponse());
-            } catch (RuntimeException e) {
-                markSeatFailed(invitationId, "reserve_invitation", e.getMessage());
-                throw new HttpFailure(SeatCapacityException.unavailableResponse());
-            }
-        } finally {
-            lock.unlock();
+            return seatLocks.locked(workspace, action);
+        } catch (SeatCapacityException error) {
+            throw new HttpFailure(error.toResponse());
+        } catch (DataAccessException error) {
+            throw new HttpFailure(SeatCapacityException.unavailableResponse());
         }
     }
 
-    void beginInvitationConsume(UUID workspaceId, UUID invitationId, UUID userId, Instant expiresAt) {
-        if (!seatCapacityEnabled()) {
-            return;
-        }
-        ReentrantLock lock = workspaceSeatLock(workspaceId);
-        lock.lock();
-        try {
-            OffsetDateTime leaseUntil = OffsetDateTime.now(ZoneOffset.UTC).plusSeconds(30);
-            OffsetDateTime expiresTs = expiresAt != null ? OffsetDateTime.ofInstant(expiresAt, ZoneOffset.UTC) : null;
-            newTx.executeWithoutResult(status -> jdbc.sql(UPSERT_SEAT_INTENT)
-                    .param("workspace_id", workspaceId)
-                    .param("operation_token", invitationId)
-                    .param("action", "consume_invitation")
-                    .param("subject_id", invitationId, Types.OTHER)
-                    .param("member_id", null, Types.OTHER)
-                    .param("invitation_id", invitationId, Types.OTHER)
-                    .param("share_link_id", null, Types.OTHER)
-                    .param("user_id", userId, Types.OTHER)
-                    .param("expires_at", expiresTs, Types.TIMESTAMP_WITH_TIMEZONE)
-                    .param("next_attempt_at", leaseUntil, Types.TIMESTAMP_WITH_TIMEZONE)
-                    .query((rs, row) -> true)
-                    .optional());
+    void reserveInvitationCapacity(UUID workspaceId, UUID invitationId, Instant expiresAt) {
+        if (!seatCapacityEnabled()) return;
+        withSeatLock(workspaceId, locked -> {
+            recordInvitation(locked, workspaceId, invitationId, null, expiresAt, "reserve_invitation");
+            SeatCapacityDecision decision;
             try {
-                SeatCapacityDecision decision = seatCapacity.consume(workspaceId, invitationId);
-                decision.requireAdmissionAllowed();
-                markSeatDelivered(invitationId, "consume_invitation");
-            } catch (SeatCapacityException sce) {
-                if (sce.isCapacityFull() || sce.isCapacityOvercommitted()) {
-                    deleteSeatIntent(invitationId, "consume_invitation");
+                decision = seatCapacity.reserveInvitation(workspaceId, invitationId, expiresAt);
+            } catch (SeatCapacityException error) {
+                if (error.isRateLimited() || error.isCapacityOvercommitted() || error.isCapacityFull()) {
+                    deleteSeatIntent(locked, invitationId, "reserve_invitation");
                 } else {
-                    markSeatFailed(invitationId, "consume_invitation", sce.getMessage());
+                    compensate(locked, workspaceId, invitationId);
                 }
-                throw new HttpFailure(sce.toResponse());
-            } catch (RuntimeException e) {
-                markSeatFailed(invitationId, "consume_invitation", e.getMessage());
-                throw new HttpFailure(SeatCapacityException.unavailableResponse());
+                throw error;
             }
-        } finally {
-            lock.unlock();
-        }
+            if (!decision.managed() || !decision.allowed()) {
+                deleteSeatIntent(locked, invitationId, "reserve_invitation");
+                decision.requireReservationAllowed();
+            } else {
+                try {
+                    markSeatDelivered(locked, invitationId, "reserve_invitation");
+                } catch (RuntimeException failed) {
+                    compensate(locked, workspaceId, invitationId);
+                    throw failed;
+                }
+            }
+            return null;
+        });
+    }
+
+    boolean beginInvitationConsume(UUID workspaceId, UUID invitationId, UUID userId, Instant expiresAt) {
+        if (!seatCapacityEnabled()) return false;
+        return withSeatLock(workspaceId, locked -> {
+            recordInvitation(locked, workspaceId, invitationId, userId, expiresAt, "consume_invitation");
+            SeatCapacityDecision decision = seatCapacity.consume(workspaceId, invitationId);
+            if (!decision.managed() || !decision.allowed()) {
+                if (decision.managed()) {
+                    locked.sql(SeatCapacityWorker.EXPIRE_INVITATION)
+                            .param("invitation_id", invitationId).param("workspace", workspaceId).update();
+                }
+                deleteSeatIntent(locked, invitationId, "consume_invitation");
+                decision.requireAdmissionAllowed();
+                return false;
+            }
+            markSeatDelivered(locked, invitationId, "consume_invitation");
+            return true;
+        });
+    }
+
+    private void recordInvitation(JdbcClient locked, UUID workspace, UUID token, UUID user, Instant expiresAt, String action) {
+        locked.sql(UPSERT_SEAT_INTENT)
+                .param("workspace_id", workspace).param("operation_token", token).param("action", action)
+                .param("subject_id", token).param("member_id", null, Types.OTHER).param("invitation_id", token)
+                .param("share_link_id", null, Types.OTHER).param("user_id", user, Types.OTHER)
+                .param("expires_at", expiresAt == null ? null : expiresAt.atOffset(ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("next_attempt_at", OffsetDateTime.now(ZoneOffset.UTC).plusMinutes(5))
+                .query((rs, row) -> rs.getObject("workspace_id", UUID.class)).single();
     }
 
     UUID beginShareJoinCapacity(UUID workspaceId, UUID shareLinkId, UUID userId) {
-        if (!seatCapacityEnabled()) {
-            return null;
-        }
-        ReentrantLock lock = workspaceSeatLock(workspaceId);
-        lock.lock();
-        try {
-            UUID proposedToken = UuidV7.next();
-            OffsetDateTime leaseUntil = OffsetDateTime.now(ZoneOffset.UTC).plusSeconds(30);
-            UUID token = newTx.execute(status -> jdbc.sql(CREATE_OR_REACTIVATE_SHARE_JOIN_INTENT)
-                    .param("workspace_id", workspaceId)
-                    .param("operation_token", proposedToken)
-                    .param("share_link_id", shareLinkId)
-                    .param("user_id", userId)
-                    .param("next_attempt_at", leaseUntil, Types.TIMESTAMP_WITH_TIMEZONE)
-                    .query((rs, row) -> rs.getObject("operation_token", UUID.class))
-                    .optional()
-                    .orElse(proposedToken));
+        if (!seatCapacityEnabled()) return null;
+        return withSeatLock(workspaceId, locked -> {
+            UUID token = locked.sql(CREATE_OR_REACTIVATE_SHARE_JOIN_INTENT)
+                    .param("workspace_id", workspaceId).param("operation_token", UuidV7.next())
+                    .param("share_link_id", shareLinkId).param("user_id", userId)
+                    .param("next_attempt_at", OffsetDateTime.now(ZoneOffset.UTC).plusMinutes(5))
+                    .query((rs, row) -> rs.getObject("operation_token", UUID.class)).single();
+            SeatCapacityDecision decision;
             try {
-                SeatCapacityDecision decision = seatCapacity.claimShareJoin(workspaceId, token);
-                decision.requireAdmissionAllowed();
-                markSeatDelivered(token, "claim_share_join");
-                return token;
-            } catch (SeatCapacityException sce) {
-                if (sce.isCapacityFull() || sce.isCapacityOvercommitted()) {
-                    deleteSeatIntent(token, "claim_share_join");
-                } else {
-                    markSeatFailed(token, "claim_share_join", sce.getMessage());
+                decision = seatCapacity.claimShareJoin(workspaceId, token);
+            } catch (SeatCapacityException error) {
+                if (error.isRateLimited() || error.isCapacityOvercommitted() || error.isCapacityFull()) {
+                    deleteSeatIntent(locked, token, "claim_share_join");
                 }
-                throw new HttpFailure(sce.toResponse());
-            } catch (RuntimeException e) {
-                markSeatFailed(token, "claim_share_join", e.getMessage());
-                throw new HttpFailure(SeatCapacityException.unavailableResponse());
+                throw error;
             }
-        } finally {
-            lock.unlock();
-        }
+            if (!decision.managed() || !decision.allowed()) {
+                deleteSeatIntent(locked, token, "claim_share_join");
+                decision.requireAdmissionAllowed();
+                return null;
+            }
+            markSeatDelivered(locked, token, "claim_share_join");
+            return token;
+        });
     }
 
     UUID beginMemberPromotionSeat(UUID workspaceId, UUID memberId, UUID userId) {
@@ -603,10 +578,9 @@ class WorkspaceEntitlementService {
         Instant expiresAt = Instant.now().plus(Duration.ofHours(1));
         reserveInvitationCapacity(workspaceId, token, expiresAt);
         try {
-            beginInvitationConsume(workspaceId, token, userId, expiresAt);
-            return token;
+            return beginInvitationConsume(workspaceId, token, userId, expiresAt) ? token : null;
         } catch (RuntimeException e) {
-            releaseSeatBestEffort(workspaceId, token, token);
+            releaseSeatBestEffort(workspaceId, token);
             throw e;
         }
     }
@@ -615,13 +589,14 @@ class WorkspaceEntitlementService {
         if (!seatCapacityEnabled() || operationToken == null) {
             return;
         }
-        jdbc.sql(TRANSITION_SEAT_INTENT)
+        int changed = jdbc.sql(TRANSITION_SEAT_INTENT)
                 .param("operation_token", operationToken)
                 .param("current_action", currentAction)
                 .param("next_action", "confirm")
                 .param("member_id", memberId, Types.OTHER)
-                .param("next_attempt_at", OffsetDateTime.now(ZoneOffset.UTC).plusSeconds(30), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("next_attempt_at", OffsetDateTime.now(ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE)
                 .update();
+        if (changed != 1) throw new HttpFailure(SeatCapacityException.unavailableResponse());
     }
 
     void enqueueSeatReleaseInTx(UUID workspaceId, UUID operationToken, UUID subjectId) {
@@ -659,89 +634,46 @@ class WorkspaceEntitlementService {
     }
 
     void confirmSeatBestEffort(UUID workspaceId, UUID operationToken, UUID memberId) {
-        if (!seatCapacityEnabled() || operationToken == null || memberId == null) {
-            return;
-        }
-        Thread.ofVirtual().name("seat-confirm").start(() -> {
-            try {
-                seatCapacity.confirm(workspaceId, operationToken, memberId);
-                deleteSeatIntent(operationToken, "confirm");
-            } catch (Exception e) {
-                markSeatFailed(operationToken, "confirm", e.getMessage());
-            }
-        });
+        if (memberId != null) seatWorker.settleSoon(workspaceId, operationToken, "confirm", memberId);
     }
 
-    void releaseSeatBestEffort(UUID workspaceId, UUID operationToken, UUID subjectId) {
-        if (!seatCapacityEnabled() || operationToken == null) {
-            return;
-        }
+    void releaseSeatBestEffort(UUID workspaceId, UUID operationToken) {
+        if (!seatCapacityEnabled() || operationToken == null) return;
         try {
-            newTx.executeWithoutResult(status -> enqueueSeatReleaseInTx(workspaceId, operationToken, subjectId));
-        } catch (Exception e) {
-            LOG.warn("Failed to enqueue seat capacity release for {}", operationToken);
+            seatLocks.locked(workspaceId, locked -> {
+                compensate(locked, workspaceId, operationToken);
+                return null;
+            });
+        } catch (RuntimeException error) {
+            LOG.warn("Seat release deferred for workspace {} ({})", workspaceId, error.getClass().getSimpleName());
         }
-        Thread.ofVirtual().name("seat-release").start(() -> {
-            try {
-                seatCapacity.release(workspaceId, operationToken);
-                deleteSeatIntent(operationToken, "release");
-            } catch (Exception e) {
-                markSeatFailed(operationToken, "release", e.getMessage());
-            }
-        });
+    }
+
+    private void compensate(JdbcClient locked, UUID workspaceId, UUID token) {
+        String action = locked.sql(GET_SEAT_INTENT).param("operation_token", token)
+                .query((rs, row) -> workspaceId.equals(rs.getObject("workspace_id", UUID.class)) ? rs.getString("action") : "")
+                .optional().orElse("");
+        if (!Set.of("reserve_invitation", "consume_invitation", "claim_share_join", "release").contains(action)) return;
+        if (!"release".equals(action)) {
+            int changed = locked.sql(TRANSITION_SEAT_INTENT).param("operation_token", token)
+                    .param("current_action", action).param("next_action", "release")
+                    .param("member_id", null, Types.OTHER).param("next_attempt_at", OffsetDateTime.now(ZoneOffset.UTC))
+                    .update();
+            if (changed != 1) return;
+        }
+        seatWorker.settleSoon(workspaceId, token, "release", null);
     }
 
     void settleMemberReleaseBestEffort(UUID workspaceId, UUID operationToken, UUID memberId) {
-        if (!seatCapacityEnabled() || operationToken == null || memberId == null) {
-            return;
-        }
-        Thread.ofVirtual().name("seat-release-member").start(() -> {
-            try {
-                seatCapacity.releaseMember(workspaceId, memberId);
-                deleteSeatIntent(operationToken, "release_member");
-            } catch (Exception e) {
-                markSeatFailed(operationToken, "release_member", e.getMessage());
-            }
-        });
+        if (memberId != null) seatWorker.settleSoon(workspaceId, operationToken, "release_member", memberId);
     }
 
-    private void markSeatDelivered(UUID token, String action) {
-        try {
-            newTx.executeWithoutResult(status -> jdbc.sql(MARK_SEAT_DELIVERED)
-                    .param("operation_token", token)
-                    .param("action", action)
-                    .update());
-        } catch (Exception e) {
-            LOG.warn("Failed to mark seat capacity intent delivered for {}", token);
-        }
+    private static void markSeatDelivered(JdbcClient locked, UUID token, String action) {
+        int changed = locked.sql(MARK_SEAT_DELIVERED).param("operation_token", token).param("action", action).update();
+        if (changed != 1) throw SeatCapacityException.unavailable("Seat intent changed before delivery", null);
     }
 
-    private void markSeatFailed(UUID token, String action, String error) {
-        try {
-            OffsetDateTime retryAt = OffsetDateTime.now(ZoneOffset.UTC).plus(Duration.ofSeconds(10));
-            newTx.executeWithoutResult(status -> jdbc.sql(MARK_SEAT_FAILED)
-                    .param("operation_token", token)
-                    .param("action", action)
-                    .param("last_error", error == null ? "seat capacity error" : error)
-                    .param("next_attempt_at", retryAt, Types.TIMESTAMP_WITH_TIMEZONE)
-                    .update());
-        } catch (Exception e) {
-            LOG.warn("Failed to mark seat capacity intent failed for {}", token);
-        }
-    }
-
-    private void deleteSeatIntent(UUID token, String action) {
-        try {
-            newTx.executeWithoutResult(status -> jdbc.sql(DELETE_SEAT_INTENT_FOR_ACTION)
-                    .param("operation_token", token)
-                    .param("action", action)
-                    .update());
-        } catch (Exception e) {
-            LOG.warn("Failed to delete seat capacity intent for {}", token);
-        }
-    }
-
-    private ReentrantLock workspaceSeatLock(UUID workspaceId) {
-        return seatLocks.computeIfAbsent(workspaceId, k -> new ReentrantLock());
+    private static void deleteSeatIntent(JdbcClient locked, UUID token, String action) {
+        locked.sql(DELETE_SEAT_INTENT_FOR_ACTION).param("operation_token", token).param("action", action).update();
     }
 }

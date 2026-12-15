@@ -564,7 +564,7 @@ class WorkspaceMutationService {
             });
         } catch (HttpFailure failure) {
             if (takesSeat) {
-                entitlements.releaseSeatBestEffort(wsId, invitationId, invitationId);
+                entitlements.releaseSeatBestEffort(wsId, invitationId);
             }
             if (failure.response().getStatusCode().value() == 409) {
                 invitationRateLimiter.consumeActorOnly(actorUserId);
@@ -572,7 +572,7 @@ class WorkspaceMutationService {
             throw failure;
         } catch (DataAccessException e) {
             if (takesSeat) {
-                entitlements.releaseSeatBestEffort(wsId, invitationId, invitationId);
+                entitlements.releaseSeatBestEffort(wsId, invitationId);
             }
             if (isUniqueViolation(e)) {
                 invitationRateLimiter.consumeActorOnly(actorUserId);
@@ -736,7 +736,7 @@ class WorkspaceMutationService {
                 });
             } catch (RuntimeException e) {
                 if (seatToken != null) {
-                    entitlements.releaseSeatBestEffort(wsId, seatToken, seatToken);
+                    entitlements.releaseSeatBestEffort(wsId, seatToken);
                 }
                 throw e;
             }
@@ -961,7 +961,7 @@ class WorkspaceMutationService {
                 }
             });
             if (WorkspaceEntitlementService.roleTakesMemberSlot(inv.role())) {
-                entitlements.releaseSeatBestEffort(wsId, inv.id(), inv.id());
+                entitlements.releaseSeatBestEffort(wsId, inv.id());
             }
             markUserOnboardedBestEffort(userId);
             publishInvitationAccepted(wsId, userId, inv.id());
@@ -969,10 +969,8 @@ class WorkspaceMutationService {
         }
 
         MemberLimitCheck limitCheck = entitlements.checkMemberLimit(wsId, inv.role(), true);
-        boolean takesSeat = WorkspaceEntitlementService.roleTakesMemberSlot(inv.role());
-        if (takesSeat) {
-            entitlements.beginInvitationConsume(wsId, inv.id(), userId, inv.expiresAt());
-        }
+        boolean takesSeat = WorkspaceEntitlementService.roleTakesMemberSlot(inv.role())
+                && entitlements.beginInvitationConsume(wsId, inv.id(), userId, inv.expiresAt());
 
         record AcceptOutcome(MemberView member, boolean createdNew) {}
         final OverLimitAttempt[] observedHolder = new OverLimitAttempt[1];
@@ -1049,7 +1047,7 @@ class WorkspaceMutationService {
             });
         } catch (RuntimeException e) {
             if (takesSeat) {
-                entitlements.releaseSeatBestEffort(wsId, inv.id(), inv.id());
+                entitlements.releaseSeatBestEffort(wsId, inv.id());
             }
             throw e;
         }
@@ -1061,7 +1059,7 @@ class WorkspaceMutationService {
             if (outcome.createdNew()) {
                 entitlements.confirmSeatBestEffort(wsId, inv.id(), outcome.member().id());
             } else {
-                entitlements.releaseSeatBestEffort(wsId, inv.id(), inv.id());
+                entitlements.releaseSeatBestEffort(wsId, inv.id());
             }
         }
         markUserOnboardedBestEffort(userId);
@@ -1184,7 +1182,7 @@ class WorkspaceMutationService {
         } catch (DataAccessException e) {
             if (isUniqueViolation(e)) {
                 if (seatToken != null) {
-                    entitlements.releaseSeatBestEffort(wsId, seatToken, seatToken);
+                    entitlements.releaseSeatBestEffort(wsId, seatToken);
                 }
                 return jdbc.sql(GET_MEMBER_BY_USER_AND_WS)
                         .param("user_id", userId)
@@ -1193,12 +1191,12 @@ class WorkspaceMutationService {
                         .single();
             }
             if (seatToken != null) {
-                entitlements.releaseSeatBestEffort(wsId, seatToken, seatToken);
+                entitlements.releaseSeatBestEffort(wsId, seatToken);
             }
             throw e;
         } catch (RuntimeException e) {
             if (seatToken != null) {
-                entitlements.releaseSeatBestEffort(wsId, seatToken, seatToken);
+                entitlements.releaseSeatBestEffort(wsId, seatToken);
             }
             throw e;
         }
@@ -1210,12 +1208,12 @@ class WorkspaceMutationService {
             if (outcome.createdNew()) {
                 entitlements.confirmSeatBestEffort(wsId, seatToken, outcome.member().id());
             } else {
-                entitlements.releaseSeatBestEffort(wsId, seatToken, seatToken);
+                entitlements.releaseSeatBestEffort(wsId, seatToken);
             }
         }
         if (outcome.settledInvitationId() != null) {
             if (WorkspaceEntitlementService.roleTakesMemberSlot(outcome.settledInvRole())) {
-                entitlements.releaseSeatBestEffort(wsId, outcome.settledInvitationId(), outcome.settledInvitationId());
+                entitlements.releaseSeatBestEffort(wsId, outcome.settledInvitationId());
             }
             publishInvitationAccepted(wsId, userId, outcome.settledInvitationId());
         }

@@ -456,7 +456,7 @@ public class AccountDeletionCleanupRunner {
             return;
         }
         for (RevokedInvitationInfo inv : revoked) {
-            entitlements.releaseSeatBestEffort(inv.workspaceId(), inv.id(), inv.id());
+            entitlements.releaseSeatBestEffort(inv.workspaceId(), inv.id());
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("invitation_id", inv.id().toString());
             payload.put("invitee_user_id", inv.inviteeUserId() == null ? null : inv.inviteeUserId().toString());
