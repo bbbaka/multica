@@ -1,5 +1,6 @@
 package ai.multica.server.daemon;
 
+import ai.multica.server.reads.ProjectWorkflowBrief;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.tasks.TaskRecord;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -22,6 +23,10 @@ final class SquadBriefing {
     private static final String RULES = template("operating_protocol_hard_rules");
     private static final String STEER = template("steer_rule");
     private static final String OWNS_STATUS = template("parent_status_owned");
+    private static final String MOVED = template("parent_status_step_moved");
+    private static final String WORKFLOW = template("parent_status_owned_in_workflow");
+    private static final String MAP = template("parent_status_owned_in_status_map");
+    private static final String OVERRIDES = template("parent_status_workflow_overrides_runtime");
     private static final String NO_STATUS = template("parent_status_not_owned");
     private static final String DIRECT = template("leader_direct_handoff").formatted(HANDOFF_ROUNDS, DAILY_HANDOFFS);
     private static final String MEMBER_DIRECT = template("member_handoff_direct");
@@ -50,7 +55,8 @@ final class SquadBriefing {
         }
     }
 
-    void apply(ObjectNode out, TaskRecord task, UUID workspace, JsonNode context, boolean steer) {
+    void apply(ObjectNode out, TaskRecord task, UUID workspace, JsonNode context, boolean steer,
+            ProjectWorkflowBrief.Result workflow) {
         // squad_id on the claim is the quick-create picker. The leader role has its own field.
         out.remove("squad_id");
         boolean leader = task.issueId() != null && task.isLeaderTask();
@@ -84,7 +90,7 @@ final class SquadBriefing {
             } else {
                 out.put("is_leader_task", true);
             }
-            briefing = leaderBrief(squad, members(workspace, id), leader && id.equals(assigned), steer);
+            briefing = leaderBrief(squad, members(workspace, id), leader && id.equals(assigned), steer, workflow);
         } else {
             if (squad.archived() || task.agentId().equals(squad.leader())) return;
             var members = members(workspace, id);
@@ -113,8 +119,18 @@ final class SquadBriefing {
                 .list();
     }
 
-    private static String leaderBrief(Squad squad, List<Member> members, boolean ownsStatus, boolean steer) {
-        StringBuilder text = new StringBuilder(PROTOCOL).append('\n').append(ownsStatus ? OWNS_STATUS : NO_STATUS)
+    private static String statusInstructions(boolean ownsStatus, ProjectWorkflowBrief.Result workflow) {
+        if (!ownsStatus) return NO_STATUS;
+        if (workflow == null) return OWNS_STATUS;
+        if (workflow.stepMoved()) return MOVED;
+        if (workflow.legacy()) return WORKFLOW + OVERRIDES;
+        return workflow.statusMap() ? MAP : WORKFLOW;
+    }
+
+    private static String leaderBrief(Squad squad, List<Member> members, boolean ownsStatus, boolean steer,
+            ProjectWorkflowBrief.Result workflow) {
+        StringBuilder text = new StringBuilder(PROTOCOL).append('\n')
+                .append(statusInstructions(ownsStatus, workflow))
                 .append("\n\n").append(RULES);
         if (steer) text.append('\n').append(STEER);
         if (squad.direct()) text.append("\n\n").append(DIRECT);

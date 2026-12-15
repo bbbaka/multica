@@ -7,6 +7,7 @@ import ai.multica.server.crypto.AgentSecretCodec;
 import ai.multica.server.daemon.DaemonAccessService.DaemonPrincipal;
 import ai.multica.server.daemon.DaemonModels.RuntimeProfileRow;
 import ai.multica.server.reads.IssueStatusReads;
+import ai.multica.server.reads.ProjectWorkflowBrief;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.tasks.TaskRecord;
@@ -75,6 +76,7 @@ public class DaemonTaskPayloadHydrator {
     private final GitHubAndVcsService github;
     private final String wecomLocale;
     private final SquadBriefing squads;
+    private final ProjectWorkflowBrief workflows;
 
     public DaemonTaskPayloadHydrator(
             JdbcClient jdbc,
@@ -85,6 +87,7 @@ public class DaemonTaskPayloadHydrator {
             AppOverlay apps,
             GitHubAndVcsService github,
             SquadBriefing squads,
+            ProjectWorkflowBrief workflows,
             Environment env) {
         this.jdbc = jdbc;
         this.json = json;
@@ -94,6 +97,7 @@ public class DaemonTaskPayloadHydrator {
         this.apps = apps;
         this.github = github;
         this.squads = squads;
+        this.workflows = workflows;
         wecomLocale = "en".equalsIgnoreCase(env.getProperty("MULTICA_WECOM_DEFAULT_LOCALE", "").strip())
                 ? "en" : "zh-Hans";
     }
@@ -112,7 +116,16 @@ public class DaemonTaskPayloadHydrator {
         HydratedClaim claim = hydrateInternal(task, workspaceId, principal.hasCapability("skill-bundle-refs-v1"),
                 principal.hasCapability("thread-concurrency-v1"), true);
         ObjectNode out = claim.payload();
-        squads.apply(out, task, workspaceId, context(task), principal.hasCapability("cli-comment-steer-v1"));
+        ProjectWorkflowBrief.Result workflow = null;
+        if (task.issueId() != null && out.hasNonNull("project_id")) {
+            workflow = workflows.forClaim(workspaceId, task, principal.hasCapability("workflow-status-rules-v1"),
+                    principal.hasCapability("workflow-status-map-v1"));
+            if (workflow != null) {
+                var data = out.putObject("project_workflow").put("brief", workflow.brief());
+                if (workflow.statusMap()) data.put("status_map", true);
+            }
+        }
+        squads.apply(out, task, workspaceId, context(task), principal.hasCapability("cli-comment-steer-v1"), workflow);
         if (task.dispatchedAt() != null) out.put("start_claim_supported", true);
         out.put("leader_role_resolved", true);
         out.put("docs_enabled", true);

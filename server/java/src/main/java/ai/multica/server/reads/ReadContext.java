@@ -15,14 +15,14 @@ public record ReadContext(UUID userId, UUID workspaceId, String role, String id,
 
     public String issuePrefix(JdbcClient jdbc) {
         return jdbc.sql("SELECT issue_prefix, name FROM workspace WHERE id = ?").param(workspaceId)
-                .query((rs, row) -> {
-                    String prefix = rs.getString("issue_prefix");
-                    if (prefix != null && !prefix.isEmpty()) {
-                        return prefix;
-                    }
-                    String letters = rs.getString("name").replaceAll("[^a-zA-Z]", "").toUpperCase(Locale.ROOT);
-                    return letters.isEmpty() ? "WS" : letters.substring(0, Math.min(3, letters.length()));
-                }).optional().orElse("");
+                .query((rs, row) -> issuePrefix(rs.getString("issue_prefix"), rs.getString("name")))
+                .optional().orElse("");
+    }
+
+    public static String issuePrefix(String prefix, String name) {
+        if (prefix != null && !prefix.isEmpty()) return prefix;
+        String letters = name.replaceAll("[^a-zA-Z]", "").toUpperCase(Locale.ROOT);
+        return letters.isEmpty() ? "WS" : letters.substring(0, Math.min(3, letters.length()));
     }
 
     public static String timestamp(Timestamp value) {

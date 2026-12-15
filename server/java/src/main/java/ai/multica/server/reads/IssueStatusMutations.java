@@ -160,6 +160,10 @@ class IssueStatusMutations {
     }
 
     List<Entry> entries(UUID workspace, boolean archived) {
+        return entries(jdbc, workspace, archived);
+    }
+
+    static List<Entry> entries(JdbcClient jdbc, UUID workspace, boolean archived) {
         return jdbc.sql(STATUS.statement("ListIssueStatusEntries")).param("workspace_id", workspace)
                 .param("include_archived", archived)
                 .query((rs, i) -> new Entry(rs.getString("category"), IssueStatusReads.mapStatus(rs))).list();
