@@ -36,6 +36,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -108,7 +109,7 @@ public class AutopilotQuotaService {
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.newTx = tx;
         this.entitlements = entitlements;
-        this.redis = redisProvider.getIfAvailable();
+        this.redis = env.getProperty("REDIS_URL", "").isBlank() ? null : redisProvider.getIfAvailable();
         this.json = json;
         this.absoluteIpLimitPerMin = parsePositiveInt(
                 env.getProperty("WEBHOOK_ABSOLUTE_IP_RATE_LIMIT_PER_MIN"), 600);
@@ -405,6 +406,31 @@ public class AutopilotQuotaService {
         return insertAutopilotRun(params, null, null);
     }
 
+    boolean quotaEnabled() {
+        return entitlements != null && entitlements.enabled();
+    }
+
+    void reconcile(Instant now) {
+        var reservations = jdbc.sql(QUOTA_SQL.statement("ListRecoverableAutopilotQuotaReservations"))
+                .param("terminal_created_before", java.sql.Timestamp.from(now.minus(Duration.ofMinutes(10))))
+                .param("partial_created_before", java.sql.Timestamp.from(now.minus(Duration.ofHours(6))))
+                .param("row_limit", 100)
+                .query((rs, i) -> rs.getObject("id", UUID.class)).list();
+        for (UUID id : reservations) {
+            if (Thread.currentThread().isInterrupted()) return;
+            var run = jdbc.sql(GET_RUN_BY_RESERVATION).param("quota_reservation_id", id)
+                    .query((rs, i) -> AutopilotRunRow.fromResultSet(rs)).optional().orElse(null);
+            if (run == null || Set.of("completed", "failed", "skipped").contains(run.status())) {
+                settleQuotaReservation(id, run != null && "completed".equals(run.status()));
+            } else if (Set.of("manual", "api").contains(run.source()) && run.issueId() == null && run.taskId() == null
+                    && Set.of("pending", "issue_created", "running").contains(run.status())) {
+                // This statement rechecks for an unlinked task and releases the reservation atomically.
+                jdbc.sql(AUTOPILOT_SQL.statement("RecoverPartialAutopilotRun", "id"))
+                        .param("id", run.id()).query(Long.class).single();
+            }
+        }
+    }
+
     public void settleQuotaReservation(UUID reservationId, boolean consume) {
         if (reservationId == null) {
             return;
@@ -583,6 +609,25 @@ public class AutopilotQuotaService {
         return normalizeIpBucket(candidate);
     }
 
+    long webhookTriggerDelay(UUID trigger) {
+        return slidingWindowAllow("mul:webhook:rate:" + trigger, 60, true).retryAfterSeconds();
+    }
+
+    // Use the same nanosecond scores and TTL as the Go limiter during rolling upgrades.
+    private static final DefaultRedisScript<Long> WINDOW = new DefaultRedisScript<>("""
+            local key = KEYS[1]
+            redis.call('ZREMRANGEBYSCORE',key,'-inf',ARGV[2])
+            if redis.call('ZCARD',key) >= tonumber(ARGV[3]) then
+                local oldest = redis.call('ZRANGE',key,0,0,'WITHSCORES')
+                return math.max(1, math.ceil((tonumber(oldest[2]) - tonumber(ARGV[2])) / 1000000000))
+            end
+            if ARGV[4] == '1' then
+                redis.call('ZADD',key,ARGV[1],ARGV[5])
+                redis.call('EXPIRE',key,120)
+            end
+            return 0
+            """, Long.class);
+
     private record RateCheckResult(boolean allowed, long retryAfterSeconds) {}
 
     private RateCheckResult slidingWindowAllow(String key, int limit, boolean consume) {
@@ -594,27 +639,12 @@ public class AutopilotQuotaService {
 
         if (redis != null) {
             try {
-                var zset = redis.opsForZSet();
-                zset.removeRangeByScore(key, Double.NEGATIVE_INFINITY, cutoffMs);
-                Long count = zset.zCard(key);
-                long current = count == null ? 0L : count;
-                if (current >= limit) {
-                    var oldest = zset.rangeWithScores(key, 0, 0);
-                    long retrySecs = 1L;
-                    if (oldest != null && !oldest.isEmpty()) {
-                        Double score = oldest.iterator().next().getScore();
-                        if (score != null) {
-                            long waitMs = (score.longValue() + RATE_WINDOW.toMillis()) - nowMs;
-                            retrySecs = Math.max(1L, (waitMs + 999L) / 1000L);
-                        }
-                    }
-                    return new RateCheckResult(false, retrySecs);
-                }
-                if (consume) {
-                    zset.add(key, UuidV7.next().toString(), nowMs);
-                    redis.expire(key, RATE_WINDOW.plusSeconds(5));
-                }
-                return new RateCheckResult(true, 0L);
+                var now = Instant.now();
+                long ns = now.getEpochSecond() * 1_000_000_000L + now.getNano();
+                Long delay = redis.execute(WINDOW, List.of(key), Long.toString(ns),
+                        Long.toString(ns - RATE_WINDOW.toNanos()), Integer.toString(limit),
+                        consume ? "1" : "0", UuidV7.next().toString());
+                if (delay != null) return new RateCheckResult(delay == 0L, delay);
             } catch (Exception ignored) {
                 // Fall back to in-memory sliding window when Redis is unreachable.
             }

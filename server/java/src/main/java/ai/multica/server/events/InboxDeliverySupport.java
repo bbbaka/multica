@@ -28,7 +28,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Implements inbox delivery, preference mute filtering, snooze wake/join semantics, subscription
  * tier filtering, parent bubbling, project subscriber fanout, and actor/status auto-archiving.
  */
-final class InboxDeliverySupport {
+public final class InboxDeliverySupport {
     static final String SEVERITY_INFO = "info";
     static final String SEVERITY_ACTION_REQUIRED = "action_required";
 
@@ -93,17 +93,17 @@ final class InboxDeliverySupport {
             Set.of("creator", "assignee", "commenter", "mentioned");
 
     private final JdbcClient jdbc;
-    private final TransactionTemplate requiresNewTx;
+    private final TransactionTemplate deliveryTx;
     private final ApplicationEventPublisher events;
     private final ObjectMapper json;
 
-    InboxDeliverySupport(
+    public InboxDeliverySupport(
             JdbcClient jdbc,
-            TransactionTemplate requiresNewTx,
+            TransactionTemplate deliveryTx,
             ApplicationEventPublisher events,
             ObjectMapper json) {
         this.jdbc = jdbc;
-        this.requiresNewTx = requiresNewTx;
+        this.deliveryTx = deliveryTx;
         this.events = events;
         this.json = json;
     }
@@ -190,7 +190,22 @@ final class InboxDeliverySupport {
     }
 
     /** Delivers a single inbox notification if recipient preferences and membership allow it. */
+    public boolean deliverWakeup(UUID workspace, UUID recipient, String type, UUID issue, String title,
+            Map<String, ?> facts) {
+        return deliver(new DeliverParams(workspace, "member", recipient, type, SEVERITY_INFO, issue,
+                title, null, "system", null, Map.of()), facts);
+    }
+
+    public boolean deliverAutopilotPause(UUID workspace, UUID recipient, String title, String body, Map<String, ?> facts) {
+        return deliver(new DeliverParams(workspace, "member", recipient, "autopilot_paused", "attention", null,
+                title, body, "system", null, Map.of()), facts);
+    }
+
     boolean deliver(DeliverParams params) {
+        return deliver(params, null);
+    }
+
+    private boolean deliver(DeliverParams params, Map<String, ?> facts) {
         if (params.workspaceId() == null || params.recipientId() == null || params.recipientType() == null) {
             return false;
         }
@@ -209,9 +224,9 @@ final class InboxDeliverySupport {
             }
         }
 
-        String detailsJson = toJsonString(details);
+        String detailsJson = toJsonString(facts == null ? details : facts);
         record DeliveredOutcome(String eventType, Map<String, Object> itemPayload) {}
-        DeliveredOutcome outcome = requiresNewTx.execute(tx -> {
+        DeliveredOutcome outcome = deliveryTx.execute(tx -> {
             CreatedInboxRow row = jdbc.sql(CREATE_INBOX_ITEM)
                     .param("workspace_id", params.workspaceId())
                     .param("recipient_type", params.recipientType())
@@ -259,6 +274,7 @@ final class InboxDeliverySupport {
             String evType = stillSnoozed ? "inbox:snoozed" : "inbox:new";
             Map<String, Object> payload =
                     buildInboxItemPayload(row, details, effectiveSnoozedUntil, effectiveSnoozedAt);
+            if (facts != null) payload.put("details", facts);
             return new DeliveredOutcome(evType, payload);
         });
         if (outcome == null) {
@@ -266,13 +282,15 @@ final class InboxDeliverySupport {
         }
 
         UUID privateRecipient = "member".equals(params.recipientType()) ? params.recipientId() : null;
-        events.publishEvent(new WorkspaceEvent(
+        WorkspaceEvent event = new WorkspaceEvent(
                 outcome.eventType(),
                 params.workspaceId(),
                 params.actorType() != null ? params.actorType() : "system",
                 params.actorId(),
                 Map.of("item", outcome.itemPayload()),
-                privateRecipient));
+                privateRecipient);
+        if (facts == null) events.publishEvent(event);
+        else WorkspaceEvent.publish(events, event);
         return true;
     }
 
@@ -445,7 +463,7 @@ final class InboxDeliverySupport {
         if (!shouldArchive) {
             return;
         }
-        Integer count = requiresNewTx.execute(tx -> jdbc.sql(ARCHIVE_INBOX_BY_ISSUE)
+        Integer count = deliveryTx.execute(tx -> jdbc.sql(ARCHIVE_INBOX_BY_ISSUE)
                 .param("workspace_id", workspaceId)
                 .param("recipient_type", "member")
                 .param("recipient_id", actorUserId)
@@ -465,7 +483,7 @@ final class InboxDeliverySupport {
     /** Archives stale {@code task_failed} inbox rows across recipients when an issue reaches a non-blocked handoff status. */
     void archiveStaleTaskFailedInbox(UUID workspaceId, UUID issueId) {
         record ArchivedRecipient(String recipientType, UUID recipientId) {}
-        List<ArchivedRecipient> rows = requiresNewTx.execute(tx -> jdbc.sql(ARCHIVE_INBOX_BY_ISSUE_AND_TYPE)
+        List<ArchivedRecipient> rows = deliveryTx.execute(tx -> jdbc.sql(ARCHIVE_INBOX_BY_ISSUE_AND_TYPE)
                 .param("workspace_id", workspaceId)
                 .param("issue_id", issueId)
                 .param("type", "task_failed")

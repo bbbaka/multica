@@ -1060,7 +1060,7 @@ public class AutopilotService {
     // Helpers
     // =========================================================================
 
-    private void recordRuleVersion(AutopilotRow ap, String publishedByType, UUID publishedById) {
+    void recordRuleVersion(AutopilotRow ap, String publishedByType, UUID publishedById) {
         Map<String, Object> summary = new LinkedHashMap<>(4);
         summary.put("assignee_type", ap.assigneeType());
         summary.put("assignee_id", ap.assigneeId().toString());

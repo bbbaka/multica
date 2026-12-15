@@ -45,7 +45,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -112,6 +116,8 @@ public class AutopilotDispatchService {
     private static final String ACK_DELIVERY =
             DELIVERY_SQL.statement("AcknowledgeWebhookDelivery", "id", "response_status", "response_body");
     private static final String CLAIM_QUEUED_DELIVERY = DELIVERY_SQL.statement("ClaimQueuedWebhookDelivery");
+    private static final String DEFER_CLAIMED_DELIVERY = DELIVERY_SQL.statement(
+            "DeferClaimedWebhookDelivery", "id", "lease_token", "available_at");
     private static final String COMPLETE_CLAIMED_DELIVERY =
             DELIVERY_SQL.statement("CompleteClaimedWebhookDelivery", "id", "lease_token", "status");
     private static final String RETRY_CLAIMED_DELIVERY = DELIVERY_SQL.statement(
@@ -155,8 +161,11 @@ public class AutopilotDispatchService {
     private final ApplicationEventPublisher events;
     private final ObjectMapper json;
 
-    private final AtomicBoolean workerRunning = new AtomicBoolean(false);
-    private final AtomicBoolean workerPending = new AtomicBoolean(false);
+    private final AtomicLong notifications = new AtomicLong();
+    private final List<AtomicBoolean> activeWorkers = List.of(
+            new AtomicBoolean(), new AtomicBoolean(), new AtomicBoolean(), new AtomicBoolean());
+    private final ExecutorService workers = Executors.newFixedThreadPool(activeWorkers.size(),
+            Thread.ofVirtual().name("autopilot-webhook-", 0).factory());
     private volatile boolean shuttingDown = false;
 
     public AutopilotDispatchService(
@@ -177,8 +186,15 @@ public class AutopilotDispatchService {
     }
 
     @PreDestroy
-    void shutdown() {
+    synchronized void shutdown() {
         shuttingDown = true;
+        workers.shutdown();
+        try {
+            if (!workers.awaitTermination(5, TimeUnit.SECONDS)) workers.shutdownNow();
+        } catch (InterruptedException e) {
+            workers.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     public static void validateIssueTitleTemplate(String template) {
@@ -672,37 +688,47 @@ public class AutopilotDispatchService {
     // 4. Durable Webhook Delivery Worker & Run Execution
     // =========================================================================
 
-    public void notifyDeliveryWorker() {
-        if (shuttingDown) {
-            return;
-        }
-        workerPending.set(true);
-        if (workerRunning.compareAndSet(false, true)) {
-            Thread.ofVirtual().name("autopilot-webhook-worker").start(this::drainQueuedDeliveriesLoop);
+    public synchronized void notifyDeliveryWorker() {
+        if (shuttingDown) return;
+        notifications.incrementAndGet();
+        startIdleWorkers();
+    }
+
+    private void drain(AtomicBoolean slot) {
+        long generation = notifications.get();
+        try {
+            while (!shuttingDown && !Thread.currentThread().isInterrupted()) {
+                generation = notifications.get();
+                if (!processNextDelivery()) return;
+            }
+        } catch (RuntimeException e) {
+            LOG.warn("Webhook polling failed ({})", e.getClass().getSimpleName());
+        } finally {
+            slot.set(false);
+            if (!shuttingDown && generation != notifications.get()) startIdleWorkers();
         }
     }
 
-    private void drainQueuedDeliveriesLoop() {
-        try {
-            while (!shuttingDown && workerPending.getAndSet(false)) {
-                while (!shuttingDown) {
-                    Optional<WebhookDeliveryRow> claimed = jdbc.sql(CLAIM_QUEUED_DELIVERY)
-                            .query((rs, i) -> WebhookDeliveryRow.fromFullResultSet(rs))
-                            .optional();
-                    if (claimed.isEmpty()) {
-                        break;
-                    }
-                    processClaimedDelivery(claimed.get());
-                }
-            }
-        } catch (Throwable t) {
-            LOG.warn("autopilot webhook worker loop error", t);
-        } finally {
-            workerRunning.set(false);
-            if (!shuttingDown && workerPending.get()) {
-                notifyDeliveryWorker();
-            }
+    private synchronized void startIdleWorkers() {
+        if (shuttingDown) return;
+        for (var slot : activeWorkers) {
+            if (slot.compareAndSet(false, true)) workers.execute(() -> drain(slot));
         }
+    }
+
+    boolean processNextDelivery() {
+        var delivery = jdbc.sql(CLAIM_QUEUED_DELIVERY).query((rs, i) -> WebhookDeliveryRow.fromFullResultSet(rs))
+                .optional().orElse(null);
+        if (delivery == null) return false;
+        long delay = quotaService.webhookTriggerDelay(delivery.triggerId());
+        if (delay > 0) {
+            jdbc.sql(DEFER_CLAIMED_DELIVERY).param("id", delivery.id()).param("lease_token", delivery.leaseToken())
+                    .param("available_at", java.sql.Timestamp.from(Instant.now().plusSeconds(delay)))
+                    .query((rs, i) -> true).optional();
+        } else {
+            processClaimedDelivery(delivery);
+        }
+        return true;
     }
 
     private void processClaimedDelivery(WebhookDeliveryRow delivery) {
@@ -718,31 +744,43 @@ public class AutopilotDispatchService {
                     .optional();
 
             if (apOpt.isEmpty() || trigOpt.isEmpty()) {
-                completeClaimedDelivery(
-                        delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_IGNORED, null, "trigger_deleted", "trigger_deleted");
-                return;
+                throw new IllegalStateException("Webhook trigger or autopilot is unavailable");
             }
             AutopilotRow ap = apOpt.get();
             AutopilotTriggerRow trigger = trigOpt.get();
-            if (!trigger.enabled()) {
-                completeClaimedDelivery(
-                        delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_IGNORED, null, "trigger_disabled", "trigger_disabled");
+            if (!ap.id().equals(trigger.autopilotId()) || !ap.workspaceId().equals(delivery.workspaceId())) {
+                completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED,
+                        null, "delivery ownership mismatch", null);
                 return;
             }
-            if (!"active".equals(ap.status())) {
-                String code = "archived".equals(ap.status()) ? "autopilot_archived" : "autopilot_paused";
-                completeClaimedDelivery(
-                        delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_IGNORED, null, code, code);
+            var stored = WebhookPayloadSupport.headersFromSelectedJson(delivery.selectedHeadersJson(), json);
+            WebhookEnvelope envelope;
+            try {
+                envelope = WebhookPayloadSupport.normalizeWebhookPayload(delivery.rawBody(), name ->
+                        name.equalsIgnoreCase("Content-Type") && delivery.contentType() != null
+                                ? delivery.contentType() : stored.apply(name), json);
+            } catch (IllegalArgumentException e) {
+                completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED,
+                        null, "normalize stored body: " + e.getMessage(), null);
                 return;
             }
-
-            Function<String, String> storedHeaders =
-                    WebhookPayloadSupport.headersFromSelectedJson(delivery.selectedHeadersJson(), json);
-            WebhookEnvelope envelope =
-                    WebhookPayloadSupport.normalizeWebhookPayload(delivery.rawBody(), storedHeaders, json);
-
-            // Replays intentionally bypass trigger event_filters, whereas live deliveries re-check scope.
-            if (delivery.replayedFromDeliveryId() == null) {
+            if (delivery.receivedAt() != null) {
+                envelope = new WebhookEnvelope(envelope.event(), envelope.eventPayload(),
+                        new AutopilotModels.WebhookRequestMeta(
+                                delivery.receivedAt().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString(),
+                                envelope.request().contentType()));
+            }
+            // A durable admission survives later edits. Unadmitted replays still use current trigger filters.
+            boolean admitted = jdbc.sql(GET_RUN_BY_DELIVERY).param("webhook_delivery_id", delivery.id())
+                    .query((rs, i) -> true).optional().isPresent();
+            if (!admitted) {
+                if (!trigger.enabled() || !"active".equals(ap.status())) {
+                    String code = !trigger.enabled() ? "trigger_disabled"
+                            : "archived".equals(ap.status()) ? "autopilot_archived" : "autopilot_paused";
+                    completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_IGNORED,
+                            null, code, null);
+                    return;
+                }
                 FilterDecision filterDecision =
                         WebhookPayloadSupport.evaluateWebhookTriggerScope(trigger.eventFiltersJson(), envelope, json);
                 if (!filterDecision.allowed()) {
@@ -776,6 +814,11 @@ public class AutopilotDispatchService {
                 DispatchOutcome outcome = executeRunSideEffects(ap, trigger.id(), "webhook", run, null);
                 run = outcome.run();
             }
+            if ("failed".equals(run.status())) {
+                completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED, run.id(),
+                        run.failureReason() == null ? "autopilot run failed" : run.failureReason(), null);
+                return;
+            }
             jdbc.sql(TOUCH_TRIGGER_FIRED).param("id", trigger.id()).update();
             completeClaimedDelivery(
                     delivery.id(),
@@ -785,7 +828,7 @@ public class AutopilotDispatchService {
                     null,
                     null);
         } catch (Exception e) {
-            LOG.warn("webhook worker dispatch attempt failed: delivery_id={}", delivery.id(), e);
+            LOG.warn("Webhook dispatch failed for {} ({})", delivery.id(), e.getClass().getSimpleName());
             int nextAttempts = delivery.dispatchAttempts() + 1;
             if (nextAttempts >= 5) {
                 completeClaimedDelivery(
@@ -796,7 +839,7 @@ public class AutopilotDispatchService {
                         e.getMessage(),
                         "dispatch_failed");
             } else {
-                Instant retryAt = Instant.now().plusSeconds(1L << Math.min(4, nextAttempts));
+                Instant retryAt = Instant.now().plusSeconds(1L << Math.min(6, delivery.dispatchAttempts()));
                 jdbc.sql(RETRY_CLAIMED_DELIVERY)
                         .param("id", delivery.id())
                         .param("lease_token", leaseToken)
@@ -929,14 +972,24 @@ public class AutopilotDispatchService {
 
     AutopilotRunRow syncRunFromTask(UUID workspace, TaskRecord task) {
         boolean completed = "completed".equals(task.status());
-        String failure = task.error();
-        if (failure == null || failure.isBlank()) failure = task.failureReason();
-        if (failure == null || failure.isBlank()) failure = "task failed";
+        String failure = failure(task);
         String status = completed ? "completed" : "failed";
         var updated = quotaService.finalizeRunTerminal(task.autopilotRunId(), status,
                 completed ? task.resultJson() : null, completed ? null : failure, null, completed);
         publishRunDone(workspace, updated, status);
         return updated;
+    }
+
+    static String failure(TaskRecord task) {
+        if (task.error() != null && !task.error().isBlank()) return task.error();
+        if (task.failureReason() != null && !task.failureReason().isBlank()) return task.failureReason();
+        return "task failed";
+    }
+
+    void settleLinkedRun(UUID workspace, UUID runId, String failure) {
+        String status = failure == null ? "completed" : "failed";
+        var run = quotaService.finalizeRunTerminal(runId, status, null, failure, null, failure == null);
+        publishRunDone(workspace, run, status);
     }
 
     private static boolean isRunComplete(AutopilotRunRow run) {
@@ -1253,7 +1306,7 @@ public class AutopilotDispatchService {
     }
 
     private void publishRunDone(UUID workspaceId, AutopilotRunRow run, String status) {
-        events.publishEvent(new WorkspaceEvent(
+        WorkspaceEvent.publish(events, new WorkspaceEvent(
                 workspaceId,
                 "autopilot:run_done",
                 "system",
