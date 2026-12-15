@@ -234,7 +234,7 @@ public class AutopilotDispatchService {
             idemKey = UUID.randomUUID().toString();
         }
 
-        boolean metered = access.isAgentCaller(request, ctx);
+        boolean metered = access.isAgentCaller(request);
         String fullKey = "manual:" + ap.id() + ":" + idemKey;
 
         Optional<SkipDecision> preSkip = checkPreFlightSkip(ap, invoker.userId(), null);

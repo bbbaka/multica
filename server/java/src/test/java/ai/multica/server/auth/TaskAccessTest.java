@@ -28,8 +28,13 @@ class TaskAccessTest {
         request.addHeader("X-Agent-ID", UUID.randomUUID());
         request.addHeader("X-Task-ID", UUID.randomUUID());
         assertThat(TaskActor.from(request)).isNull();
+        assertThat(Authentication.isMachineActor(request)).isFalse();
+        request.setAttribute(Authentication.MCP_AUTH, new Object());
+        assertThat(Authentication.isMachineActor(request)).isTrue();
+        request.removeAttribute(Authentication.MCP_AUTH);
         request.setAttribute(TaskActor.ATTRIBUTE, actor);
         assertThat(TaskActor.from(request)).isSameAs(actor);
+        assertThat(Authentication.isMachineActor(request)).isTrue();
         access.validateTarget(request, actor);
     }
 

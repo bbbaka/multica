@@ -1,7 +1,6 @@
 package ai.multica.server.channels;
 
 import ai.multica.server.auth.Authentication;
-import ai.multica.server.auth.TaskActor;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -59,8 +58,6 @@ public final class ChannelCryptoSupport {
 
     static final long GITHUB_STATE_TTL_SECONDS = 15 * 60;
 
-    static final String HUMAN_ACTOR_ONLY_MESSAGE =
-            "only a person signed in to Multica can do this, not an agent run or machine token; ask the user to do it themselves in Multica";
 
     private static final SecureRandom RNG = new SecureRandom();
     private static final DateTimeFormatter RFC3339_UTC =
@@ -235,13 +232,9 @@ public final class ChannelCryptoSupport {
         return v.isEmpty() ? defaultValue : v;
     }
 
-    static boolean isMachineActor(HttpServletRequest request) {
-        return TaskActor.from(request) != null || request.getAttribute(Authentication.MCP_AUTH) != null;
-    }
-
     static void requireHumanActor(HttpServletRequest request) {
-        if (isMachineActor(request)) {
-            throw new ChannelApiException(403, HUMAN_ACTOR_ONLY_MESSAGE);
+        if (Authentication.isMachineActor(request)) {
+            throw new ChannelApiException(403, Authentication.HUMAN_ACTOR_ONLY_MESSAGE);
         }
     }
 

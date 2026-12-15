@@ -296,11 +296,7 @@ class IssueTaskActionService {
         Actor actor = actors.resolveActor(request, ctx);
         UUID callerTaskId = actor.sourceTaskId();
         if (callerTaskId == null) {
-            String headerTaskId = request.getHeader("X-Task-ID");
-            if (headerTaskId == null || headerTaskId.isBlank()) {
-                throw IssueApiException.badRequest("invalid task id");
-            }
-            callerTaskId = IssueJsonSupport.parseUuidOrBadRequest(headerTaskId, "task id");
+            throw IssueApiException.badRequest("invalid task id");
         }
 
         record LeaderCheck(UUID agentId, UUID issueId, boolean isLeader, UUID squadId) {}

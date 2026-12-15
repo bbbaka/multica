@@ -143,31 +143,12 @@ public class AutopilotAccessSupport {
         return row;
     }
 
-    public boolean isAgentCaller(HttpServletRequest request, ReadContext ctx) {
-        TaskActor actor = TaskActor.from(request);
-        if (actor != null) {
-            return true;
-        }
-        String headerType = request.getHeader("X-Actor-Type");
-        String headerId = request.getHeader("X-Actor-ID");
-        if ("agent".equals(headerType) && headerId != null && !headerId.isBlank()) {
-            try {
-                UUID agentId = UUID.fromString(headerId.strip());
-                Integer count = jdbc.sql("SELECT count(*) FROM agent WHERE id = :id AND workspace_id = :ws")
-                        .param("id", agentId)
-                        .param("ws", ctx.workspaceId())
-                        .query(Integer.class)
-                        .single();
-                return count != null && count > 0;
-            } catch (IllegalArgumentException ignored) {
-                return false;
-            }
-        }
-        return false;
+    public boolean isAgentCaller(HttpServletRequest request) {
+        return TaskActor.from(request) != null;
     }
 
     public UUID resolveActingUserId(HttpServletRequest request, ReadContext ctx) {
-        if (!isAgentCaller(request, ctx)) {
+        if (!isAgentCaller(request)) {
             return ctx.userId();
         }
         TaskActor actor = TaskActor.from(request);
@@ -261,7 +242,7 @@ public class AutopilotAccessSupport {
             String noOriginatorMessage,
             String forbiddenCode,
             String forbiddenMessage) {
-        if (!isAgentCaller(request, ctx)) {
+        if (!isAgentCaller(request)) {
             return new MemberInfo(ctx.userId(), ctx.role());
         }
         UUID originator = resolveActingUserId(request, ctx);

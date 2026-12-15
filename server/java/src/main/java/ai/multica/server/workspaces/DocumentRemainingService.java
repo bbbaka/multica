@@ -3,8 +3,8 @@ package ai.multica.server.workspaces;
 import ai.multica.server.UuidV7;
 import ai.multica.server.auth.Authentication;
 import ai.multica.server.auth.TaskActor;
-import ai.multica.server.events.MentionParser;
 import ai.multica.server.events.MentionParser.Mention;
+import ai.multica.server.events.MentionParser;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -111,7 +111,7 @@ class DocumentRemainingService {
             TaskActor task,
             UUID viewer,
             boolean isPat,
-            boolean hasAgentHeader) {
+            boolean machine) {
 
         UUID workspaceId() {
             return ctx.workspaceId();
@@ -134,11 +134,11 @@ class DocumentRemainingService {
         }
 
         boolean isHumanSessionOnly() {
-            return task == null && !isPat && !hasAgentHeader;
+            return !isPat && isHumanActor();
         }
 
         boolean isHumanActor() {
-            return task == null && !hasAgentHeader;
+            return !machine;
         }
     }
 
@@ -179,9 +179,7 @@ class DocumentRemainingService {
         TaskActor task = TaskActor.from(request);
         UUID viewer = TaskActor.privateViewer(request, ctx.userId());
         boolean isPat = request.getAttribute(Authentication.PAT) != null;
-        String agentHeader = request.getHeader("X-Agent-ID");
-        boolean hasAgentHeader = agentHeader != null && !agentHeader.isBlank();
-        return new ActorContext(ctx, task, viewer, isPat, hasAgentHeader);
+        return new ActorContext(ctx, task, viewer, isPat, Authentication.isMachineActor(request));
     }
 
     // =========================================================================
@@ -584,20 +582,7 @@ class DocumentRemainingService {
             anchorSuffix = firstCodePoints(stripNulls(req.anchorSuffix()), DOC_COMMENT_MAX_CONTEXT);
         }
 
-        UUID sourceTaskId = null;
-        if ("agent".equals(actor.actorType())) {
-            sourceTaskId = actor.sourceTaskId();
-            if (sourceTaskId == null) {
-                String headerTask = request.getHeader("X-Task-ID");
-                if (headerTask != null && !headerTask.isBlank()) {
-                    try {
-                        sourceTaskId = UUID.fromString(headerTask.strip());
-                    } catch (IllegalArgumentException ignored) {
-                        // Ignore malformed untrusted header.
-                    }
-                }
-            }
-        }
+        UUID sourceTaskId = actor.sourceTaskId();
 
         DocCommentView created = jdbc.sql(CREATE_DOC_COMMENT)
                 .param("id", UuidV7.next())

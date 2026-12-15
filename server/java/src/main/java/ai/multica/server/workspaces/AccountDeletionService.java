@@ -5,7 +5,6 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import ai.multica.server.auth.Authentication;
 import ai.multica.server.auth.CloudFrontCookies;
 import ai.multica.server.auth.SessionTokens;
-import ai.multica.server.auth.TaskActor;
 import ai.multica.server.cloud.CloudClient;
 import ai.multica.server.cloud.CloudClientException;
 import ai.multica.server.cloud.CloudRequest;
@@ -250,11 +249,7 @@ class AccountDeletionService {
     }
 
     UUID requireSessionUserId(HttpServletRequest request) {
-        if (TaskActor.from(request) != null || request.getAttribute(Authentication.PAT) != null) {
-            throw HttpFailure.error(403, SESSION_ONLY_MESSAGE);
-        }
-        String actorSource = request.getHeader("X-Actor-Source");
-        if ("task_token".equalsIgnoreCase(actorSource)) {
+        if (Authentication.isMachineActor(request) || request.getAttribute(Authentication.PAT) != null) {
             throw HttpFailure.error(403, SESSION_ONLY_MESSAGE);
         }
         UUID userId = (UUID) request.getAttribute(SessionTokens.USER_ID);

@@ -31,6 +31,13 @@ public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
     public static final String PLUGIN_BEARER_TOKEN = "multica.plugin.bearerToken";
     public static final String APPS_RUN_TOKEN = "multica.apps.runToken";
     public static final String MCP_AUTH = "multica.mcp.auth";
+    public static final String HUMAN_ACTOR_ONLY_MESSAGE =
+            "only a person signed in to Multica can do this, not an agent run or machine token; ask the user to do it themselves in Multica";
+
+    public static boolean isMachineActor(HttpServletRequest request) {
+        return TaskActor.from(request) != null || request.getAttribute(MCP_AUTH) != null;
+    }
+
     private static final SqlcQueries OAUTH = SqlcQueries.load("mcp_oauth.sql");
     private static final SqlcQueries PERSONAL = SqlcQueries.load("personal_access_token.sql");
     private final McpOrigins origins;
@@ -146,8 +153,7 @@ public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
                 && !"POST".equals(request.getMethod()) && !"PATCH".equals(request.getMethod()))
                 || (!"GET".equals(request.getMethod())
                 && (permission.value() == TaskPermission.Mode.READ || permission.value() == TaskPermission.Mode.PREFER_TRIGGER))) {
-            return error(response, 403, "only a person signed in to Multica can do this, not an agent run or machine token; "
-                    + "ask the user to do it themselves in Multica");
+            return error(response, 403, HUMAN_ACTOR_ONLY_MESSAGE);
         }
         UUID userId = actor.userId();
         try {

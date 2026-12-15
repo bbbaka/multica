@@ -1,8 +1,8 @@
 package ai.multica.server.workspaces;
 
 import ai.multica.server.RequestJson;
+import ai.multica.server.auth.Authentication;
 import ai.multica.server.auth.SessionTokens;
-import ai.multica.server.auth.TaskActor;
 import ai.multica.server.auth.TaskPermission;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.WorkspaceAccess;
@@ -247,10 +247,8 @@ class WorkspaceMutationController {
     }
 
     private static void requireHumanActor(HttpServletRequest request) {
-        if (TaskActor.from(request) != null
-                || "task_token".equalsIgnoreCase(request.getHeader("X-Actor-Source"))
-                || (request.getHeader("X-Agent-ID") != null && !request.getHeader("X-Agent-ID").isBlank())) {
-            throw HttpFailure.error(403, "this action requires a human user");
+        if (Authentication.isMachineActor(request)) {
+            throw HttpFailure.error(403, Authentication.HUMAN_ACTOR_ONLY_MESSAGE);
         }
     }
 

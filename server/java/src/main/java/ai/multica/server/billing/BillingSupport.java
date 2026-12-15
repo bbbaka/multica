@@ -1,7 +1,6 @@
 package ai.multica.server.billing;
 
 import ai.multica.server.auth.Authentication;
-import ai.multica.server.auth.TaskActor;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.MapperFeature;
@@ -38,8 +37,6 @@ final class BillingSupport {
     static final int MAX_AUTOPILOT_ADDON_PACKS = 10;
 
     static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
-    static final String HUMAN_ACTOR_ONLY_MESSAGE =
-            "only a person signed in to Multica can do this, not an agent run or machine token; ask the user to do it themselves in Multica";
 
     private static final Instant GO_ZERO_INSTANT =
             OffsetDateTime.of(1, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC).toInstant();
@@ -120,13 +117,9 @@ final class BillingSupport {
             String currency,
             String idempotencyKey) {}
 
-    static boolean isMachineActor(HttpServletRequest request) {
-        return TaskActor.from(request) != null || request.getAttribute(Authentication.MCP_AUTH) != null;
-    }
-
     static void requireHumanActor(HttpServletRequest request) {
-        if (isMachineActor(request)) {
-            throw new BillingApiException(403, HUMAN_ACTOR_ONLY_MESSAGE);
+        if (Authentication.isMachineActor(request)) {
+            throw new BillingApiException(403, Authentication.HUMAN_ACTOR_ONLY_MESSAGE);
         }
     }
 
