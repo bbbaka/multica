@@ -1029,10 +1029,6 @@ class IssueWriteService {
         boolean startDateChanged = !Objects.equals(prev.startDate(), updated.startDate());
         boolean dueDateChanged = !Objects.equals(prev.dueDate(), updated.dueDate());
 
-        if (statusChanged) {
-            String cat = workflows.lifecycleCategory(ctx.workspaceId(), updated.status());
-            actors.settleAutopilotRunForTerminalIssueStatus(ctx.workspaceId(), updated.id(), cat);
-        }
 
         if (handoff != null && Boolean.TRUE.equals(body.stopPreviousAssigneeRuns()) && assigneeChanged) {
             stopPreviousAssigneeRuns(ctx.workspaceId(), prev, actor);
@@ -1120,7 +1116,7 @@ class IssueWriteService {
 
         for (IssueRow issue : sorted) {
             taskQueue.cancelTasksForIssue(issue.id());
-            actors.failAutopilotRunsBeforeIssueDelete(ctx.workspaceId(), issue.id());
+            actors.failAutopilotRunsBeforeIssueDelete(issue.id());
         }
 
         record DeleteOutcome(

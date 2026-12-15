@@ -52,8 +52,6 @@ class IssueActorSupport {
             .statement("GetNotificationPreference", "workspace_id", "user_id");
     private static final String ARCHIVE_INBOX = SqlcQueries.load("inbox.sql")
             .statement("ArchiveInboxByIssue", "workspace_id", "recipient_type", "recipient_id", "issue_id");
-    private static final String GET_AUTOPILOT_RUN_BY_ISSUE =
-            SqlcQueries.load("autopilot.sql").statement("GetAutopilotRunByIssue", "issue_id");
     private static final String FAIL_AUTOPILOT_RUNS_BY_ISSUE =
             SqlcQueries.load("autopilot.sql").statement("FailAutopilotRunsByIssue", "issue_id");
 
@@ -519,120 +517,14 @@ class IssueActorSupport {
         }
     }
 
-    void failAutopilotRunsBeforeIssueDelete(UUID workspaceId, UUID issueId) {
+    void failAutopilotRunsBeforeIssueDelete(UUID issueId) {
         try {
-            List<Map<String, Object>> failedRuns = jdbc.sql(FAIL_AUTOPILOT_RUNS_BY_ISSUE)
-                    .param("issue_id", issueId)
-                    .query((rs, i) -> {
-                        Map<String, Object> run = new LinkedHashMap<>();
-                        run.put("id", rs.getObject("id", UUID.class).toString());
-                        run.put("autopilot_id", rs.getObject("autopilot_id", UUID.class).toString());
-                        run.put("status", rs.getString("status"));
-                        run.put("failure_reason", rs.getString("failure_reason"));
-                        return run;
-                    })
-                    .list();
-            if (!failedRuns.isEmpty()) {
-                runPostCommit(() -> {
-                    for (Map<String, Object> run : failedRuns) {
-                        events.publishEvent(new WorkspaceEvent(
-                                "autopilot:run_failed",
-                                workspaceId,
-                                "system",
-                                null,
-                                Map.of("run", run, "autopilot_id", run.get("autopilot_id")),
-                                null));
-                    }
-                });
-            }
+            // The issue link disappears on delete. Finalize its quota before that happens.
+            jdbc.sql(FAIL_AUTOPILOT_RUNS_BY_ISSUE).param("issue_id", issueId)
+                    .query((rs, row) -> rs.getObject("id", UUID.class)).list();
         } catch (DataAccessException e) {
-            LOG.warn("Failed to fail autopilot runs for deleted issue {}: {}", issueId, e.getMessage());
+            LOG.warn("Failed to settle autopilot runs for deleted issue {}: {}", issueId, e.getMessage());
         }
-    }
-
-    void settleAutopilotRunForTerminalIssueStatus(UUID workspaceId, UUID issueId, String statusCategory) {
-        if (!"done".equals(statusCategory) && !"cancelled".equals(statusCategory)) {
-            return;
-        }
-        runPostCommit(() -> {
-            try {
-                record ActiveRun(UUID id, UUID autopilotId) {}
-                ActiveRun active = jdbc.sql(GET_AUTOPILOT_RUN_BY_ISSUE)
-                        .param("issue_id", issueId)
-                        .query((rs, i) -> new ActiveRun(
-                                rs.getObject("id", UUID.class),
-                                rs.getObject("autopilot_id", UUID.class)))
-                        .optional()
-                        .orElse(null);
-                if (active == null) {
-                    return;
-                }
-                if ("done".equals(statusCategory)) {
-                    jdbc.sql("""
-                            UPDATE autopilot_run
-                            SET status = 'completed', completed_at = now()
-                            WHERE id = ? AND status IN ('issue_created', 'running')
-                            """)
-                            .param(active.id())
-                            .update();
-                    events.publishEvent(new WorkspaceEvent(
-                            "autopilot:run_completed",
-                            workspaceId,
-                            "system",
-                            null,
-                            Map.of("autopilot_id", active.autopilotId().toString(), "run_id", active.id().toString()),
-                            null));
-                } else {
-                    jdbc.sql("""
-                            UPDATE autopilot_run
-                            SET status = 'failed', completed_at = now(), failure_reason = 'linked issue was cancelled'
-                            WHERE id = ? AND status IN ('issue_created', 'running')
-                            """)
-                            .param(active.id())
-                            .update();
-                    events.publishEvent(new WorkspaceEvent(
-                            "autopilot:run_failed",
-                            workspaceId,
-                            "system",
-                            null,
-                            Map.of("autopilot_id", active.autopilotId().toString(), "run_id", active.id().toString()),
-                            null));
-                }
-            } catch (DataAccessException e) {
-                LOG.warn("Failed to settle autopilot run on issue {} status {}: {}", issueId, statusCategory, e.getMessage());
-            }
-        });
-    }
-
-    void settleAutopilotRunOnTaskCancelled(UUID workspaceId, UUID autopilotRunId) {
-        if (autopilotRunId == null || workspaceId == null) {
-            return;
-        }
-        runPostCommit(() -> {
-            try {
-                UUID autopilotId = jdbc.sql("""
-                        UPDATE autopilot_run
-                        SET status = 'cancelled', completed_at = now(), failure_reason = 'cancelled by user'
-                        WHERE id = ? AND status IN ('pending', 'issue_created', 'running')
-                        RETURNING autopilot_id
-                        """)
-                        .param(autopilotRunId)
-                        .query(UUID.class)
-                        .optional()
-                        .orElse(null);
-                if (autopilotId != null) {
-                    events.publishEvent(new WorkspaceEvent(
-                            "autopilot:run_failed",
-                            workspaceId,
-                            "system",
-                            null,
-                            Map.of("autopilot_id", autopilotId.toString(), "run_id", autopilotRunId.toString()),
-                            null));
-                }
-            } catch (DataAccessException e) {
-                LOG.warn("Failed to settle autopilot run {} after task cancel: {}", autopilotRunId, e.getMessage());
-            }
-        });
     }
 
     static void runPostCommit(Runnable action) {

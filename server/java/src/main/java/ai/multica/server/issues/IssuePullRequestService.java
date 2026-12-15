@@ -438,8 +438,6 @@ class IssuePullRequestService {
         if (moved.updated().parentIssueId() != null) {
             wakeups.processChildEventsPostCommit(workspaceId, moved.updated().parentIssueId());
         }
-        String cat = workflows.lifecycleCategory(workspaceId, moved.updated().status());
-        actors.settleAutopilotRunForTerminalIssueStatus(workspaceId, moved.updated().id(), cat);
 
         String prNumbers = d.prs().stream()
                 .map(p -> "#" + p.number())

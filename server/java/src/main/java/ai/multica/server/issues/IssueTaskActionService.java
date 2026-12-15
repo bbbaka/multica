@@ -441,9 +441,6 @@ class IssueTaskActionService {
 
         try {
             CancelTaskResult res = taskQueue.cancelTask(taskId, options);
-            if (res.task().autopilotRunId() != null) {
-                actors.settleAutopilotRunOnTaskCancelled(ctx.workspaceId(), res.task().autopilotRunId());
-            }
             ObjectNode out = projection.projectTaskById(ctx, request, res.task().id());
             CancelledChatMessageResult chatMsg = res.cancelledChatMessage();
             if (chatMsg != null) {
