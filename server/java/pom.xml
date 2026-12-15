@@ -126,6 +126,11 @@
                 <includes><include>*.txt</include></includes>
             </resource>
             <resource>
+                <directory>../internal/service/runtime_notices</directory>
+                <targetPath>runtime_notices</targetPath>
+                <includes><include>*.txt</include></includes>
+            </resource>
+            <resource>
                 <directory>../internal/service/builtin_agents</directory>
                 <targetPath>builtin_agents</targetPath>
                 <includes><include>**/*</include></includes>

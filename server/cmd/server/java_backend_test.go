@@ -411,6 +411,9 @@ func TestJavaBackendParity(t *testing.T) {
 	t.Run("issue-triggers", func(t *testing.T) {
 		compareJavaIssueTrigger(t, original, direct)
 	})
+	t.Run("trigger-notices", func(t *testing.T) {
+		compareJavaTriggerNotices(t, original, direct)
+	})
 	t.Run("membership", func(t *testing.T) {
 		compareJavaMembership(t, original, direct)
 	})

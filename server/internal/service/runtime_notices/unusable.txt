@@ -1,0 +1,1 @@
+%s could not start: its CLI is installed but cannot be executed on that machine, so this trigger was not queued. Reinstall the agent CLI on that machine with install scripts enabled; the runtime comes back on its own within a couple of minutes.

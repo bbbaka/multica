@@ -1,0 +1,9 @@
+%s could not start: its CLI is installed but cannot be executed on that machine, so this trigger was not queued.
+
+Usually the package's postinstall was blocked (npm 12 allowScripts, pnpm 10 approve-builds, `--ignore-scripts`, `--omit=optional`) and the bin entry is still a placeholder. On that machine, run:
+
+```%s
+%s
+```
+
+The runtime comes back on its own within a couple of minutes; trigger the agent again after that.

@@ -57,15 +57,17 @@ final class IssueRunService {
     private final IssueActorSupport actors;
     private final IssueWorkflowSupport workflows;
     private final AgentRuntimeReadiness readiness;
+    private final TriggerNotices notices;
     private final TaskQueueService queue;
 
     IssueRunService(JdbcClient jdbc, IssueDomainProjection projection, IssueActorSupport actors,
-            IssueWorkflowSupport workflows, AgentRuntimeReadiness readiness, TaskQueueService queue) {
+            IssueWorkflowSupport workflows, AgentRuntimeReadiness readiness, TriggerNotices notices, TaskQueueService queue) {
         this.jdbc = jdbc;
         this.projection = projection;
         this.actors = actors;
         this.workflows = workflows;
         this.readiness = readiness;
+        this.notices = notices;
         this.queue = queue;
     }
 
@@ -203,7 +205,14 @@ final class IssueRunService {
             if ("run_suppressed".equals(reason) || "invocation_not_allowed".equals(reason)) {
                 jdbc.sql(DISMISS_RELEASE).param("issue_id", issue.id()).update();
             }
+            if ("invocation_not_allowed".equals(reason) && !suppressed) {
+                notices.assignmentDenied(issue);
+            }
             if (reason != null) {
+                UUID assignee = workflows.resolveAssigneeAgentId(ctx.workspaceId(), issue.assigneeType(), issue.assigneeId());
+                if (assignee != null && !actors.canInvokeAgent(request, ctx, assignee)) {
+                    return outcome(issue, "invocation_not_allowed");
+                }
                 return outcome(issue, reason);
             }
             boolean squad = "squad".equals(issue.assigneeType());

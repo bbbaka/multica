@@ -10,7 +10,13 @@ import org.springframework.stereotype.Service;
 public final class AgentRuntimeReadiness {
     public enum Availability { READY, WAITABLE, BLOCKED }
 
-    public record Verdict(Availability availability, String reasonCode, String detail) {
+    public record Repair(String command, String shell) {}
+
+    public record Verdict(Availability availability, String reasonCode, String detail, Repair repair) {
+        private Verdict(Availability availability, String reason, String detail) {
+            this(availability, reason, detail, null);
+        }
+
         public boolean blocked() {
             return availability == Availability.BLOCKED;
         }
@@ -31,6 +37,8 @@ public final class AgentRuntimeReadiness {
                            AND NOT COALESCE(owner_id = :owner OR :owner = ANY(shared_with), false) AS inaccessible,
                        metadata #>> '{offline_reason,code}' AS code,
                        metadata #>> '{offline_reason,detail}' AS detail,
+                       metadata #>> '{offline_reason,repair,command}' AS repair_command,
+                       metadata #>> '{offline_reason,repair,shell}' AS repair_shell,
                        metadata #> '{offline_reason,installing}' = 'true'::jsonb
                            AND updated_at > now() - interval '5 minutes' AS installing
                 FROM agent_runtime WHERE id = :runtime AND workspace_id = :workspace
@@ -50,7 +58,10 @@ public final class AgentRuntimeReadiness {
                     String code = rs.getString("code");
                     String detail = rs.getString("detail");
                     if ("not_executable".equals(code)) {
-                        return new Verdict(Availability.BLOCKED, "runtime_unusable", detail == null ? "" : detail);
+                        String command = rs.getString("repair_command");
+                        var repair = command == null || command.isEmpty() ? null
+                                : new Repair(command, rs.getString("repair_shell"));
+                        return new Verdict(Availability.BLOCKED, "runtime_unusable", detail == null ? "" : detail, repair);
                     }
                     if ("dsh_profile".equals(code) && !rs.getBoolean("installing")) {
                         return new Verdict(Availability.BLOCKED, "runtime_profile_missing", detail == null ? "" : detail);

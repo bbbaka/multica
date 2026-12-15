@@ -1,8 +1,10 @@
 package ai.multica.server.events;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -19,6 +21,15 @@ public final class MentionParser {
     private MentionParser() {}
 
     public record Mention(String type, String id) {}
+
+    public static Map<Mention, String> firstLabels(String markdown) {
+        Map<Mention, String> labels = new LinkedHashMap<>();
+        Matcher links = MENTION_LINK.matcher(markdown);
+        while (links.find()) {
+            labels.putIfAbsent(new Mention(links.group(2), links.group(3)), links.group(1));
+        }
+        return labels;
+    }
 
     public static List<Mention> parse(String markdown) {
         if (markdown == null || markdown.isEmpty() || !markdown.contains("mention://")) {

@@ -57,6 +57,7 @@ class CommentTriggerService {
     private final TaskQueueService taskQueue;
     private final TaskWakeupBroadcaster wakeupBroadcaster;
     private final AgentRuntimeReadiness readiness;
+    private final TriggerNotices notices;
     private final AvatarUrls avatars;
 
     CommentTriggerService(
@@ -66,6 +67,7 @@ class CommentTriggerService {
             TaskQueueService taskQueue,
             TaskWakeupBroadcaster wakeupBroadcaster,
             AgentRuntimeReadiness readiness,
+            TriggerNotices notices,
             AvatarUrls avatars) {
         this.jdbc = jdbc;
         this.transactions = transactions;
@@ -73,6 +75,7 @@ class CommentTriggerService {
         this.taskQueue = taskQueue;
         this.wakeupBroadcaster = wakeupBroadcaster;
         this.readiness = readiness;
+        this.notices = notices;
         this.avatars = avatars;
     }
 
@@ -110,7 +113,11 @@ class CommentTriggerService {
     record MentionTarget(
             String targetType, String targetId, UUID execAgentId, String blockedStatus, String blockedReasonCode) {}
 
-    record ComputedPlan(List<TriggerCandidate> triggers, List<MentionTarget> explicitTargets) {}
+    record ComputedPlan(List<TriggerCandidate> triggers, List<MentionTarget> explicitTargets, Map<UUID, String> notices) {
+        ComputedPlan(List<TriggerCandidate> triggers, List<MentionTarget> explicitTargets) {
+            this(triggers, explicitTargets, Map.of());
+        }
+    }
 
     static boolean isNoteComment(String content) {
         if (content == null) {
@@ -191,6 +198,7 @@ class CommentTriggerService {
         InvokeOriginator originator = actors.invokeOriginator(request, ctx);
         ComputedPlan plan = computeTriggers(TriggerActor.from(actor, originator),
                 issue, comment.content(), parent, comment.id());
+        plan.notices().values().forEach(message -> notices.post(issue, null, message));
         List<TriggerCandidate> filtered = plan.triggers().stream()
                 .filter(t -> suppressAgentIds == null || !suppressAgentIds.contains(t.agent().id()))
                 .toList();
@@ -241,6 +249,7 @@ class CommentTriggerService {
         if (anyTriggered && originator.allowed()) {
             actors.maybeAutoArchiveActorInboxOnAgentTrigger(issue.workspaceId(), issue.id(), actor);
         }
+        notices.mentionsDenied(issue, comment, outcomes);
         return outcomes;
     }
 
@@ -401,6 +410,7 @@ class CommentTriggerService {
         List<Mention> mentions = MentionParser.parse(content == null ? "" : content);
         Map<UUID, TriggerCandidate> byAgentId = new LinkedHashMap<>();
         List<MentionTarget> explicitTargets = new ArrayList<>();
+        Map<UUID, String> runtimeNotices = new LinkedHashMap<>();
         boolean hasExplicitAgentOrSquad = false;
 
         for (Mention m : mentions) {
@@ -416,7 +426,7 @@ class CommentTriggerService {
                     continue;
                 }
                 CandidateAgent agent = loadCandidateAgent(issue.workspaceId(), agentId);
-                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), agent, "invocation_not_allowed");
+                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), agent, "invocation_not_allowed", runtimeNotices);
                 if (blockReason != null) {
                     explicitTargets.add(new MentionTarget("agent", m.id(), null, "blocked", blockReason));
                     continue;
@@ -449,7 +459,7 @@ class CommentTriggerService {
                     continue;
                 }
                 CandidateAgent leader = loadCandidateAgent(issue.workspaceId(), leaderId);
-                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), leader, "target_unavailable");
+                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), leader, "target_unavailable", runtimeNotices);
                 if (blockReason != null) {
                     explicitTargets.add(new MentionTarget("squad", m.id(), null, "blocked", blockReason));
                     continue;
@@ -463,7 +473,7 @@ class CommentTriggerService {
 
         // @all is a notification. Only explicit agent and squad mentions schedule work.
         if (hasExplicitAgentOrSquad) {
-            return new ComputedPlan(new ArrayList<>(byAgentId.values()), explicitTargets);
+            return new ComputedPlan(new ArrayList<>(byAgentId.values()), explicitTargets, runtimeNotices);
         }
         if ("member".equals(actor.type())
                 && mentions.stream().anyMatch(m -> "member".equals(m.type()) || "all".equals(m.type()))) {
@@ -625,7 +635,8 @@ class CommentTriggerService {
     }
 
     private String checkExplicitAgentBlock(
-            TriggerActor actor, UUID workspace, CandidateAgent agent, String missingReason) {
+            TriggerActor actor, UUID workspace, CandidateAgent agent, String missingReason,
+            Map<UUID, String> runtimeNotices) {
         if (agent == null) {
             return missingReason;
         }
@@ -636,7 +647,10 @@ class CommentTriggerService {
             return "invocation_not_allowed";
         }
         var verdict = readiness.evaluate(workspace, agent.ownerId(), agent.runtimeId());
-        return verdict.blocked() ? verdict.reasonCode() : null;
+        if (!verdict.blocked()) return null;
+        String notice = TriggerNotices.runtimeNotice(agent.name(), verdict);
+        if (notice != null) runtimeNotices.putIfAbsent(agent.id(), notice);
+        return verdict.reasonCode();
     }
 
     private boolean isFallbackRunnable(TriggerActor actor, UUID workspace, CandidateAgent agent) {
