@@ -251,6 +251,28 @@ class CommentsAndSubIssuesIntegrationTest extends IssuesTestFixtureSupport {
                 409);
         assertThat(staleErr.path("code").asText()).isEqualTo("source_context_changed");
 
+        // Model a sweeper taking the lease before the capture transaction clears its pending intents.
+        String trigger = "claim_intent_" + ws.toString().replace("-", "");
+        jdbc.execute("CREATE FUNCTION " + trigger + "() RETURNS trigger LANGUAGE plpgsql AS "
+                + "$$ BEGIN NEW.state='deleting'; NEW.lease_token=gen_random_uuid(); RETURN NEW; END $$");
+        try {
+            jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE INSERT ON issue_source_context_object_intent"
+                    + " FOR EACH ROW WHEN (NEW.workspace_id='" + ws + "') EXECUTE FUNCTION " + trigger + "()");
+            exchangeJson(post("/api/comments/" + commentId + "/sub-issues"), ownerToken, ws, Map.of(
+                    "mode", "manual", "capture_token", captureToken,
+                    "issue", Map.of("title", "Lost intent", "priority", "high")), 500);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM issue WHERE parent_issue_id=?", Integer.class, sourceIssueId))
+                    .isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM attachment WHERE workspace_id=? AND source_context_id IS NOT NULL",
+                    Integer.class, ws)).isZero();
+            assertThat(jdbc.queryForObject("SELECT state FROM issue_source_context_object_intent WHERE workspace_id=?",
+                    String.class, ws)).isEqualTo("deleting");
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS " + trigger + " ON issue_source_context_object_intent");
+            jdbc.execute("DROP FUNCTION " + trigger + "()");
+            jdbc.update("DELETE FROM issue_source_context_object_intent WHERE workspace_id=?", ws);
+        }
+
         // 4. Manual mode creates sub-issue (201) + clones attachment + persists issue_source_context
         JsonNode manualSub = exchangeJson(
                 post("/api/comments/" + commentId + "/sub-issues"),
@@ -269,6 +291,12 @@ class CommentsAndSubIssuesIntegrationTest extends IssuesTestFixtureSupport {
                 ws,
                 manualSubId);
         assertThat(sourceCtxCount).isEqualTo(1);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM attachment a JOIN issue_source_context c ON c.id=a.source_context_id
+                WHERE c.workspace_id=? AND c.issue_id=? AND a.issue_id IS NULL
+                """, Integer.class, ws, manualSubId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM issue_source_context_object_intent WHERE workspace_id=?",
+                Integer.class, ws)).isZero();
 
         // 5. Agent mode creates quick-create task with source_context (202), then retry-source-context (202)
         JsonNode agentSub = exchangeJson(

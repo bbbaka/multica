@@ -71,6 +71,8 @@ class SourceContextService {
 
     private static final String LIST_COMMENT_THREAD_HISTORY = COMMENT_SQL.statement("ListCommentThreadHistory");
     private static final String RECORD_OBJECT_INTENT = SOURCE_SQL.statement("RecordSourceContextObjectIntent");
+    private static final String CLEAR_OBJECT_INTENTS = SOURCE_SQL.statement("DeletePendingSourceContextObjectIntents");
+    private static final String CREATE_CLONE = SqlcQueries.load("attachment.sql").statement("CreateSourceContextAttachment");
     private static final String CREATE_SOURCE_CONTEXT = SOURCE_SQL.statement("CreateIssueSourceContext");
     private static final String GET_PENDING_BY_TASK =
             SOURCE_SQL.statement("GetPendingIssueSourceContextByOriginTask");
@@ -730,7 +732,7 @@ class SourceContextService {
                         .param("attachment_id", cloneId)
                         .param("object_url", storage.objectUrl(cloneKey))
                         .query((rs, i) -> rs.getString("storage_key"))
-                        .optional();
+                        .single();
                 String uploadedUrl = storage.upload(cloneKey, bytes, row.contentType(), row.filename());
                 uploadedKeys.add(cloneKey);
                 clones.add(new ClonedAttachment(cloneId, row, cloneKey, uploadedUrl));
@@ -884,7 +886,7 @@ class SourceContextService {
                         .update();
             }
 
-            insertClonedAttachmentsInTx(ctx.workspaceId(), actor.userId(), contextId, inserted.id(), clones);
+            insertClonedAttachmentsInTx(ctx.workspaceId(), actor.userId(), contextId, clones);
 
             OffsetDateTime capturedOdt = OffsetDateTime.ofInstant(capturedAt, ZoneOffset.UTC);
             jdbc.sql(CREATE_SOURCE_CONTEXT)
@@ -1051,7 +1053,7 @@ class SourceContextService {
         int priorityInt = prepared.priority().isEmpty() ? 2 : TaskQueueService.priorityToInt(prepared.priority());
 
         transactions.executeWithoutResult(tx -> {
-            insertClonedAttachmentsInTx(ctx.workspaceId(), userId, contextId, null, clones);
+            insertClonedAttachmentsInTx(ctx.workspaceId(), userId, contextId, clones);
 
             jdbc.sql("""
                     INSERT INTO agent_task_queue (
@@ -1115,35 +1117,28 @@ class SourceContextService {
     }
 
     private void insertClonedAttachmentsInTx(
-            UUID workspaceId, UUID userId, UUID contextId, UUID issueId, List<ClonedAttachment> clones) {
+            UUID workspaceId, UUID userId, UUID contextId, List<ClonedAttachment> clones) {
         for (ClonedAttachment clone : clones) {
-            jdbc.sql("""
-                    INSERT INTO attachment (
-                        id, workspace_id, issue_id, source_context_id, uploader_type, uploader_id,
-                        filename, url, content_type, size_bytes
-                    ) VALUES (
-                        :id, :workspace_id, :issue_id, :source_context_id, 'member', :uploader_id,
-                        :filename, :url, :content_type, :size_bytes
-                    )
-                    """)
+            jdbc.sql(CREATE_CLONE)
                     .param("id", clone.cloneId())
                     .param("workspace_id", workspaceId)
-                    .param("issue_id", issueId, Types.OTHER)
                     .param("source_context_id", contextId)
+                    .param("uploader_type", "member")
                     .param("uploader_id", userId)
                     .param("filename", clone.source().filename())
                     .param("url", clone.uploadedUrl())
                     .param("content_type", clone.source().contentType())
                     .param("size_bytes", clone.source().sizeBytes())
-                    .update();
+                    .query((rs, i) -> rs.getObject("id", UUID.class)).single();
         }
-        if (!clones.isEmpty()) {
-            jdbc.sql("""
-                    DELETE FROM issue_source_context_object_intent
-                    WHERE workspace_id = ? AND source_context_id = ? AND state = 'pending'
-                    """)
-                    .params(workspaceId, contextId)
-                    .update();
+        // The cleanup worker can claim stale uploads before this transaction starts.
+        // Losing even one intent must roll back the entire capture and its owning issue or task.
+        var cleared = jdbc.sql(CLEAR_OBJECT_INTENTS)
+                .param("workspace_id", workspaceId)
+                .param("source_context_id", contextId)
+                .query(String.class).list();
+        if (cleared.size() != clones.size()) {
+            throw new IllegalStateException("Source context object intent ownership changed");
         }
     }
 
