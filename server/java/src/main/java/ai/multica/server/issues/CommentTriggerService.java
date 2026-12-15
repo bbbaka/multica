@@ -11,6 +11,7 @@ import ai.multica.server.issues.IssueDomainProjection.CommentTriggerOutcome;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
+import ai.multica.server.tasks.AgentRuntimeReadiness;
 import ai.multica.server.tasks.AttributionFailClosedException;
 import ai.multica.server.tasks.IssueTaskEnqueueRequest;
 import ai.multica.server.tasks.ProjectAccessDeniedException;
@@ -28,10 +29,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -48,6 +47,10 @@ class CommentTriggerService {
             SUPPLEMENT_SQL.statement("LockTaskForSupplementBind");
     private static final String BIND_COMMENT_TASK_SUPPLEMENT =
             SUPPLEMENT_SQL.statement("BindCommentTaskSupplement");
+    private static final String LATEST_ROLE =
+            SqlcQueries.load("agent.sql").statement("GetLatestTaskRoleForIssueAndAgent", "issue_id", "agent_id");
+    private static final String CONVERSATION_OWNERS =
+            SqlcQueries.load("conversation_root.sql").statement("ListConversationRootOwners");
     private static final int MAX_AGENT_BINDINGS_PER_TURN = 6;
     private static final int MAX_BINDINGS_PER_AGENT = 3;
 
@@ -56,7 +59,7 @@ class CommentTriggerService {
     private final IssueActorSupport actors;
     private final TaskQueueService taskQueue;
     private final TaskWakeupBroadcaster wakeupBroadcaster;
-    private final ApplicationEventPublisher events;
+    private final AgentRuntimeReadiness readiness;
     private final AvatarUrls avatars;
 
     CommentTriggerService(
@@ -65,14 +68,14 @@ class CommentTriggerService {
             IssueActorSupport actors,
             TaskQueueService taskQueue,
             TaskWakeupBroadcaster wakeupBroadcaster,
-            ApplicationEventPublisher events,
+            AgentRuntimeReadiness readiness,
             AvatarUrls avatars) {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.actors = actors;
         this.taskQueue = taskQueue;
         this.wakeupBroadcaster = wakeupBroadcaster;
-        this.events = events;
+        this.readiness = readiness;
         this.avatars = avatars;
     }
 
@@ -98,10 +101,8 @@ class CommentTriggerService {
             String name,
             String avatarUrl,
             UUID runtimeId,
-            String runtimeStatus,
             UUID ownerId,
             boolean archived,
-            boolean onMentionEnabled,
             boolean onAssignEnabled) {}
 
     private record TriggerActor(String type, UUID id, UUID sourceTaskId, InvokeOriginator originator) {
@@ -147,11 +148,25 @@ class CommentTriggerService {
             String content,
             UUID parentId,
             UUID editingCommentId) {
-        Actor actor = actors.resolveActor(request, ctx);
-        if (actor.isGuest() || isNoteComment(content)) {
-            return new CommentTriggerPreviewResponse(List.of(), List.of());
+        if (editingCommentId != null) {
+            CommentRow editing = loadCommentHeader(issue.workspaceId(), issue.id(), editingCommentId);
+            if (editing == null) {
+                throw IssueApiException.badRequest("invalid editing comment");
+            }
+            if (parentId != null && !parentId.equals(editing.parentId())) {
+                throw IssueApiException.badRequest("parent_id does not match editing comment");
+            }
+            parentId = editing.parentId();
         }
         CommentRow parent = parentId == null ? null : loadCommentHeader(issue.workspaceId(), issue.id(), parentId);
+        if (parentId != null && parent == null) {
+            throw IssueApiException.badRequest("invalid parent comment");
+        }
+        Actor actor = actors.resolveActor(request, ctx);
+        content = content == null ? "" : content.replace("\u0000", "");
+        if (content.isEmpty() || actor.isGuest() || isNoteComment(content)) {
+            return new CommentTriggerPreviewResponse(List.of(), List.of());
+        }
         ComputedPlan plan = computeTriggers(TriggerActor.from(actor, actors.invokeOriginator(request, ctx)),
                 issue, content, parent, editingCommentId);
 
@@ -479,7 +494,7 @@ class CommentTriggerService {
                     continue;
                 }
                 CandidateAgent agent = loadCandidateAgent(issue.workspaceId(), agentId);
-                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), agent, true);
+                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), agent, "invocation_not_allowed");
                 if (blockReason != null) {
                     explicitTargets.add(new MentionTarget("agent", m.id(), null, "blocked", blockReason));
                     continue;
@@ -512,7 +527,7 @@ class CommentTriggerService {
                     continue;
                 }
                 CandidateAgent leader = loadCandidateAgent(issue.workspaceId(), leaderId);
-                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), leader, true);
+                String blockReason = checkExplicitAgentBlock(actor, issue.workspaceId(), leader, "target_unavailable");
                 if (blockReason != null) {
                     explicitTargets.add(new MentionTarget("squad", m.id(), null, "blocked", blockReason));
                     continue;
@@ -521,143 +536,122 @@ class CommentTriggerService {
                         leaderId,
                         new TriggerCandidate(leader, "mention_squad_leader", squadId, true));
                 explicitTargets.add(new MentionTarget("squad", m.id(), leaderId, null, null));
-            } else if ("all".equals(m.type()) && !actor.isAgent()) {
-                // Human @all triggers invokable workspace agents that have on_mention enabled.
-                List<UUID> allAgents = jdbc.sql("""
-                        SELECT id FROM agent
-                        WHERE workspace_id = ? AND kind = 'user' AND archived_at IS NULL AND runtime_id IS NOT NULL
-                        ORDER BY created_at ASC
-                        """)
-                        .param(issue.workspaceId())
-                        .query((rs, i) -> rs.getObject("id", UUID.class))
-                        .list();
-                Set<UUID> invokable = actor.originator().allowed()
-                        ? actors.invokableAgentIdsForUser(issue.workspaceId(), actor.originator().userId(), allAgents)
-                        : Set.of();
-                for (UUID aid : allAgents) {
-                    if (!invokable.contains(aid)) {
-                        continue;
-                    }
-                    CandidateAgent agent = loadCandidateAgent(issue.workspaceId(), aid);
-                    if (agent != null && !agent.archived() && agent.onMentionEnabled() && agent.runtimeId() != null) {
-                        byAgentId.putIfAbsent(aid, new TriggerCandidate(agent, "mention_agent", null, true));
-                    }
-                }
             }
         }
 
-        if (!byAgentId.isEmpty()) {
+        // @all is a notification. Only explicit agent and squad mentions schedule work.
+        if (hasExplicitAgentOrSquad) {
             return new ComputedPlan(new ArrayList<>(byAgentId.values()), explicitTargets);
         }
-
-        // If a human explicitly mentioned an agent/squad or @member and all explicit agent targets were refused,
-        // do not silently wake an unrelated fallback agent; for an agent author, fall back so handoffs do not stall.
-        boolean hasMemberMention = mentions.stream().anyMatch(m -> "member".equals(m.type()));
-        if ("member".equals(actor.type()) && (hasExplicitAgentOrSquad || hasMemberMention)) {
+        if ("member".equals(actor.type())
+                && mentions.stream().anyMatch(m -> "member".equals(m.type()) || "all".equals(m.type()))) {
             return new ComputedPlan(List.of(), explicitTargets);
         }
-
-        // 1. Reply to an agent-authored parent comment wakes that parent's agent.
         return fallbackTriggers(actor, issue, parent, currentCommentId, explicitTargets);
     }
 
     private ComputedPlan fallbackTriggers(
             TriggerActor actor, IssueRow issue, CommentRow parent, UUID currentCommentId,
             List<MentionTarget> explicitTargets) {
-        if (parent != null && "agent".equals(parent.authorType()) && parent.authorId() != null) {
-            if (!actor.isAgent() || !parent.authorId().equals(actor.id())) {
-                CandidateAgent parentAgent = loadCandidateAgent(issue.workspaceId(), parent.authorId());
-                if (isFallbackRunnable(actor, issue.workspaceId(), parentAgent)) {
-                    UUID squadId = resolveLeaderSquadFromTask(issue.workspaceId(), parent.sourceTaskId(), parentAgent.id());
-                    return new ComputedPlan(
-                            List.of(new TriggerCandidate(parentAgent, "thread_parent", squadId, false)),
-                            explicitTargets);
-                }
+        UUID workspace = issue.workspaceId();
+        var none = new ComputedPlan(List.of(), explicitTargets);
+        if (parent != null && "agent".equals(parent.authorType()) && parent.deletedAt() == null) {
+            UUID squad = resolveLeaderSquadFromTask(workspace, parent.sourceTaskId(), parent.authorId());
+            if (!actor.isAgent() || isGuestLeaderReply(actor, issue, parent, squad)) {
+                CandidateAgent agent = loadCandidateAgent(workspace, parent.authorId());
+                return isFallbackRunnable(actor, workspace, agent)
+                        ? new ComputedPlan(List.of(new TriggerCandidate(agent, "thread_parent", squad, false)), explicitTargets)
+                        : none;
             }
         }
-
-        // 2. Reply inside a member-rooted thread continues with the root's explicit @agent/@squad owner.
         if ("member".equals(actor.type()) && parent != null) {
-            CommentRow root = findThreadRootRow(issue.workspaceId(), issue.id(), parent);
-            if (root != null
-                    && "member".equals(root.authorType())
-                    && !Objects.equals(root.id(), currentCommentId)) {
-                TriggerCandidate rootOwner = resolveRootExplicitMentionOwner(actor, issue, root);
-                if (rootOwner != null) {
-                    return new ComputedPlan(List.of(rootOwner), explicitTargets);
-                }
+            CommentRow root = findThreadRootRow(workspace, issue.id(), parent);
+            if (root != null && "member".equals(root.authorType())) {
+                return new ComputedPlan(conversationOwners(actor, issue, root, currentCommentId), explicitTargets);
+            }
+            if ("member".equals(parent.authorType()) || parent.deletedAt() != null) {
+                return none;
             }
         }
-
-        // 3. Fallback to the issue's current agent or squad assignee (unless in triage or closed/backlog).
-        if ((issue.triageState() == null || issue.triageState().isEmpty())
-                && issue.assigneeType() != null
-                && issue.assigneeId() != null
-                && !"done".equals(issue.status())
-                && !"cancelled".equals(issue.status())
-                && !"backlog".equals(issue.status())) {
-            if ("agent".equals(issue.assigneeType())) {
-                if (!actor.isAgent() || !issue.assigneeId().equals(actor.id())) {
-                    CandidateAgent assignee = loadCandidateAgent(issue.workspaceId(), issue.assigneeId());
-                    if (isFallbackRunnable(actor, issue.workspaceId(), assignee)) {
-                        return new ComputedPlan(
-                                List.of(new TriggerCandidate(assignee, "issue_assignee", null, false)),
-                                explicitTargets);
-                    }
-                }
-            } else if ("squad".equals(issue.assigneeType())) {
-                UUID leaderId = jdbc.sql("""
-                        SELECT leader_id FROM squad
-                        WHERE id = ? AND workspace_id = ? AND archived_at IS NULL
-                        """)
-                        .params(issue.assigneeId(), issue.workspaceId())
-                        .query(UUID.class)
-                        .optional()
-                        .orElse(null);
-                if (leaderId != null && (!actor.isAgent() || !leaderId.equals(actor.id()))) {
-                    CandidateAgent leader = loadCandidateAgent(issue.workspaceId(), leaderId);
-                    if (isFallbackRunnable(actor, issue.workspaceId(), leader)) {
-                        return new ComputedPlan(
-                                List.of(new TriggerCandidate(
-                                        leader, "issue_assignee", issue.assigneeId(), false)),
-                                explicitTargets);
-                    }
-                }
-            }
+        if (issue.triageState() != null || issue.assigneeId() == null) {
+            return none;
         }
-
-        return new ComputedPlan(List.of(), explicitTargets);
+        UUID squad = null;
+        UUID agentId = issue.assigneeId();
+        if ("squad".equals(issue.assigneeType())) {
+            squad = issue.assigneeId();
+            agentId = squadLeader(workspace, squad);
+            if (actor.isAgent() && actor.id().equals(agentId) && suppressLeader(issue.id(), agentId, squad)) {
+                return none;
+            }
+        } else if (actor.isAgent() || !"agent".equals(issue.assigneeType())) {
+            return none;
+        }
+        CandidateAgent agent = loadCandidateAgent(workspace, agentId);
+        return isFallbackRunnable(actor, workspace, agent)
+                ? new ComputedPlan(List.of(new TriggerCandidate(agent, "issue_assignee", squad, false)), explicitTargets)
+                : none;
     }
 
-    private TriggerCandidate resolveRootExplicitMentionOwner(
-            TriggerActor actor, IssueRow issue, CommentRow root) {
-        for (Mention m : MentionParser.parse(root.content())) {
-            if ("agent".equals(m.type())) {
-                UUID aid = ReadContext.parseId(m.id());
-                if (aid == null) return null;
-                CandidateAgent agent = loadCandidateAgent(issue.workspaceId(), aid);
-                return isFallbackRunnable(actor, issue.workspaceId(), agent)
-                        ? new TriggerCandidate(agent, "conversation_continuation", null, false)
-                        : null;
-            } else if ("squad".equals(m.type())) {
-                UUID sid = ReadContext.parseId(m.id());
-                if (sid == null) return null;
-                UUID leaderId = jdbc.sql("""
-                        SELECT leader_id FROM squad
-                        WHERE id = ? AND workspace_id = ? AND archived_at IS NULL
-                        """)
-                        .params(sid, issue.workspaceId())
-                        .query(UUID.class)
-                        .optional()
-                        .orElse(null);
-                if (leaderId == null) return null;
-                CandidateAgent leader = loadCandidateAgent(issue.workspaceId(), leaderId);
-                return isFallbackRunnable(actor, issue.workspaceId(), leader)
-                        ? new TriggerCandidate(leader, "conversation_continuation", sid, false)
-                        : null;
+    private boolean isGuestLeaderReply(TriggerActor actor, IssueRow issue, CommentRow parent, UUID squad) {
+        if (squad == null || actor.sourceTaskId() == null
+                || ("squad".equals(issue.assigneeType()) && squad.equals(issue.assigneeId()))) {
+            return false;
+        }
+        return jdbc.sql("""
+                SELECT EXISTS (
+                    SELECT 1 FROM agent_task_queue
+                    WHERE id = :task AND agent_id = :author AND issue_id = :issue AND NOT is_leader_task
+                      AND (trigger_comment_id = :parent OR :parent = ANY(coalesced_comment_ids))
+                )
+                """).param("task", actor.sourceTaskId()).param("author", actor.id())
+                .param("issue", issue.id()).param("parent", parent.id()).query(Boolean.class).single();
+    }
+
+    private boolean suppressLeader(UUID issue, UUID agent, UUID squad) {
+        return jdbc.sql(LATEST_ROLE).param("issue_id", issue).param("agent_id", agent)
+                .query((rs, i) -> rs.getBoolean("is_leader_task") || !squad.equals(rs.getObject("squad_id", UUID.class)))
+                .optional().orElse(false);
+    }
+
+    private UUID squadLeader(UUID workspace, UUID squad) {
+        if (squad == null) return null;
+        return jdbc.sql("SELECT leader_id FROM squad WHERE id = ? AND workspace_id = ? AND archived_at IS NULL")
+                .params(squad, workspace).query(UUID.class).optional().orElse(null);
+    }
+
+    private List<TriggerCandidate> conversationOwners(
+            TriggerActor actor, IssueRow issue, CommentRow root, UUID editing) {
+        UUID workspace = issue.workspaceId();
+        for (Mention mention : MentionParser.parse(root.content())) {
+            if (!"agent".equals(mention.type()) && !"squad".equals(mention.type())) {
+                continue;
+            }
+            UUID target = ReadContext.parseId(mention.id());
+            UUID squad = "squad".equals(mention.type()) ? target : null;
+            UUID agentId = squad == null ? target : squadLeader(workspace, squad);
+            CandidateAgent agent = loadCandidateAgent(workspace, agentId);
+            return isFallbackRunnable(actor, workspace, agent)
+                    ? List.of(new TriggerCandidate(agent, "conversation_continuation", squad, false))
+                    : List.of();
+        }
+        if (root.id().equals(editing)) {
+            return List.of();
+        }
+        // The shared query includes delivered supplements and excludes wakeup-only ancestry.
+        record Owner(UUID agent, UUID squad) {}
+        var owners = jdbc.sql(CONVERSATION_OWNERS).param("issue_id", issue.id()).param("trigger_comment_id", root.id())
+                .query((rs, i) -> new Owner(rs.getObject("agent_id", UUID.class), rs.getObject("squad_id", UUID.class)))
+                .list();
+        var result = new ArrayList<TriggerCandidate>();
+        for (Owner owner : owners) {
+            CandidateAgent agent = loadCandidateAgent(workspace, owner.agent());
+            if (isFallbackRunnable(actor, workspace, agent)) {
+                UUID squad = squadLeader(workspace, owner.squad()) != null ? owner.squad() : null;
+                result.add(new TriggerCandidate(agent, "conversation_continuation", squad, false));
             }
         }
-        return null;
+        return result;
     }
 
     private boolean isSelfMentionOnSameIssue(TriggerActor actor, UUID issueId) {
@@ -695,7 +689,7 @@ class CommentTriggerService {
                 SELECT s.id
                 FROM agent_task_queue t
                 JOIN squad s ON s.id = t.squad_id AND s.workspace_id = ?
-                WHERE t.id = ? AND t.is_leader_task = TRUE AND s.archived_at IS NULL AND s.leader_id = ?
+                WHERE t.id = ? AND t.is_leader_task = TRUE AND s.archived_at IS NULL AND s.leader_id = ? AND t.agent_id = s.leader_id
                 """)
                 .params(workspaceId, sourceTaskId, agentId)
                 .query(UUID.class)
@@ -709,20 +703,18 @@ class CommentTriggerService {
     }
 
     private String checkExplicitAgentBlock(
-            TriggerActor actor, UUID workspace, CandidateAgent agent, boolean requireOnMention) {
-        if (agent == null || agent.archived()) {
+            TriggerActor actor, UUID workspace, CandidateAgent agent, String missingReason) {
+        if (agent == null) {
+            return missingReason;
+        }
+        if (agent.archived()) {
             return "target_unavailable";
         }
         if (!canInvoke(actor, workspace, agent.id())) {
             return "invocation_not_allowed";
         }
-        if (requireOnMention && !agent.onMentionEnabled()) {
-            return "target_unavailable";
-        }
-        if (agent.runtimeId() == null) {
-            return "runtime_unusable";
-        }
-        return null;
+        var verdict = readiness.evaluate(workspace, agent.ownerId(), agent.runtimeId());
+        return verdict.blocked() ? verdict.reasonCode() : null;
     }
 
     private boolean isFallbackRunnable(TriggerActor actor, UUID workspace, CandidateAgent agent) {
@@ -738,12 +730,10 @@ class CommentTriggerService {
         }
         try {
             return jdbc.sql("""
-                    SELECT a.id, a.name, a.avatar_url, a.runtime_id, r.status AS runtime_status,
+                    SELECT a.id, a.name, a.avatar_url, a.runtime_id,
                            a.owner_id, (a.archived_at IS NOT NULL) AS archived,
-                           COALESCE((a.runtime_config->'triggers'->>'on_mention')::boolean, TRUE) AS on_mention,
                            COALESCE((a.runtime_config->'triggers'->>'on_assign')::boolean, TRUE) AS on_assign
                     FROM agent a
-                    LEFT JOIN agent_runtime r ON r.id = a.runtime_id
                     WHERE a.id = ? AND a.workspace_id = ? AND a.kind = 'user'
                     """)
                     .params(agentId, workspaceId)
@@ -752,10 +742,8 @@ class CommentTriggerService {
                             rs.getString("name"),
                             rs.getString("avatar_url"),
                             rs.getObject("runtime_id", UUID.class),
-                            rs.getString("runtime_status"),
                             rs.getObject("owner_id", UUID.class),
                             rs.getBoolean("archived"),
-                            rs.getBoolean("on_mention"),
                             rs.getBoolean("on_assign")))
                     .optional()
                     .orElse(null);

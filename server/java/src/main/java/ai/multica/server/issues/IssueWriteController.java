@@ -207,8 +207,9 @@ class IssueWriteController {
             IssueRow issue = projection.loadIssueOrThrow(ctx, id);
             PreviewCommentTriggerInput in = IssueJsonSupport.readBody(
                     request, IssueApiException.COMMENT_BODY_MAX_BYTES, PreviewCommentTriggerInput.class);
-            UUID parentId = IssueJsonSupport.parseOptionalUuid(in.parentId(), "parent_id");
-            UUID editingId = IssueJsonSupport.parseOptionalUuid(in.editingCommentId(), "editing_comment_id");
+            UUID editingId = in.editingCommentId() == null ? null
+                    : IssueJsonSupport.parseUuidOrBadRequest(in.editingCommentId(), "editing_comment_id");
+            UUID parentId = in.parentId() == null ? null : IssueJsonSupport.parseUuidOrBadRequest(in.parentId(), "parent_id");
             return ResponseEntity.ok(commentTriggers.previewCommentTriggers(
                     request, ctx, issue, in.content(), parentId, editingId));
         });
