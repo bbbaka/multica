@@ -1386,56 +1386,39 @@ public class DaemonClaimAndLifecycleService {
             Long cost_usd_ticks,
             Long credits_micros) {}
 
-    public record TaskUsageBatchRequest(List<TaskUsageEntry> usage) {}
+    public record TaskUsageBatchRequest(List<TaskUsageEntry> usage, boolean snapshot) {}
 
     public Map<String, Object> reportTaskUsage(
             DaemonPrincipal principal, String rawTaskId, TaskUsageBatchRequest req) {
         AuthorizedTask auth = access.requireDaemonTaskAccess(principal, rawTaskId);
-        if (req == null || req.usage() == null) {
-            throw new DaemonApiException(400, "invalid request body");
-        }
-        Map<String, TaskUsageEntry> folded = new LinkedHashMap<>();
-        for (TaskUsageEntry item : req.usage()) {
-            if (item == null || item.provider() == null || item.provider().isBlank()
-                    || item.model() == null || item.model().isBlank()) {
-                continue;
+        boolean updated = false;
+        for (TaskUsageEntry item : req.usage() == null ? List.<TaskUsageEntry>of() : req.usage()) {
+            TaskUsageEntry entry = item == null
+                    ? new TaskUsageEntry(null, null, 0, 0, 0, 0, null, null) : item;
+            String provider = Objects.toString(entry.provider(), "").strip();
+            if (provider.isEmpty()) provider = Objects.toString(auth.runtime().provider(), "").strip();
+            Long ticks = entry.cost_usd_ticks();
+            Long credits = entry.credits_micros();
+            // Reports are absolute snapshots. A later row corrects the same exact provider/model key.
+            try {
+                jdbc.sql(UPSERT_TASK_USAGE)
+                        .param("task_id", auth.task().id())
+                        .param("provider", provider.toLowerCase(Locale.ROOT))
+                        .param("model", Objects.toString(entry.model(), ""))
+                        .param("input_tokens", entry.input_tokens())
+                        .param("output_tokens", entry.output_tokens())
+                        .param("cache_read_tokens", entry.cache_read_tokens())
+                        .param("cache_write_tokens", entry.cache_write_tokens())
+                        .param("cost_usd_ticks", ticks != null && ticks > 0 ? ticks : null, Types.BIGINT)
+                        .param("credits_micros", credits != null && credits >= 0 ? credits : null, Types.BIGINT)
+                        .update();
+                updated = true;
+            } catch (DataAccessException ignored) {
+                System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,
+                        "Could not record a usage entry for task {0}", auth.task().id());
             }
-            String provider = item.provider().strip().toLowerCase(Locale.ROOT);
-            String model = item.model().strip();
-            String key = provider + "\0" + model.toLowerCase(Locale.ROOT);
-            folded.merge(key, new TaskUsageEntry(
-                    provider,
-                    model,
-                    Math.max(0L, item.input_tokens()),
-                    Math.max(0L, item.output_tokens()),
-                    Math.max(0L, item.cache_read_tokens()),
-                    Math.max(0L, item.cache_write_tokens()),
-                    item.cost_usd_ticks(),
-                    item.credits_micros()), (a, b) -> new TaskUsageEntry(
-                    a.provider(),
-                    a.model(),
-                    a.input_tokens() + b.input_tokens(),
-                    a.output_tokens() + b.output_tokens(),
-                    a.cache_read_tokens() + b.cache_read_tokens(),
-                    a.cache_write_tokens() + b.cache_write_tokens(),
-                    b.cost_usd_ticks() != null ? b.cost_usd_ticks() : a.cost_usd_ticks(),
-                    b.credits_micros() != null ? b.credits_micros() : a.credits_micros()));
         }
-
-        for (TaskUsageEntry entry : folded.values()) {
-            jdbc.sql(UPSERT_TASK_USAGE)
-                    .param("task_id", auth.task().id())
-                    .param("provider", entry.provider())
-                    .param("model", entry.model())
-                    .param("input_tokens", entry.input_tokens())
-                    .param("output_tokens", entry.output_tokens())
-                    .param("cache_read_tokens", entry.cache_read_tokens())
-                    .param("cache_write_tokens", entry.cache_write_tokens())
-                    .param("cost_usd_ticks", entry.cost_usd_ticks(), Types.BIGINT)
-                    .param("credits_micros", entry.credits_micros(), Types.BIGINT)
-                    .update();
-        }
-
+        if (!updated) return Map.of("status", "ok");
         Map<String, Object> evt = new LinkedHashMap<>();
         evt.put("task_id", auth.task().id().toString());
         if (auth.task().issueId() != null) {
@@ -1447,7 +1430,10 @@ public class DaemonClaimAndLifecycleService {
         if (auth.task().docId() != null) {
             evt.put("doc_id", auth.task().docId().toString());
         }
-        publishAgentTaskEvent(auth.workspaceId(), "task:usage_updated", auth.task(), evt);
+        TaskAudience audience = TaskAudience.resolve(jdbc, auth.task(), auth.workspaceId());
+        if (audience.allowed()) {
+            publishWorkspaceEvent(auth.workspaceId(), "task:usage", "system", null, evt, audience.recipient());
+        }
         return Map.of("status", "ok");
     }
 

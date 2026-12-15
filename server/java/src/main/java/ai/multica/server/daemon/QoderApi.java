@@ -22,6 +22,10 @@ final class QoderApi {
         final int status;
         final String code;
 
+        boolean rejected() {
+            return status >= 400 && status < 500 && status != 408 && status != 429;
+        }
+
         Failure(int status, String code) {
             super(status == 0 ? "Remote API request failed" : "Remote API returned HTTP " + status);
             this.status = status;
@@ -34,6 +38,7 @@ final class QoderApi {
     private final String base;
     private final String token;
     private final UUID workspace;
+    private long deadline;
 
     QoderApi(HttpClient http, ObjectMapper json, String base, String token, UUID workspace) {
         URI uri = URI.create(base);
@@ -57,6 +62,21 @@ final class QoderApi {
         return UriUtils.encodePathSegment(id, StandardCharsets.UTF_8);
     }
 
+    void deadline(long deadline) {
+        this.deadline = deadline;
+    }
+
+    QoderApi withToken(String bearer) {
+        var copy = new QoderApi(http, json, base, bearer, workspace);
+        copy.deadline = deadline;
+        return copy;
+    }
+
+    private Duration remaining(Duration limit) {
+        if (deadline == 0) return limit;
+        return Duration.ofNanos(Math.min(limit.toNanos(), deadline - System.nanoTime()));
+    }
+
     JsonNode get(String path) {
         return call("GET", path, null, Duration.ofSeconds(30));
     }
@@ -77,6 +97,7 @@ final class QoderApi {
 
     private JsonNode exchange(String method, String path, String contentType, HttpRequest.BodyPublisher body,
             Duration timeout) {
+        timeout = remaining(timeout);
         if (!path.startsWith("/") || timeout.isNegative() || timeout.isZero()) throw new Failure(0, "");
         try {
             var request = HttpRequest.newBuilder(URI.create(base + path)).timeout(timeout)
@@ -102,7 +123,8 @@ final class QoderApi {
             Thread.currentThread().interrupt();
             throw new Failure(0, "");
         } catch (IOException | IllegalArgumentException e) {
-            throw new Failure(0, "");
+            throw new Failure(0, e.getMessage() != null && e.getMessage().contains("response too large")
+                    ? "response_too_large" : "");
         }
     }
 

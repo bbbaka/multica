@@ -10,6 +10,8 @@ import java.net.http.HttpClient;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -70,6 +72,104 @@ public final class QoderConnections {
     QoderApi remote(QoderStoredSettings settings) {
         if (!allowed(settings.base_url())) throw new IllegalArgumentException("Invalid managed provider endpoint");
         return new QoderApi(http, json, settings.base_url(), settings.qoder_token(), null);
+    }
+
+    boolean configured() {
+        return secrets.isVcsConfigured();
+    }
+
+    QoderApi local(String url, UUID workspace, String token) {
+        return new QoderApi(http, json, url, token, workspace);
+    }
+
+    record Target(UUID workspace, long revision) {}
+
+    Map<UUID, Target> refresh(JdbcClient leader) {
+        leader.sql("""
+                UPDATE daemon_token d SET expires_at=now()+interval '1 hour'
+                FROM cloud_agent_connection c WHERE c.provider='qoder_cloud' AND d.id=c.token_id
+                  AND d.expires_at<now()+interval '30 minutes' AND (%s)
+                """.formatted(ACTIVE)).update();
+        var hashes = leader.sql("""
+                DELETE FROM daemon_token d USING cloud_agent_connection c
+                WHERE c.provider='qoder_cloud' AND d.id=c.token_id AND NOT (%s)
+                RETURNING d.token_hash
+                """.formatted(ACTIVE)).query(String.class).list();
+        cache.invalidateDaemonTokenHashes(hashes);
+        Map<UUID, Target> targets = new LinkedHashMap<>();
+        leader.sql("""
+                SELECT c.workspace_id, c.revision FROM cloud_agent_connection c
+                JOIN workspace w ON w.id=c.workspace_id
+                WHERE c.provider='qoder_cloud' AND (%s)
+                """.formatted(ACTIVE))
+                .query((rs, i) -> new Target(rs.getObject(1, UUID.class), rs.getLong(2)))
+                .list().forEach(target -> targets.put(target.workspace(), target));
+        return targets;
+    }
+
+    void cleanupInactive(JdbcClient leader) {
+        var inactive = leader.sql("""
+                SELECT workspace_id FROM cloud_agent_connection c
+                WHERE c.provider='qoder_cloud' AND c.journal_encrypted<>'' AND NOT (%s)
+                """.formatted(ACTIVE)).query(UUID.class).list();
+        for (var workspace : inactive) {
+            if (Thread.currentThread().isInterrupted()) break;
+            cleanup(workspace);
+        }
+    }
+
+    record Snapshot(QoderStoredSettings settings, QoderJournal journal) {}
+
+    Snapshot load(Target target) {
+        return jdbc.sql("""
+                SELECT config_encrypted, journal_encrypted FROM cloud_agent_connection c
+                WHERE c.provider='qoder_cloud' AND c.workspace_id=? AND c.revision=? AND (%s)
+                """.formatted(ACTIVE)).params(target.workspace(), target.revision()).query((rs, index) -> {
+                    var config = settings(rs.getString(1));
+                    String sealed = rs.getString(2);
+                    String raw = sealed.isEmpty() ? "" : secrets.openVcsBase64(sealed);
+                    return new Snapshot(config, QoderJournal.read(json, raw, target.workspace(), config));
+                }).single();
+    }
+
+    static final class CheckpointFailure extends RuntimeException {
+        CheckpointFailure() {
+            super("Cannot persist managed execution state");
+        }
+    }
+
+    void persist(Lease lease, QoderJournal journal) {
+        try {
+            String encrypted = secrets.sealVcsBase64(json.writeValueAsString(journal));
+            int count = jdbc.sql("""
+                    UPDATE cloud_agent_connection SET journal_encrypted=?
+                    WHERE provider='qoder_cloud' AND workspace_id=? AND revision=? AND busy_until=? AND busy_until>now()
+                    """).params(encrypted, lease.workspace(), lease.revision(), lease.until()).update();
+            if (count != 1) throw new CheckpointFailure();
+        } catch (Exception error) {
+            // A retry must reload the durable phase before making another provider request.
+            throw new CheckpointFailure();
+        }
+    }
+
+    void status(Target target, String status, String message) {
+        jdbc.sql("""
+                UPDATE cloud_agent_connection SET status=?, last_error=?
+                WHERE provider='qoder_cloud' AND workspace_id=? AND revision=? AND enabled
+                """).params(status, message, target.workspace(), target.revision()).update();
+    }
+
+    void ready(Lease lease, UUID runtime) {
+        tx.executeWithoutResult(transaction -> {
+            int count = jdbc.sql("""
+                    UPDATE agent_runtime r SET visibility='public', owner_id=c.owner_id
+                    FROM cloud_agent_connection c WHERE c.workspace_id=? AND c.revision=? AND c.busy_until=?
+                      AND c.provider='qoder_cloud' AND (%s) AND r.workspace_id=c.workspace_id
+                      AND r.id=? AND r.provider=c.provider AND r.daemon_id='qoder-managed-' || c.workspace_id::text
+                    """.formatted(ACTIVE)).params(lease.workspace(), lease.revision(), lease.until(), runtime).update();
+            if (count != 1) throw new IllegalStateException("Managed runtime registration changed");
+            status(new Target(lease.workspace(), lease.revision()), "online", "");
+        });
     }
 
     QoderStoredSettings settings(String encrypted) {

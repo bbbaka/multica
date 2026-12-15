@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import ai.multica.server.auth.AccountPolicy;
 import ai.multica.server.auth.SessionTokens;
+import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.tasks.DaemonWakeupEvent;
 import ai.multica.server.tasks.TaskCancellationActor;
 import ai.multica.server.tasks.TaskQueueService;
@@ -41,7 +42,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
-import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.ApplicationListener;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.PayloadApplicationEvent;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
@@ -66,7 +69,7 @@ class DaemonAndRuntimesIntegrationTest {
     @Autowired private ObjectMapper json;
     @Autowired private SessionTokens sessionTokens;
     @Autowired private RequestMappingHandlerMapping handlerMapping;
-    @Autowired private ApplicationEventPublisher events;
+    @Autowired private ConfigurableApplicationContext events;
     @Autowired private RuntimeManagementService runtimeManagementService;
     @Autowired private TaskQueueService taskQueue;
     @Autowired private QoderConnections connections;
@@ -529,6 +532,46 @@ class DaemonAndRuntimesIntegrationTest {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM task_token WHERE task_id=?", Integer.class, task)).isZero();
     }
 
+    private void assertUsageCorrections(UUID taskId, UUID issueId) throws Exception {
+        String path = "/api/daemon/tasks/" + taskId + "/usage";
+        List<WorkspaceEvent> changes = new java.util.concurrent.CopyOnWriteArrayList<>();
+        ApplicationListener<PayloadApplicationEvent<?>> capture = event -> {
+            if (event.getPayload() instanceof WorkspaceEvent row && row.workspaceId().equals(workspaceId)
+                    && row.type().startsWith("task:usage") && taskId.toString().equals(row.payload().get("task_id"))) {
+                changes.add(row);
+            }
+        };
+        events.addApplicationListener(capture);
+        try {
+            assertThat(send("POST", path, daemonToken, Map.of(), Map.of()).statusCode()).isEqualTo(200);
+            assertThat(send("POST", path, daemonToken, Map.of("usage", List.of()), Map.of()).statusCode()).isEqualTo(200);
+            assertThat(changes).isEmpty();
+            var report = Map.of("snapshot", true, "usage", List.of(
+                    Map.of("provider", " QODER_CLOUD ", "model", "", "credits_micros", 375_000),
+                    Map.of("model", "Foo", "input_tokens", 45, "cost_usd_ticks", 19),
+                    Map.of("provider", " ", "model", "Foo", "input_tokens", 4, "credits_micros", 0, "cost_usd_ticks", 0),
+                    Map.of("model", "foo", "input_tokens", 1, "cost_usd_ticks", 7, "credits_micros", -1)));
+            HttpResponse<String> result = send("POST", path, daemonToken, report, Map.of());
+            assertThat(result.statusCode()).isEqualTo(200);
+            assertThat(json.readTree(result.body()).path("status").asText()).isEqualTo("ok");
+            assertThat(changes).containsExactly(new WorkspaceEvent(workspaceId, "task:usage", "system", null,
+                    Map.of("task_id", taskId.toString(), "issue_id", issueId.toString())));
+            assertThat(jdbc.queryForObject("""
+                    SELECT credits_micros FROM task_usage WHERE task_id=? AND provider='qoder_cloud' AND model=''
+                    """, Long.class, taskId)).isEqualTo(375_000);
+            assertThat(jdbc.queryForObject("""
+                    SELECT input_tokens FROM task_usage WHERE task_id=? AND provider='claude' AND model='Foo'
+                        AND cost_usd_ticks IS NULL AND credits_micros=0
+                    """, Long.class, taskId)).isEqualTo(4);
+            assertThat(jdbc.queryForObject("""
+                    SELECT input_tokens FROM task_usage WHERE task_id=? AND provider='claude' AND model='foo'
+                        AND cost_usd_ticks=7 AND credits_micros IS NULL
+                    """, Long.class, taskId)).isEqualTo(1);
+        } finally {
+            events.removeApplicationListener(capture);
+        }
+    }
+
     @Test
     void joinedWakeupPromptOmitsEmptyNotesAndKeepsParagraphsInOrder() throws Exception {
         var context = json.readTree("""
@@ -660,6 +703,8 @@ class DaemonAndRuntimesIntegrationTest {
                                 Map.of())
                         .statusCode())
                 .isEqualTo(200);
+
+        assertUsageCorrections(taskId, issueId);
 
         assertThat(send(
                                 "POST",
@@ -1416,9 +1461,54 @@ class DaemonAndRuntimesIntegrationTest {
     private String saveManagedConnection() throws Exception {
         String path = "/api/workspaces/" + workspaceId + "/qoder";
         var result = send("PUT", path, ownerJwt, Map.of("name", "Cloud runner", "base_url", mockQoderBaseUrl,
-                "environment_id", "env_demo123", "qoder_token", "qpat_fixture"), Map.of());
+                "environment_id", "env_demo123", "qoder_token", "qpat_valid_secret_token"), Map.of());
         assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
         return path;
+    }
+
+    @Test
+    void managedRuntimeRestartsFromAnEncryptedJournalWithoutReplayingATaskCredential() throws Exception {
+        String path = saveManagedConnection();
+        long revision = jdbc.queryForObject("SELECT revision FROM cloud_agent_connection WHERE workspace_id=?",
+                Long.class, workspaceId);
+        var target = new QoderConnections.Target(workspaceId, revision);
+        var first = new QoderSession(connections, target, uri("").toString());
+        first.register();
+        String runtime = first.state.runtimeId;
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM agent_runtime WHERE id=? AND workspace_id=? AND provider='qoder_cloud'
+                    AND visibility='public' AND owner_id=? AND daemon_id=?
+                """, Integer.class, UUID.fromString(runtime), workspaceId, ownerUserId, "qoder-managed-" + workspaceId))
+                .isEqualTo(1);
+        var status = send("GET", path, ownerJwt, null, Map.of());
+        assertThat(json.readTree(status.body()).path("status").asText()).isEqualTo("online");
+        var pending = new QoderJournal.Run();
+        pending.phase = "sending";
+        pending.taskId = UUID.randomUUID().toString();
+        pending.taskToken = "temporary-task-credential";
+        pending.sessionId = "sess_fixture";
+        pending.prompt = "private fixture prompt";
+        pending.deadline = java.time.Instant.now().plusSeconds(7200);
+        first.poll(() -> {
+            first.state.runs.add(pending);
+            first.persist();
+        });
+        String encrypted = jdbc.queryForObject("SELECT journal_encrypted FROM cloud_agent_connection WHERE workspace_id=?",
+                String.class, workspaceId);
+        assertThat(encrypted).doesNotContain(pending.prompt);
+        var raw = secretBox.openVcsBase64(encrypted);
+        assertThat(raw).doesNotContain(pending.taskToken);
+        assertThat(json.readTree(raw).at("/runs/0/task_id").asText()).isEqualTo(pending.taskId);
+        var restarted = new QoderSession(connections, target, uri("").toString());
+        restarted.register();
+        assertThat(restarted.state.runtimeId).isEqualTo(runtime);
+        var loaded = restarted.state.runs.getFirst();
+        assertThat(loaded.phase).isEqualTo("sending");
+        assertThat(loaded.prompt).isEqualTo(pending.prompt);
+        assertThat(loaded.taskToken).isEmpty();
+        assertThat(loaded.deadline).isEqualTo(pending.deadline);
+        restarted.poll(() -> restarted.remove(loaded));
+        assertThat(connections.load(target).journal().runs).isEmpty();
     }
 
     @Test
@@ -1485,7 +1575,7 @@ class DaemonAndRuntimesIntegrationTest {
         var idle = new java.util.concurrent.atomic.AtomicBoolean();
         mockQoderServer.createContext(endpoint, exchange -> {
             try (exchange) {
-                if (!"Bearer qpat_fixture".equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                if (!"Bearer qpat_valid_secret_token".equals(exchange.getRequestHeaders().getFirst("Authorization"))
                         || exchange.getRequestHeaders().containsKey("X-Workspace-ID")) {
                     exchange.sendResponseHeaders(403, -1);
                     return;
