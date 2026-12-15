@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import ai.multica.server.auth.AccountPolicy;
 import ai.multica.server.auth.SessionTokens;
+import ai.multica.server.channels.GitHubAndVcsService;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.tasks.DaemonWakeupEvent;
 import ai.multica.server.tasks.TaskCancellationActor;
@@ -73,6 +74,7 @@ class DaemonAndRuntimesIntegrationTest {
     @Autowired private RuntimeManagementService runtimeManagementService;
     @Autowired private TaskQueueService taskQueue;
     @Autowired private QoderConnections connections;
+    @Autowired private GitHubAndVcsService github;
     @Autowired private VcsSecretBox secretBox;
 
     private final HttpClient http = HttpClient.newBuilder()
@@ -1464,6 +1466,42 @@ class DaemonAndRuntimesIntegrationTest {
                 "environment_id", "env_demo123", "qoder_token", "qpat_valid_secret_token"), Map.of());
         assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
         return path;
+    }
+
+    @Test
+    void managedRepositoryBindingsMatchGoUrlsAndKeepAuthorizationsOutOfTheJournal() throws Exception {
+        String path = "/api/workspaces/" + workspaceId + "/qoder";
+        String repo = "https://github.com/Team/Example.git/";
+        String key = "https://github.com/team/example";
+        var request = new java.util.LinkedHashMap<String, Object>(Map.of("name", "Runner",
+                "base_url", mockQoderBaseUrl, "environment_id", "env_demo123", "qoder_token", "qpat_valid_secret_token"));
+        for (String invalid : List.of("github.com/team/example", "https://github.com/../example",
+                "https://github.com/team/example/other", "https://github.com/team%2Fexample",
+                "https://github.com:444/team/example", "https://user@github.com/team/example")) {
+            request.put("github_tokens", Map.of(invalid, "fixture-value"));
+            assertThat(send("PUT", path, ownerJwt, request, Map.of()).statusCode()).isEqualTo(400);
+        }
+        request.put("github_tokens", Map.of(repo, "fixture-value", key, "second"));
+        assertThat(send("PUT", path, ownerJwt, request, Map.of()).statusCode()).isEqualTo(400);
+        request.put("github_tokens", Map.of(repo, "fixture-value"));
+        assertThat(send("PUT", path, ownerJwt, request, Map.of()).statusCode()).isEqualTo(200);
+        request.put("github_tokens", Map.of(key, ""));
+        var saved = send("PUT", path, ownerJwt, request, Map.of());
+        assertThat(saved.statusCode()).isEqualTo(200);
+        assertThat(saved.body()).doesNotContain("fixture-value");
+        assertThat(json.readTree(saved.body()).path("repositories")).isEqualTo(json.valueToTree(List.of(key)));
+        long revision = jdbc.queryForObject("SELECT revision FROM cloud_agent_connection WHERE workspace_id=?",
+                Long.class, workspaceId);
+        var session = new QoderSession(connections, new QoderConnections.Target(workspaceId, revision), uri("").toString());
+        var resource = QoderResources.repository(repo, "refs/heads/topic");
+        var resolved = new QoderResources(session, github).authorize(List.of(resource));
+        assertThat(resolved.repositories().getFirst().path("authorization_token").asText()).isEqualTo("fixture-value");
+        assertThat(resolved.rotating()).isFalse();
+        assertThat(resolved.fingerprint()).isEqualTo(DaemonRuntimeCatalog.sha256Hex(
+                "multica-qoder-resources-v1\n" + key + "\0topic\0fixture-value\n"));
+        assertThat(resource.path("checkout").path("name").asText()).isEqualTo("topic");
+        assertThat(resource.has("authorization_token")).isFalse();
+        assertThat(resolved.toString()).doesNotContain("fixture-value");
     }
 
     @Test

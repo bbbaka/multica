@@ -612,21 +612,87 @@ public class GitHubAndVcsService {
         String appJwt = ChannelCryptoSupport.signGitHubAppJwt(ChannelCryptoSupport.prop(env, "GITHUB_APP_ID"),
                 ChannelCryptoSupport.prop(env, "GITHUB_APP_PRIVATE_KEY"), Instant.now());
         if (appJwt.isEmpty()) throw new IOException("GitHub App not configured");
+        var response = requestInstallationToken(id, appJwt, Map.of("permissions", Map.of("metadata", "read")), timeout);
+        if (response.statusCode() != 201) throw new IOException("GitHub installation token unavailable");
+        JsonNode data = ChannelCryptoSupport.JSON.readTree(response.body());
+        String token = data.path("token").asText("").strip();
+        if (token.isEmpty()) throw new IOException("GitHub installation token missing");
+        return new ReadToken(token, data.path("repository_selection").asText("").strip());
+    }
+
+    private HttpResponse<byte[]> requestInstallationToken(long id, String appJwt, Map<String, ?> body, Duration timeout)
+            throws IOException, InterruptedException {
         var request = HttpRequest.newBuilder(URI.create(githubApiBase() + "/app/installations/" + id + "/access_tokens"))
                 .timeout(timeout)
                 .header("Accept", "application/vnd.github+json")
                 .header("Authorization", "Bearer " + appJwt)
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofByteArray(ChannelCryptoSupport.JSON.writeValueAsBytes(
-                        Map.of("permissions", Map.of("metadata", "read")))))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(ChannelCryptoSupport.JSON.writeValueAsBytes(body)))
                 .build();
-        var response = httpClient.send(request, ProviderResponses.bounded(4 << 20, timeout));
-        if (response.statusCode() != 201) throw new IOException("GitHub installation token unavailable");
-        JsonNode data = ChannelCryptoSupport.JSON.readTree(response.body());
-        String token = data.path("token").asText("").strip();
-        if (token.isEmpty()) throw new IOException("GitHub installation token missing");
-        return new ReadToken(token, data.path("repository_selection").asText("").strip());
+        return httpClient.send(request, ProviderResponses.bounded(4 << 20, timeout));
+    }
+
+    public record RepositoryGrant(long installation, String token) {
+        @Override public String toString() { return "RepositoryGrant[installation=" + installation + "]"; }
+    }
+
+    public static final class GrantFailure extends RuntimeException {
+        private GrantFailure(String message) { super(message); }
+    }
+
+    /** Restrict each managed run to the one repository covered by its workspace installation. */
+    public RepositoryGrant grantRepository(UUID workspace, String owner, String repo, long deadlineNanos) {
+        try {
+            String jwt = ChannelCryptoSupport.signGitHubAppJwt(ChannelCryptoSupport.prop(env, "GITHUB_APP_ID"),
+                    ChannelCryptoSupport.prop(env, "GITHUB_APP_PRIVATE_KEY"), Instant.now());
+            if (jwt.isEmpty()) return null;
+            var installations = jdbc.sql("""
+                    SELECT installation_id FROM github_installation
+                    WHERE workspace_id=? AND lower(account_login)=lower(?) ORDER BY created_at
+                    """).params(workspace, owner).query(Long.class).list();
+            for (long id : installations) {
+                var permissions = new LinkedHashMap<>(Map.of(
+                        "contents", "write", "pull_requests", "write", "metadata", "read", "issues", "write"));
+                while (true) {
+                    long nanos = Math.min(Duration.ofSeconds(15).toNanos(), deadlineNanos - System.nanoTime());
+                    if (nanos <= 0) throw new IOException("Deadline reached");
+                    var response = requestInstallationToken(id, jwt,
+                            Map.of("repositories", List.of(repo), "permissions", permissions), Duration.ofNanos(nanos));
+                    int status = response.statusCode();
+                    if (status >= 400 && status < 500 && status != 408 && status != 429) {
+                        String message = "";
+                        if (response.body().length <= 16384) {
+                            try {
+                                message = ChannelCryptoSupport.JSON.readTree(response.body()).path("message").asText("");
+                            } catch (IOException ignored) {
+                            }
+                        }
+                        if (!message.toLowerCase(Locale.ROOT).contains("permissions requested are not granted")) break;
+                        // Some installations predate the optional Issues permission.
+                        if (permissions.remove("issues") != null) continue;
+                        throw new GrantFailure("workspace GitHub App has not granted repository write permissions"
+                                + "; approve Contents and Pull requests write access on GitHub, or add a manual repository token");
+                    }
+                    if (status != 201) throw new GrantFailure("create repository installation token: github status " + status);
+                    var data = ChannelCryptoSupport.JSON.readTree(response.body());
+                    String value = data.path("token").asText("").strip();
+                    if (value.isEmpty()) throw new GrantFailure("github returned an empty repository installation token");
+                    var repositories = data.path("repositories");
+                    if (repositories.size() != 1 || !repo.equalsIgnoreCase(repositories.path(0).path("name").asText(""))
+                            || !owner.equalsIgnoreCase(repositories.path(0).path("owner").path("login").asText(""))) {
+                        throw new GrantFailure("repository installation token scope mismatch");
+                    }
+                    return new RepositoryGrant(id, value);
+                }
+            }
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new GrantFailure("GitHub installation token request interrupted");
+        } catch (IOException | GeneralSecurityException e) {
+            throw new GrantFailure("cannot create a GitHub repository installation token");
+        }
     }
 
     private void revokeReadToken(String token) {

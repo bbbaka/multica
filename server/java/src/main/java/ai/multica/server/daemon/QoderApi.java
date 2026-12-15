@@ -66,6 +66,10 @@ final class QoderApi {
         this.deadline = deadline;
     }
 
+    long deadlineNanos() {
+        return deadline;
+    }
+
     QoderApi withToken(String bearer) {
         var copy = new QoderApi(http, json, base, bearer, workspace);
         copy.deadline = deadline;

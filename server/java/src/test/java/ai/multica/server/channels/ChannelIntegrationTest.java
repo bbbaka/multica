@@ -68,6 +68,8 @@ class ChannelIntegrationTest {
     private static final ConcurrentLinkedQueue<String> telegramUpdates = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<String> wxReplies = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<String> larkPolls = new ConcurrentLinkedQueue<>();
+    private record GitHubGrant(int code, String body) {}
+    private static final ConcurrentLinkedQueue<GitHubGrant> grants = new ConcurrentLinkedQueue<>();
     private static HttpServer provider;
     private static String base;
     private static volatile String socketUrl = "";
@@ -113,6 +115,13 @@ class ChannelIntegrationTest {
                 if (call.path().equals("/media-redirect")) {
                     exchange.getResponseHeaders().set("Location", "/file/bot123456:dummy_telegram/documents/note.txt");
                     exchange.sendResponseHeaders(302, -1);
+                    return;
+                }
+                if (call.path().endsWith("/access_tokens") && !grants.isEmpty()) {
+                    var grant = grants.remove();
+                    byte[] body = grant.body().getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(grant.code(), body.length);
+                    exchange.getResponseBody().write(body);
                     return;
                 }
                 String response = reply(call);
@@ -267,6 +276,7 @@ class ChannelIntegrationTest {
     @Autowired Environment env;
     @Autowired GitHubSnapshotRefresh queue;
     @Autowired GitHubSnapshotWorker worker;
+    @Autowired GitHubAndVcsService github;
     @Autowired ChannelBindingAndPlatformService channels;
     @Autowired LarkInstallSessions lark;
     @Autowired StringRedisTemplate redis;
@@ -294,6 +304,7 @@ class ChannelIntegrationTest {
 
     @BeforeEach
     void fixture() {
+        grants.clear();
         calls.clear();
         rateLimited = false;
         larkPolls.clear();
@@ -1665,6 +1676,57 @@ class ChannelIntegrationTest {
                 pipeline.close();
             }
         }
+    }
+
+    @Test
+    void repositoryGrantsRestrictTheInstallationAndRetryOnlyOptionalIssuesPermission() throws Exception {
+        jdbc.update("INSERT INTO github_installation (workspace_id,installation_id,account_login) VALUES (?,?,?)",
+                ws, installation, "CaseOrg");
+        long deadline = System.nanoTime() + java.time.Duration.ofMinutes(1).toNanos();
+        assertThat(github.grantRepository(UUID.randomUUID(), "caseorg", "one", deadline)).isNull();
+        assertThat(github.grantRepository(ws, "other", "one", deadline)).isNull();
+        assertThat(calls).isEmpty();
+        var denied = new GitHubGrant(422, """
+                {"message":"Permissions requested are not granted to this installation"}
+                """);
+        grants.add(denied);
+        grants.add(new GitHubGrant(201, """
+                {"token":"temporary-value","repositories":[{"name":"One","owner":{"login":"CaseOrg"}}]}
+                """));
+        var issued = github.grantRepository(ws, "caseorg", "one", deadline);
+        assertThat(issued.installation()).isEqualTo(installation);
+        assertThat(issued.token()).isEqualTo("temporary-value");
+        assertThat(issued.toString()).doesNotContain("temporary-value");
+        assertThat(calls).hasSize(2);
+        for (boolean issues : List.of(true, false)) {
+            Call call = calls.remove();
+            assertThat(call.method()).isEqualTo("POST");
+            assertThat(call.path()).isEqualTo("/app/installations/" + installation + "/access_tokens");
+            var body = json.readTree(call.body());
+            assertThat(body.path("repositories")).isEqualTo(json.valueToTree(List.of("one")));
+            var permissions = body.path("permissions");
+            assertThat(permissions.size()).isEqualTo(issues ? 4 : 3);
+            assertThat(permissions.path("contents").asText()).isEqualTo("write");
+            assertThat(permissions.path("pull_requests").asText()).isEqualTo("write");
+            assertThat(permissions.path("metadata").asText()).isEqualTo("read");
+            assertThat(permissions.path("issues").asText("")).isEqualTo(issues ? "write" : "");
+        }
+        grants.add(new GitHubGrant(201, """
+                {"token":"wrong-scope","repositories":[{"name":"two","owner":{"login":"CaseOrg"}}]}
+                """));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> github.grantRepository(ws, "caseorg", "one", deadline))
+                .isInstanceOf(GitHubAndVcsService.GrantFailure.class).hasMessageContaining("scope mismatch");
+        grants.add(new GitHubGrant(404, "{}"));
+        assertThat(github.grantRepository(ws, "caseorg", "one", deadline)).isNull();
+        grants.add(new GitHubGrant(429, "{}"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> github.grantRepository(ws, "caseorg", "one", deadline))
+                .isInstanceOf(GitHubAndVcsService.GrantFailure.class).hasMessageContaining("429");
+        grants.add(denied);
+        grants.add(denied);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> github.grantRepository(ws, "caseorg", "one", deadline))
+                .isInstanceOf(GitHubAndVcsService.GrantFailure.class).hasMessageContaining("write permissions");
+        assertThat(calls).hasSize(5);
+        assertThat(grants).isEmpty();
     }
 
     @Test

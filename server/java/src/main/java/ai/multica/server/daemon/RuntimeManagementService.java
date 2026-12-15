@@ -51,8 +51,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataAccessException;
@@ -82,10 +80,6 @@ public class RuntimeManagementService {
     public static final int QODER_DEFAULT_TIMEOUT_MINS = 60;
     public static final int QODER_MAX_TIMEOUT_MINS = 240;
 
-    private static final Pattern GITHUB_REPO_HTTPS =
-            Pattern.compile("(?i)^https://github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?/?$");
-    private static final Pattern GITHUB_REPO_KEY =
-            Pattern.compile("(?i)^github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?$");
     private static final Set<String> AVAILABLE_ZONES = ZoneId.getAvailableZoneIds();
 
     private static final SqlcQueries RUNTIME_SQL = SqlcQueries.load("runtime.sql");
@@ -2344,7 +2338,7 @@ public class RuntimeManagementService {
         if (req.github_tokens() != null) {
             Map<String, String> built = new LinkedHashMap<>();
             for (var entry : req.github_tokens().entrySet()) {
-                String repoKey = normalizeQoderRepoKey(entry.getKey());
+                String repoKey = QoderResources.key(entry.getKey());
                 if (repoKey == null) {
                     throw new DaemonApiException(400, "invalid GitHub repository URL");
                 }
@@ -2384,22 +2378,6 @@ public class RuntimeManagementService {
             return QODER_DEFAULT_URL;
         }
         return isAllowedQoderUrl(trimmed) ? trimmed : null;
-    }
-
-    private static String normalizeQoderRepoKey(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String trimmed = raw.strip();
-        Matcher m1 = GITHUB_REPO_HTTPS.matcher(trimmed);
-        if (m1.matches()) {
-            return ("github.com/" + m1.group(1) + "/" + m1.group(2)).toLowerCase(Locale.ROOT);
-        }
-        Matcher m2 = GITHUB_REPO_KEY.matcher(trimmed);
-        if (m2.matches()) {
-            return ("github.com/" + m2.group(1) + "/" + m2.group(2)).toLowerCase(Locale.ROOT);
-        }
-        return null;
     }
 
     private void lockQoderWorkspaceAdvisory(UUID workspaceId) {

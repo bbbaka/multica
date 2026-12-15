@@ -12,6 +12,10 @@ import java.util.concurrent.TimeUnit;
 
 /** One workspace bridge. Registration and every execution step are fenced by the saved connection revision. */
 final class QoderSession {
+    static final class Rejected extends RuntimeException {
+        Rejected(String message) { super(message); }
+    }
+
     private final QoderConnections store;
     private final Target target;
     private Lease lease;
