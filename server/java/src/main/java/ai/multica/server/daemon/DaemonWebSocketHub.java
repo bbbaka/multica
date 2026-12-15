@@ -35,6 +35,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,7 +94,8 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
                 UUID runtimeId,
                 RuntimeLease lease,
                 boolean supportsBatchImport,
-                boolean supportsQueuedUpdate);
+                boolean supportsQueuedUpdate,
+                Consumer<Instant> scheduled);
     }
 
     public DaemonWebSocketHub(
@@ -287,14 +289,16 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
                 return;
             }
             try {
-                HeartbeatResponse ack = proc.process(runtimeId, lease, supportsBatchImport, supportsQueuedUpdate);
+                HeartbeatResponse ack = proc.process(runtimeId, lease, supportsBatchImport, supportsQueuedUpdate,
+                        scheduled -> client.leases.computeIfPresent(runtimeId, (id, cur) ->
+                                cur.lastSeenAt() != null && cur.lastSeenAt().isAfter(scheduled) ? cur
+                                        : new RuntimeLease(cur.id(), cur.workspaceId(), cur.daemonId(),
+                                                cur.ownerId(), "online", scheduled)));
                 if (ack == null || Boolean.TRUE.equals(ack.runtime_gone())) {
                     detachRuntimeFromClient(client, runtimeId);
                     sendRuntimeGoneToClient(client, runtimeId);
                     return;
                 }
-                client.leases.computeIfPresent(runtimeId, (id, cur) -> new RuntimeLease(
-                        cur.id(), cur.workspaceId(), cur.daemonId(), cur.ownerId(), "online", Instant.now()));
                 client.enqueueFrame(encodeFrame("daemon:heartbeat_ack", ack));
             } catch (Exception e) {
                 LOG.debug("Daemon WS heartbeat failed for runtime {}: {}", runtimeId, e.getMessage());

@@ -23,7 +23,7 @@ import org.springframework.jdbc.support.SqlArrayValue;
 class RuntimeWorkers {
     private static final Logger LOG = LoggerFactory.getLogger(RuntimeWorkers.class);
     private static final SqlcQueries RUNTIME = SqlcQueries.load("runtime.sql");
-    private static final double STALE_SECONDS = 150;
+    static final int STALE_SECONDS = 150;
     private final JdbcClient jdbc;
     private final RuntimeRedisStores liveness;
     private final ApplicationEventPublisher events;

@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.context.ApplicationEventPublisher;
@@ -96,13 +97,6 @@ public class DaemonLifecycleAndWorkspaceService {
             RUNTIME_SQL.statement("SetAgentRuntimeOffline", "id");
     private static final String SET_RUNTIME_OFFLINE_REASON =
             RUNTIME_SQL.statement("SetAgentRuntimeOfflineWithReason", "id");
-    private static final String MARK_RUNTIME_ONLINE_IF_OFFLINE =
-            RUNTIME_SQL.statement("MarkAgentRuntimeOnlineIfOffline", "id");
-    private static final String TOUCH_RUNTIME_LAST_SEEN =
-            RUNTIME_SQL.statement("TouchAgentRuntimeLastSeen", "id");
-    private static final String MARK_RUNTIME_ONLINE =
-            RUNTIME_SQL.statement("MarkAgentRuntimeOnline", "id");
-    private static final String GET_RUNTIME = RUNTIME_SQL.statement("GetAgentRuntime", "id");
 
     private static final String LOCK_PROFILE_FOR_REG =
             PROFILE_SQL.statement("LockRuntimeProfileForRegistration", "id", "workspace_id");
@@ -129,6 +123,7 @@ public class DaemonLifecycleAndWorkspaceService {
     private final ApplicationEventPublisher events;
     private final DaemonAccessService access;
     private final RuntimeRedisStores stores;
+    private final RuntimeHeartbeats heartbeats;
     private final DaemonWebSocketHub wsHub;
     private final ObjectMapper json;
     private final String extraGitCaCerts;
@@ -139,6 +134,7 @@ public class DaemonLifecycleAndWorkspaceService {
             ApplicationEventPublisher events,
             DaemonAccessService access,
             RuntimeRedisStores stores,
+            RuntimeHeartbeats heartbeats,
             DaemonWebSocketHub wsHub,
             ObjectMapper json,
             Environment env) {
@@ -149,6 +145,7 @@ public class DaemonLifecycleAndWorkspaceService {
         this.events = events;
         this.access = access;
         this.stores = stores;
+        this.heartbeats = heartbeats;
         this.wsHub = wsHub;
         this.json = json;
         this.extraGitCaCerts = env == null ? "" : env.getProperty("MULTICA_GIT_EXTRA_CA_CERTS", "");
@@ -502,35 +499,17 @@ public class DaemonLifecycleAndWorkspaceService {
                 rt.lastSeenAt(),
                 req.supports_batch_import(),
                 req.supports_queued_update(),
-                false);
+                null);
     }
 
-    public HeartbeatResponse processWsHeartbeat(
+    HeartbeatResponse processWsHeartbeat(
             UUID runtimeId,
             RuntimeLease lease,
             boolean supportsBatchImport,
-            boolean supportsQueuedUpdate) {
-        RuntimeRow exists = jdbc.sql(GET_RUNTIME)
-                .param("id", runtimeId)
-                .query((rs, i) -> RuntimeRow.fromResultSet(rs))
-                .optional()
-                .orElse(null);
-        if (exists == null) {
-            return new HeartbeatResponse(
-                    runtimeId.toString(),
-                    "runtime_gone",
-                    DaemonWebSocketHub.SERVER_CAPABILITIES,
-                    Boolean.TRUE,
-                    null, null, null, null, null);
-        }
-        return executeHeartbeat(
-                exists.id(),
-                exists.workspaceId(),
-                exists.status(),
-                exists.lastSeenAt(),
-                supportsBatchImport,
-                supportsQueuedUpdate,
-                true);
+            boolean supportsQueuedUpdate,
+            Consumer<Instant> scheduled) {
+        return executeHeartbeat(runtimeId, lease.workspaceId(), lease.status(), lease.lastSeenAt(),
+                supportsBatchImport, supportsQueuedUpdate, scheduled);
     }
 
     private HeartbeatResponse executeHeartbeat(
@@ -540,40 +519,18 @@ public class DaemonLifecycleAndWorkspaceService {
             Instant lastSeenAt,
             boolean supportsBatchImport,
             boolean supportsQueuedUpdate,
-            boolean wsFrame) {
-        stores.recordHeartbeat(runtimeId);
+            Consumer<Instant> scheduled) {
+        boolean wsFrame = scheduled != null;
+        boolean shared = stores.recordHeartbeat(runtimeId);
         Instant now = Instant.now();
-
-        if (!"online".equals(currentStatus)) {
-            int flipped = jdbc.sql(MARK_RUNTIME_ONLINE_IF_OFFLINE)
-                    .param("id", runtimeId)
-                    .update();
-            if (flipped > 0) {
-                WorkspaceEvent.publish(events, new WorkspaceEvent(
-                        "daemon:register",
-                        workspaceId,
-                        "system",
-                        null,
-                        Map.of("runtime_id", runtimeId.toString(), "action", "online"),
-                        null));
+        boolean online = "online".equals(currentStatus) && lastSeenAt != null;
+        if (!shared || !online || Duration.between(lastSeenAt, now).compareTo(HEARTBEAT_DB_FLUSH_INTERVAL) >= 0) {
+            if (!heartbeats.record(runtimeId, workspaceId, online)) {
+                if (!wsFrame) throw new DaemonApiException(404, "runtime not found");
+                return new HeartbeatResponse(runtimeId.toString(), "runtime_gone",
+                        DaemonWebSocketHub.SERVER_CAPABILITIES, Boolean.TRUE, null, null, null, null, null);
             }
-        } else if (lastSeenAt == null || Duration.between(lastSeenAt, now).compareTo(HEARTBEAT_DB_FLUSH_INTERVAL) >= 0) {
-            int touched = jdbc.sql(TOUCH_RUNTIME_LAST_SEEN).param("id", runtimeId).update();
-            if (touched == 0) {
-                RuntimeRow recovered = jdbc.sql(MARK_RUNTIME_ONLINE)
-                        .param("id", runtimeId)
-                        .query((rs, i) -> RuntimeRow.fromResultSet(rs))
-                        .optional()
-                        .orElse(null);
-                if (recovered == null && wsFrame) {
-                    return new HeartbeatResponse(
-                            runtimeId.toString(),
-                            "runtime_gone",
-                            DaemonWebSocketHub.SERVER_CAPABILITIES,
-                            Boolean.TRUE,
-                            null, null, null, null, null);
-                }
-            }
+            if (wsFrame) scheduled.accept(now);
         }
 
         PendingUpdateHint pendingUpdate = stores.popPendingUpdate(runtimeId, supportsQueuedUpdate);

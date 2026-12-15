@@ -127,19 +127,19 @@ public class RuntimeRedisStores {
     // 1. Runtime Liveness Store (mul:runtime:hb:<runtimeId>)
     // =========================================================================
 
-    public void recordHeartbeat(UUID runtimeId) {
-        if (runtimeId == null) {
-            return;
-        }
+    /** True when the shared lease was written. Local-only liveness also needs a PostgreSQL receipt. */
+    public boolean recordHeartbeat(UUID runtimeId) {
+        if (runtimeId == null) return false;
         if (useRedis) {
             try {
                 redis.opsForValue().set("mul:runtime:hb:" + runtimeId, "1", LIVENESS_TTL);
-                return;
+                return true;
             } catch (RuntimeException ignored) {
                 // Fall back to in-memory record on transient Redis unavailability in non-strict mode.
             }
         }
         memLiveness.put(runtimeId, Instant.now().plus(LIVENESS_TTL));
+        return false;
     }
 
     public void forgetLiveness(UUID runtimeId) {
