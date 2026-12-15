@@ -25,6 +25,7 @@ public class RealtimeMetrics {
         }
     }
 
+    private final ConcurrentHashMap<String, AtomicLong> daemonRelay = new ConcurrentHashMap<>();
     private final AtomicLong daemonConnects = new AtomicLong();
     private final AtomicLong daemonDisconnects = new AtomicLong();
     private final AtomicLong daemonActive = new AtomicLong();
@@ -86,10 +87,25 @@ public class RealtimeMetrics {
         daemonEvictions.incrementAndGet();
     }
 
+    public void recordDaemonRelay(boolean runtimeGone, String counter) {
+        String key = (runtimeGone ? "runtime_gone_" : "wakeup_") + counter;
+        counter(daemonRelay, key).incrementAndGet();
+    }
+
     public Map<String, Long> daemonSnapshot() {
-        return Map.of("connects_total", daemonConnects.get(), "disconnects_total", daemonDisconnects.get(),
-                "active_connections", daemonActive.get(), "messages_sent_total", daemonSent.get(),
-                "slow_evictions_total", daemonEvictions.get());
+        Map<String, Long> result = new LinkedHashMap<>();
+        result.put("connects_total", daemonConnects.get());
+        result.put("disconnects_total", daemonDisconnects.get());
+        result.put("active_connections", daemonActive.get());
+        result.put("messages_sent_total", daemonSent.get());
+        result.put("slow_evictions_total", daemonEvictions.get());
+        for (String prefix : new String[]{"wakeup_", "runtime_gone_"}) {
+            for (String suffix : new String[]{"published_total", "publish_errors", "received_total",
+                    "delivered_hit_total", "delivered_miss_total"}) {
+                result.put(prefix + suffix, counter(daemonRelay, prefix + suffix).get());
+            }
+        }
+        return result;
     }
 
     public void recordConnect() {
@@ -200,6 +216,16 @@ public class RealtimeMetrics {
         if (error != null && !error.isEmpty()) {
             redisLastError.set(error);
         }
+    }
+
+    void recordAck(long count) {
+        redisAckTotal.addAndGet(count);
+    }
+
+    void recordMirror(boolean primary, boolean secondary) {
+        if (!primary) redisMirrorPrimaryErrors.incrementAndGet();
+        if (!secondary) redisMirrorSecondaryErrors.incrementAndGet();
+        if (primary != secondary) redisMirrorDivergenceTotal.incrementAndGet();
     }
 
     public void recordStreamTrimmed(long trimmed) {

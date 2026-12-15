@@ -154,61 +154,57 @@ public class PrivateProjectAudienceResolver {
         return new AudienceDecision(true, List.copyOf(members), false);
     }
 
-    public ToolDetailsAudience resolveToolDetailsAudience(UUID workspaceId, WorkspaceEvent event, JsonNode payload) {
-        if (workspaceId == null || payload == null) {
-            return new ToolDetailsAudience(false, Set.of());
-        }
-        String msgType = payload.path("type").asText("");
-        if (!"tool_use".equals(msgType) && !"tool_result".equals(msgType)) {
-            return new ToolDetailsAudience(false, Set.of());
-        }
+    record TranscriptAudience(UUID recipient, ToolDetailsAudience tools) {}
 
-        UUID agentId = null;
-        if ("agent".equals(event.actorType()) && event.actorId() != null) {
-            agentId = event.actorId();
+    /**
+     * Resolve the task independently of the wire payload, which omits chat and doc ids.
+     * Deleting a chat can clear its task's foreign key. An orphan has no valid audience.
+     */
+    TranscriptAudience transcript(UUID workspace, UUID taskId, UUID recipient, String messageType) {
+        if (workspace == null || taskId == null) return null;
+        record Row(UUID chat, UUID creator, UUID doc, String visibility, UUID docOwner,
+                   UUID originator, UUID agentOwner, boolean restricted) {}
+        Row row = jdbc.sql("""
+                SELECT t.chat_session_id, c.creator_id, t.doc_id, d.visibility, d.owner_id,
+                       t.originator_user_id, a.owner_id, a.tool_details_visibility = 'restricted'
+                FROM agent_task_queue t
+                JOIN agent a ON a.id = t.agent_id AND a.workspace_id = ?
+                LEFT JOIN chat_session c ON c.id = t.chat_session_id AND c.workspace_id = a.workspace_id
+                LEFT JOIN doc d ON d.id = t.doc_id AND d.workspace_id = a.workspace_id
+                WHERE t.id = ?
+                  AND (t.issue_id IS NOT NULL OR t.chat_session_id IS NOT NULL
+                       OR t.doc_id IS NOT NULL OR t.autopilot_run_id IS NOT NULL
+                       OR (t.context->>'type' = 'quick_create' AND t.context->>'workspace_id' = a.workspace_id::text))
+                """)
+                .params(workspace, taskId)
+                .query((rs, i) -> new Row(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
+                        rs.getObject(3, UUID.class), rs.getString(4), rs.getObject(5, UUID.class),
+                        rs.getObject(6, UUID.class), rs.getObject(7, UUID.class), rs.getBoolean(8)))
+                .optional().orElse(null);
+        if (row == null) return null;
+        UUID owner = null;
+        if (row.chat() != null) {
+            owner = row.creator();
+            if (owner == null) return null;
+        } else if (row.doc() != null && !"workspace".equals(row.visibility())) {
+            // A deleted document's history stays limited to the run's originator.
+            owner = row.visibility() == null ? row.originator() : row.docOwner();
+            if (owner == null) return null;
         }
-        if (agentId == null) {
-            UUID taskId = extractTaskId(payload);
-            if (taskId != null) {
-                try {
-                    agentId = jdbc.sql("SELECT agent_id FROM agent_task_queue WHERE id = ?")
-                            .param(taskId)
-                            .query(UUID.class)
-                            .optional()
-                            .orElse(null);
-                } catch (DataAccessException e) {
-                    return new ToolDetailsAudience(true, Set.of());
-                }
-            }
-        }
-        if (agentId == null) {
-            return new ToolDetailsAudience(false, Set.of());
-        }
+        if (owner != null && recipient != null && !owner.equals(recipient)) return null;
+        boolean restricted = row.restricted() && ("tool_use".equals(messageType) || "tool_result".equals(messageType));
+        Set<UUID> readers = restricted ? new LinkedHashSet<>(jdbc.sql("""
+                SELECT user_id FROM member
+                WHERE workspace_id = ? AND (role IN ('owner', 'admin') OR (user_id = ? AND role <> 'guest'))
+                """).params(workspace, row.agentOwner()).query(UUID.class).list()) : Set.of();
+        return new TranscriptAudience(owner != null ? owner : recipient, new ToolDetailsAudience(restricted, readers));
+    }
 
-        try {
-            record AgentVisRow(UUID ownerId, String visibility) {}
-            AgentVisRow row = jdbc.sql("""
-                    SELECT owner_id, tool_details_visibility AS visibility
-                    FROM agent WHERE id = ? AND workspace_id = ?
-                    """)
-                    .params(agentId, workspaceId)
-                    .query(AgentVisRow.class)
-                    .optional()
-                    .orElse(null);
-            if (row == null || !"restricted".equals(row.visibility())) {
-                return new ToolDetailsAudience(false, Set.of());
-            }
-            Set<UUID> readers = new LinkedHashSet<>(jdbc.sql("""
-                    SELECT user_id FROM member
-                    WHERE workspace_id = ? AND (role IN ('owner', 'admin') OR (user_id = ? AND role <> 'guest'))
-                    """)
-                    .params(workspaceId, row.ownerId())
-                    .query(UUID.class)
-                    .list());
-            return new ToolDetailsAudience(true, Collections.unmodifiableSet(readers));
-        } catch (DataAccessException e) {
-            return new ToolDetailsAudience(true, Set.of());
-        }
+    boolean isMember(UUID workspaceId, UUID userId) {
+        return jdbc.sql("""
+                SELECT EXISTS (SELECT 1 FROM member WHERE workspace_id = ? AND user_id = ?
+                               AND role IN ('owner','admin','member'))
+                """).params(workspaceId, userId).query(Boolean.class).single();
     }
 
     public JsonNode stripToolDetails(JsonNode payload) {
@@ -216,63 +212,18 @@ public class PrivateProjectAudienceResolver {
             return payload;
         }
         ObjectNode copy = obj.deepCopy();
-        copy.remove("input");
-        copy.put("output", "");
-        copy.put("content", "");
-        copy.remove("output_truncated");
+        copy.remove(List.of("input", "output", "content", "output_truncated"));
         copy.put("details_hidden", true);
         return copy;
     }
 
-    /**
-     * Strips cross-issue duplicate references pointing into a private project when delivering a
-     * workspace-wide {@code issue:created} or {@code issue:updated} frame.
-     */
-    public JsonNode sanitizePrivateDuplicateRefs(UUID workspaceId, String eventType, JsonNode payload) {
-        if (workspaceId == null
-                || payload == null
-                || !(payload instanceof ObjectNode top)
-                || (!"issue:created".equals(eventType) && !"issue:updated".equals(eventType))) {
-            return payload;
-        }
-        JsonNode issueNode = top.get("issue");
-        UUID dupId = ReadContext.parseId(textOrNull(top, "duplicate_of_issue_id"));
-        if (dupId == null && issueNode != null && issueNode.isObject()) {
-            dupId = ReadContext.parseId(textOrNull(issueNode, "duplicate_of_issue_id"));
-            if (dupId == null && issueNode.path("duplicate_of").isObject()) {
-                dupId = ReadContext.parseId(textOrNull(issueNode.path("duplicate_of"), "id"));
-            }
-        }
-        UUID prevDupId = ReadContext.parseId(textOrNull(top, "prev_duplicate_of_issue_id"));
-        if (dupId == null && prevDupId == null) {
-            return payload;
-        }
+    IssueReferenceAudience issueReferences(UUID workspaceId, String type, JsonNode payload) {
+        return new IssueReferenceAudience(jdbc, workspaceId, type, payload);
+    }
 
-        boolean stripDup = isIssueInPrivateProject(workspaceId, dupId);
-        boolean stripPrevDup = isIssueInPrivateProject(workspaceId, prevDupId);
-        if (!stripDup && !stripPrevDup) {
-            return payload;
-        }
-
-        ObjectNode copy = top.deepCopy();
-        if (stripDup) {
-            if (copy.has("duplicate_of_issue_id")) {
-                copy.putNull("duplicate_of_issue_id");
-            }
-            if (copy.path("issue").isObject()) {
-                ObjectNode issueCopy = (ObjectNode) copy.get("issue");
-                if (issueCopy.has("duplicate_of_issue_id")) {
-                    issueCopy.putNull("duplicate_of_issue_id");
-                }
-                if (issueCopy.has("duplicate_of")) {
-                    issueCopy.putNull("duplicate_of");
-                }
-            }
-        }
-        if (stripPrevDup && copy.has("prev_duplicate_of_issue_id")) {
-            copy.putNull("prev_duplicate_of_issue_id");
-        }
-        return copy;
+    List<UUID> members(UUID workspaceId) {
+        return jdbc.sql("SELECT user_id FROM member WHERE workspace_id = ? AND role IN ('owner', 'admin', 'member')")
+                .param(workspaceId).query(UUID.class).list();
     }
 
     public UUID resolveChatSessionOwner(UUID workspaceId, UUID chatSessionId) {
@@ -290,27 +241,6 @@ public class PrivateProjectAudienceResolver {
         }
     }
 
-    private boolean isIssueInPrivateProject(UUID workspaceId, UUID issueId) {
-        if (issueId == null) {
-            return false;
-        }
-        try {
-            Boolean priv = jdbc.sql("""
-                    SELECT p.visibility = 'private'
-                    FROM issue i
-                    JOIN project p ON p.id = i.project_id
-                    WHERE i.id = ? AND i.workspace_id = ?
-                    """)
-                    .params(issueId, workspaceId)
-                    .query(Boolean.class)
-                    .optional()
-                    .orElse(false);
-            return Boolean.TRUE.equals(priv);
-        } catch (DataAccessException e) {
-            return true;
-        }
-    }
-
     private Map<UUID, List<UUID>> loadWorkspacePrivateProjects(UUID workspaceId) {
         Instant now = Instant.now();
         CachedWorkspace cached = workspaceCache.get(workspaceId);
@@ -321,8 +251,7 @@ public class PrivateProjectAudienceResolver {
         List<AudienceRow> rows = jdbc.sql("""
                 SELECT p.id AS project_id, pm.user_id
                 FROM project p
-                LEFT JOIN project_member pm ON pm.project_id = p.id
-                LEFT JOIN member m ON m.workspace_id = p.workspace_id AND m.user_id = pm.user_id
+                LEFT JOIN project_member pm ON pm.project_id = p.id AND pm.workspace_id = p.workspace_id
                 WHERE p.workspace_id = ? AND p.visibility = 'private'
                 ORDER BY p.id, pm.user_id
                 """)
@@ -336,13 +265,7 @@ public class PrivateProjectAudienceResolver {
 
         Set<UUID> nonGuestMembers = rows.isEmpty()
                 ? Set.of()
-                : new LinkedHashSet<>(jdbc.sql("""
-                        SELECT user_id FROM member
-                        WHERE workspace_id = ? AND role IN ('owner', 'admin', 'member')
-                        """)
-                        .param(workspaceId)
-                        .query(UUID.class)
-                        .list());
+                : new LinkedHashSet<>(members(workspaceId));
 
         Map<UUID, List<UUID>> projects = new LinkedHashMap<>();
         for (AudienceRow row : rows) {
@@ -408,7 +331,7 @@ public class PrivateProjectAudienceResolver {
             }
             UUID issueId = ReadContext.parseId(textOrNull(issue, "id"));
             if (issueId != null) {
-                UUID pid = lookupIssueProjectId(issueId);
+                UUID pid = lookupIssueProjectId(workspaceId, issueId);
                 if (pid != null && !out.contains(pid)) {
                     out.add(pid);
                 }
@@ -421,7 +344,7 @@ public class PrivateProjectAudienceResolver {
             topIssueId = ReadContext.parseId(textOrNull(payload.path("comment"), "issue_id"));
         }
         if (topIssueId != null) {
-            UUID pid = lookupIssueProjectId(topIssueId);
+            UUID pid = lookupIssueProjectId(workspaceId, topIssueId);
             if (pid != null && !out.contains(pid)) {
                 out.add(pid);
             }
@@ -436,9 +359,9 @@ public class PrivateProjectAudienceResolver {
             UUID pid = jdbc.sql("""
                     SELECT i.project_id FROM comment c
                     JOIN issue i ON i.id = c.issue_id
-                    WHERE c.id = ?
+                    WHERE c.id = ? AND i.workspace_id = ?
                     """)
-                    .param(commentId)
+                    .params(commentId, workspaceId)
                     .query((rs, i) -> rs.getObject("project_id", UUID.class))
                     .optional()
                     .orElse(null);
@@ -449,7 +372,7 @@ public class PrivateProjectAudienceResolver {
             for (JsonNode idNode : payload.path("linked_issue_ids")) {
                 UUID linkedId = ReadContext.parseId(idNode.asText(null));
                 if (linkedId != null) {
-                    UUID pid = lookupIssueProjectId(linkedId);
+                    UUID pid = lookupIssueProjectId(workspaceId, linkedId);
                     if (pid != null && !out.contains(pid)) {
                         out.add(pid);
                     }
@@ -467,9 +390,9 @@ public class PrivateProjectAudienceResolver {
         return out;
     }
 
-    private UUID lookupIssueProjectId(UUID issueId) {
-        return jdbc.sql("SELECT project_id FROM issue WHERE id = ?")
-                .param(issueId)
+    private UUID lookupIssueProjectId(UUID workspaceId, UUID issueId) {
+        return jdbc.sql("SELECT project_id FROM issue WHERE id = ? AND workspace_id = ?")
+                .params(issueId, workspaceId)
                 .query((rs, i) -> rs.getObject("project_id", UUID.class))
                 .optional()
                 .orElse(null);
@@ -499,7 +422,7 @@ public class PrivateProjectAudienceResolver {
         }
         List<UUID> projects = new ArrayList<>(2);
         if (refs.issueId() != null) {
-            UUID pid = lookupIssueProjectId(refs.issueId());
+            UUID pid = lookupIssueProjectId(workspaceId, refs.issueId());
             if (pid != null) {
                 projects.add(pid);
             }
@@ -508,9 +431,9 @@ public class PrivateProjectAudienceResolver {
             UUID pid = jdbc.sql("""
                     SELECT a.project_id FROM autopilot_run r
                     JOIN autopilot a ON a.id = r.autopilot_id
-                    WHERE r.id = ?
+                    WHERE r.id = ? AND a.workspace_id = ?
                     """)
-                    .param(refs.autopilotRunId())
+                    .params(refs.autopilotRunId(), workspaceId)
                     .query((rs, i) -> rs.getObject("project_id", UUID.class))
                     .optional()
                     .orElse(null);

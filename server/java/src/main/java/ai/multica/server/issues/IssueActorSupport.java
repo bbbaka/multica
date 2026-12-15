@@ -426,6 +426,10 @@ class IssueActorSupport {
         WorkspaceEvent.publish(events, event);
     }
 
+    void publishTaskSupplementChange(UUID workspaceId, UUID commentId) {
+        events.publishEvent(new TaskSupplementChanged(workspaceId, commentId));
+    }
+
     void recordActivity(UUID workspaceId, UUID issueId, String actorType, UUID actorId, String action, Map<String, ?> details) {
         runPostCommit(() -> {
             try {

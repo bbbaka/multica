@@ -61,8 +61,7 @@ public class RealtimeBroadcastPipeline {
             "invitation:created",
             "invitation:revoked",
             "issue_unread:changed",
-            "account:deleted",
-            "chat:reply_notification");
+            "account:deleted");
 
     private static final Set<String> MEMBER_PRIVATE_EVENTS = Set.of(
             "issue_view_preference:changed",
@@ -105,6 +104,18 @@ public class RealtimeBroadcastPipeline {
         String type = event.type();
         JsonNode rawPayload = event.payload() == null ? json.createObjectNode() : json.valueToTree(event.payload());
 
+        // Activity writers can supply a stored row or the public entry envelope.
+        // Resolve the source issue before checking which members may receive it.
+        if ("activity:created".equals(type) && rawPayload.path("activity") instanceof ObjectNode activity) {
+            ObjectNode entry = activity.deepCopy();
+            UUID issueId = ReadContext.parseId(entry.path("issue_id").textValue());
+            if (issueId == null) return;
+            entry.remove(List.of("workspace_id", "issue_id"));
+            entry.put("type", "activity");
+            if (!entry.hasNonNull("actor_id")) entry.put("actor_id", "");
+            rawPayload = json.createObjectNode().put("issue_id", issueId.toString()).set("entry", entry);
+        }
+
         // 1. Personal user-only events.
         if (PERSONAL_EVENTS.contains(type)) {
             handlePersonalEvent(event, rawPayload);
@@ -139,18 +150,31 @@ public class RealtimeBroadcastPipeline {
             }
         }
 
-        // 3. Restricted tool details check on task:message (tool_use / tool_result).
-        if ("task:message".equals(type) && event.workspaceId() != null) {
-            ToolDetailsAudience toolAudience =
-                    audienceResolver.resolveToolDetailsAudience(event.workspaceId(), event, rawPayload);
-            if (toolAudience.restricted()) {
-                routeRestrictedToolMessage(event, rawPayload, toolAudience);
+        // Transcript rows do not carry chat or document IDs on the wire.
+        if ("task:message".equals(type)) {
+            var audience = audienceResolver.transcript(event.workspaceId(),
+                    ReadContext.parseId(rawPayload.path("task_id").textValue()), event.memberPrivateUserId(),
+                    rawPayload.path("type").asText(""));
+            if (audience == null) return;
+            if (audience.recipient() != null) {
+                UUID recipient = audience.recipient();
+                JsonNode payload = projectOutbound(type, rawPayload);
+                if (!audience.tools().allows(recipient)) payload = audienceResolver.stripToolDetails(payload);
+                metrics.recordEvent(type);
+                emitToScope(ClientRealtimeHub.SCOPE_WORKSPACE_MEMBER,
+                        ClientRealtimeHub.workspaceMemberScopeId(event.workspaceId(), recipient),
+                        type, payload, event.actorType(), event.actorId());
+                return;
+            }
+            if (audience.tools().restricted()) {
+                routeRestrictedToolMessage(event, rawPayload, audience.tools());
                 return;
             }
         }
 
-        // 4. Chat-private events (all chat:* events + task:message carrying chat_session_id).
-        if (isChatPrivateEvent(type, rawPayload)) {
+        // A reply alert is synthesized only from a verified completion below.
+        if ("chat:reply_notification".equals(type)) return;
+        if (type.startsWith("chat:")) {
             UUID ownerId = resolveChatOwner(event, rawPayload);
             if (ownerId == null || event.workspaceId() == null) {
                 LOG.warn("Dropping chat-private event {} without resolved session owner", type);
@@ -165,6 +189,7 @@ public class RealtimeBroadcastPipeline {
                     sanitized,
                     event.actorType(),
                     event.actorId());
+            if ("chat:done".equals(type)) sendReplyNotification(event, ownerId, sanitized);
             return;
         }
 
@@ -194,29 +219,29 @@ public class RealtimeBroadcastPipeline {
                 return;
             }
             JsonNode sanitized = projectOutbound(type, rawPayload);
-            if (decision.privateScope()) {
+            var references = audienceResolver.issueReferences(event.workspaceId(), type, sanitized);
+            if (decision.privateScope() || references.needsPerReader()) {
+                List<UUID> recipients = decision.privateScope()
+                        ? decision.recipients() : audienceResolver.members(event.workspaceId());
                 metrics.recordEvent(type);
-                for (UUID recipientId : decision.recipients()) {
+                for (UUID recipientId : recipients) {
                     emitToScope(
                             ClientRealtimeHub.SCOPE_WORKSPACE_MEMBER,
                             ClientRealtimeHub.workspaceMemberScopeId(event.workspaceId(), recipientId),
                             type,
-                            sanitized,
+                            references.forReader(recipientId),
                             event.actorType(),
                             event.actorId());
                 }
                 return;
             }
 
-            // Public workspace broadcast: strip any cross-issue reference pointing to a private project.
-            JsonNode safePublicPayload =
-                    audienceResolver.sanitizePrivateDuplicateRefs(event.workspaceId(), type, sanitized);
             metrics.recordEvent(type);
             emitToScope(
                     ClientRealtimeHub.SCOPE_WORKSPACE,
                     event.workspaceId().toString(),
                     type,
-                    safePublicPayload,
+                    references.forReader(null),
                     event.actorType(),
                     event.actorId());
             return;
@@ -235,37 +260,6 @@ public class RealtimeBroadcastPipeline {
         UUID wsId = event.workspaceId();
         JsonNode fullPayload = projectOutbound(event.type(), rawPayload);
         JsonNode strippedPayload = audienceResolver.stripToolDetails(fullPayload);
-
-        if (isChatPrivateEvent(event.type(), rawPayload)) {
-            UUID ownerId = resolveChatOwner(event, rawPayload);
-            if (ownerId == null) {
-                return;
-            }
-            metrics.recordEvent(event.type());
-            JsonNode chosen = toolAudience.allows(ownerId) ? fullPayload : strippedPayload;
-            emitToScope(
-                    ClientRealtimeHub.SCOPE_WORKSPACE_MEMBER,
-                    ClientRealtimeHub.workspaceMemberScopeId(wsId, ownerId),
-                    event.type(),
-                    chosen,
-                    event.actorType(),
-                    event.actorId());
-            return;
-        }
-
-        if (event.memberPrivateUserId() != null) {
-            UUID target = event.memberPrivateUserId();
-            metrics.recordEvent(event.type());
-            JsonNode chosen = toolAudience.allows(target) ? fullPayload : strippedPayload;
-            emitToScope(
-                    ClientRealtimeHub.SCOPE_WORKSPACE_MEMBER,
-                    ClientRealtimeHub.workspaceMemberScopeId(wsId, target),
-                    event.type(),
-                    chosen,
-                    event.actorType(),
-                    event.actorId());
-            return;
-        }
 
         AudienceDecision decision = audienceResolver.resolveAudience(event, rawPayload);
         if (decision.error()) {
@@ -356,27 +350,40 @@ public class RealtimeBroadcastPipeline {
         emitToUser(recipientId, type, sanitized, event.actorType(), event.actorId(), "");
     }
 
-    private boolean isChatPrivateEvent(String type, JsonNode payload) {
-        if (type.startsWith("chat:")) {
-            return !"chat:reply_notification".equals(type);
-        }
-        return "task:message".equals(type) && !payload.path("chat_session_id").asText("").isEmpty();
+    private UUID resolveChatOwner(WorkspaceEvent event, JsonNode payload) {
+        UUID recipient = event.memberPrivateUserId();
+        UUID sessionId = ReadContext.parseId(payload.path("chat_session_id").textValue());
+        if ("chat:session_deleted".equals(event.type())) return recipient;
+        if (sessionId == null || event.workspaceId() == null) return recipient;
+        UUID owner = audienceResolver.resolveChatSessionOwner(event.workspaceId(), sessionId);
+        return recipient == null || recipient.equals(owner) ? owner : null;
     }
 
-    private UUID resolveChatOwner(WorkspaceEvent event, JsonNode payload) {
-        if (event.memberPrivateUserId() != null) {
-            return event.memberPrivateUserId();
+    private void sendReplyNotification(WorkspaceEvent event, UUID owner, JsonNode completion) {
+        JsonNode notice = completion.path("notification");
+        String workspace = event.workspaceId().toString();
+        String session = completion.path("chat_session_id").asText("");
+        String message = completion.path("message_id").asText("");
+        if (!workspace.equals(notice.path("workspace_id").textValue()) || ReadContext.parseId(session) == null || message.isEmpty()
+                || !audienceResolver.isMember(event.workspaceId(), owner)) return;
+        String body = completion.path("content").asText("").replaceAll("(?U)\\s+", " ").strip();
+        if (body.codePointCount(0, body.length()) > 200) {
+            body = body.substring(0, body.offsetByCodePoints(0, 200)) + "…";
         }
-        UUID chatSessionId = ReadContext.parseId(payload.path("chat_session_id").asText(null));
-        if (chatSessionId != null && event.workspaceId() != null) {
-            return audienceResolver.resolveChatSessionOwner(event.workspaceId(), chatSessionId);
-        }
-        return null;
+        ObjectNode preview = json.createObjectNode().put("workspace_id", workspace).put("chat_session_id", session)
+                .put("message_id", message).put("title", notice.path("title").asText("")).put("body", body);
+        metrics.recordEvent("chat:reply_notification");
+        emitToUser(owner.toString(), "chat:reply_notification", preview, event.actorType(), event.actorId(), "");
     }
 
     public JsonNode projectOutbound(String eventType, JsonNode payload) {
         if (!(payload instanceof ObjectNode obj)) {
             return payload;
+        }
+        if ("task:message".equals(eventType)) {
+            ObjectNode copy = obj.deepCopy();
+            copy.remove(List.of("id", "chat_session_id", "doc_id"));
+            return copy;
         }
         if ("issue:updated".equals(eventType)) {
             ObjectNode copy = obj.deepCopy();
@@ -467,8 +474,10 @@ public class RealtimeBroadcastPipeline {
         Map<String, Object> envelope = new LinkedHashMap<>(5);
         envelope.put("type", eventType);
         envelope.put("payload", payload);
-        envelope.put("actor_id", actorId == null ? "" : actorId.toString());
-        envelope.put("actor_type", actorType == null ? "" : actorType);
+        if (!"account:deleted".equals(eventType)) {
+            envelope.put("actor_id", actorId == null ? "" : actorId.toString());
+            envelope.put("actor_type", actorType == null ? "" : actorType);
+        }
         envelope.put("event_id", eventId);
         try {
             return json.writeValueAsString(envelope);

@@ -1258,8 +1258,8 @@ public class ChatService {
             return outcome.response();
         }
 
-        if (outcome.steered() && outcome.runtimeId() != null) {
-            wakeupBroadcaster.notifyRuntimeMayHaveWork(outcome.runtimeId());
+        if (outcome.steered()) {
+            wakeupBroadcaster.notifyTaskSupplementAvailable(outcome.runtimeId(), outcome.taskId());
         }
 
         Map<String, Object> msgPayload = new LinkedHashMap<>();

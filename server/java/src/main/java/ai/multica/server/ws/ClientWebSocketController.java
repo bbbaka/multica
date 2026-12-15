@@ -9,7 +9,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.core.env.Environment;
@@ -21,7 +20,6 @@ import org.springframework.http.server.ServletServerHttpRequest;
 import org.springframework.http.server.ServletServerHttpResponse;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.socket.WebSocketHandler;
 import org.springframework.web.socket.server.HandshakeFailureException;
 import org.springframework.web.socket.server.support.DefaultHandshakeHandler;
 
@@ -67,9 +65,9 @@ public class ClientWebSocketController {
         }
 
         UUID preAuthUserId = null;
-        var credential = authSupport.extractPreUpgradeCredential(request);
-        if (credential.present()) {
-            var authRes = authSupport.authenticateToken(credential.token(), wsResolution.workspaceId());
+        String cookie = authSupport.authCookie(request);
+        if (cookie != null) {
+            var authRes = authSupport.authenticateToken(cookie, wsResolution.workspaceId());
             if (!authRes.ok()) {
                 writeRawJson(response, authRes.httpStatus(), authRes.errorJson());
                 return;
@@ -100,19 +98,8 @@ public class ClientWebSocketController {
             attributes.put(ClientRealtimeHub.ATTR_PREAUTH_USER_ID, preAuthUserId);
         }
 
-        DefaultHandshakeHandler handler = defaultHandshakeHandler;
-        if (credential.selectedSubprotocol() != null) {
-            final String subprotocol = credential.selectedSubprotocol();
-            handler = new DefaultHandshakeHandler() {
-                @Override
-                protected String selectProtocol(List<String> requestedProtocols, WebSocketHandler webSocketHandler) {
-                    return subprotocol;
-                }
-            };
-        }
-
         try {
-            handler.doHandshake(
+            defaultHandshakeHandler.doHandshake(
                     new ServletServerHttpRequest(request),
                     new ServletServerHttpResponse(response),
                     hub,

@@ -492,6 +492,7 @@ public class AccountDeletionCleanupRunner {
                                 "workspace_id", ws.workspaceId().toString(),
                                 "user_id", userId.toString()),
                         null));
+        events.publishEvent(new DaemonWorkspacesChanged(userId));
     }
 
     private void promoteSuccessorOwner(UUID workspaceId, UUID departingUserId, DeletionReport report) {

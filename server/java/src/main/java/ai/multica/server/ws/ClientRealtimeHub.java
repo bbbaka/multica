@@ -24,18 +24,20 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
+import org.springframework.web.socket.BinaryMessage;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.PingMessage;
 import org.springframework.web.socket.PongMessage;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
-import org.springframework.web.socket.handler.TextWebSocketHandler;
+import org.springframework.web.socket.handler.AbstractWebSocketHandler;
 
 /**
  * Scope-room WebSocket hub managing connected clients, Mode A (pre-upgrade) and Mode B
@@ -44,7 +46,7 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
  * re-authorization, and {@code member:removed}/{@code account:deleted} eviction.
  */
 @Component
-public class ClientRealtimeHub extends TextWebSocketHandler implements DisposableBean {
+public class ClientRealtimeHub extends AbstractWebSocketHandler implements DisposableBean {
     private static final Logger LOG = LoggerFactory.getLogger(ClientRealtimeHub.class);
 
     public static final String ATTR_WORKSPACE_ID = "multica.ws.workspaceId";
@@ -81,6 +83,7 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
     private final Object hubLock = new Object();
     private final Map<String, ClientConnection> connectionsBySessionId = new ConcurrentHashMap<>();
     private final Map<ScopeKey, Set<ClientConnection>> rooms = new LinkedHashMap<>();
+    private BiConsumer<ScopeKey, Boolean> roomListener;
     private final Deque<ReplayEntry> replayBuffer = new ArrayDeque<>(REPLAY_BUFFER_CAPACITY);
 
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, r -> {
@@ -140,6 +143,12 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
                 }
             }, AUTH_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
+    }
+
+    @Override
+    protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) {
+        // Gorilla's ReadMessage accepts JSON in either data-frame format.
+        handleTextMessage(session, new TextMessage(StandardCharsets.UTF_8.decode(message.getPayload())));
     }
 
     @Override
@@ -207,8 +216,8 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
                         "{\"error\":\"expected auth message as first frame\"}", CloseStatus.NORMAL);
                 return;
             }
-            token = frame.path("payload").path("token").asText("");
-            if (token.isEmpty()) {
+            token = frame.path("payload").path("token").textValue();
+            if (token == null || token.isEmpty()) {
                 client.writeRawAndClose(
                         "{\"error\":\"expected auth message as first frame\"}", CloseStatus.NORMAL);
                 return;
@@ -276,7 +285,7 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
                 if (room != null) {
                     room.remove(client);
                     if (room.isEmpty()) {
-                        rooms.remove(key);
+                        removeRoom(key);
                         emptiedTypes.add(key.type());
                     }
                 }
@@ -306,8 +315,8 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
             case "ping" -> enqueueControlFrame(client, "{\"type\":\"pong\"}");
             case "subscribe", "unsubscribe" -> {
                 JsonNode payload = root.path("payload");
-                String scope = payload.isObject() ? payload.path("scope").asText("") : "";
-                String id = payload.isObject() ? payload.path("id").asText("") : "";
+                String scope = payload.path("scope").isTextual() ? payload.path("scope").textValue() : "";
+                String id = payload.path("id").isTextual() ? payload.path("id").textValue() : "";
                 if (!payload.isObject() || scope.isEmpty() || id.isEmpty()) {
                     enqueueControlJson(client, Map.of(
                             "type", type + "_error",
@@ -329,14 +338,14 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
     private void handleSubscribe(ClientConnection client, String scope, String id) {
         switch (scope) {
             case SCOPE_WORKSPACE -> {
-                if (!client.workspaceId.toString().equalsIgnoreCase(id)) {
+                if (!client.workspaceId.toString().equals(id)) {
                     denySubscribe(client, scope, id, "forbidden");
                     return;
                 }
                 subscribe(client, scope, client.workspaceId.toString());
             }
             case SCOPE_USER -> {
-                if (!client.userId.toString().equalsIgnoreCase(id)) {
+                if (!client.userId.toString().equals(id)) {
                     denySubscribe(client, scope, id, "forbidden");
                     return;
                 }
@@ -460,6 +469,18 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
         }
     }
 
+    void observeRooms(BiConsumer<ScopeKey, Boolean> listener) {
+        synchronized (hubLock) {
+            roomListener = listener;
+            if (listener != null) rooms.keySet().forEach(key -> listener.accept(key, true));
+        }
+    }
+
+    private void removeRoom(ScopeKey key) {
+        rooms.remove(key);
+        if (roomListener != null) roomListener.accept(key, false);
+    }
+
     public boolean subscribe(ClientConnection client, String scopeType, String scopeId) {
         if (scopeType == null || scopeType.isEmpty() || scopeId == null || scopeId.isEmpty()) {
             return false;
@@ -477,6 +498,7 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
             if (room == null) {
                 room = new LinkedHashSet<>();
                 rooms.put(key, room);
+                if (roomListener != null) roomListener.accept(key, true);
                 first = true;
             }
             room.add(client);
@@ -502,7 +524,7 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
             if (room != null) {
                 room.remove(client);
                 if (room.isEmpty()) {
-                    rooms.remove(key);
+                    removeRoom(key);
                     emptied = true;
                 }
             }
@@ -562,8 +584,9 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
     public void disconnectUser(String userId, String finalFrameJson) {
         List<ClientConnection> targets;
         synchronized (hubLock) {
-            Set<ClientConnection> room = rooms.get(new ScopeKey(SCOPE_USER, userId));
-            targets = room == null ? List.of() : List.copyOf(room);
+            targets = connectionsBySessionId.values().stream()
+                    .filter(client -> client.registered && client.userId.toString().equals(userId))
+                    .toList();
         }
         for (ClientConnection client : targets) {
             unregisterClient(client);
@@ -622,14 +645,10 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
 
         List<ClientConnection> targetSockets;
         synchronized (hubLock) {
-            Set<ClientConnection> room = rooms.get(new ScopeKey(SCOPE_WORKSPACE, workspaceId));
-            if (room == null) {
-                targetSockets = List.of();
-            } else {
-                targetSockets = room.stream()
-                        .filter(c -> removedUserId.equals(c.userId))
-                        .toList();
-            }
+            targetSockets = connectionsBySessionId.values().stream()
+                    .filter(c -> c.registered && removedUserId.equals(c.userId)
+                            && c.workspaceId.toString().equals(workspaceId))
+                    .toList();
         }
         UUID wsUuid = ReadContext.parseId(workspaceId);
         for (ClientConnection target : targetSockets) {
@@ -678,7 +697,7 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
                 return false;
             }
             String payloadUid = node.path("payload").path("user_id").asText("");
-            return payloadUid.isEmpty() || userId.equalsIgnoreCase(payloadUid);
+            return userId.equals(payloadUid);
         } catch (JsonProcessingException e) {
             return false;
         }
@@ -787,7 +806,7 @@ public class ClientRealtimeHub extends TextWebSocketHandler implements Disposabl
                     if (room != null) {
                         room.remove(client);
                         if (room.isEmpty()) {
-                            rooms.remove(key);
+                            removeRoom(key);
                             emptiedTypes.add(key.type());
                         }
                     }

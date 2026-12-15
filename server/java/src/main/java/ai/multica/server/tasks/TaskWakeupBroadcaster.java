@@ -9,6 +9,8 @@ import java.util.UUID;
 public interface TaskWakeupBroadcaster {
     void notifyTaskAvailable(UUID runtimeId, UUID agentId, UUID taskId);
 
+    void notifyTaskSupplementAvailable(UUID runtimeId, UUID taskId);
+
     void notifyRuntimeMayHaveWork(UUID runtimeId);
 
     void notifyTaskTerminal(UUID runtimeId, UUID agentId, UUID taskId);

@@ -27,6 +27,15 @@ public class SpringTaskWakeupBroadcaster implements TaskWakeupBroadcaster {
     }
 
     @Override
+    public void notifyTaskSupplementAvailable(UUID runtimeId, UUID taskId) {
+        // Even a replay for a task that just stopped running invalidates the poll marker.
+        if (taskId != null) {
+            publishAfterCommit(new DaemonWakeupEvent(
+                    runtimeId, null, taskId, DaemonWakeupEvent.KIND_TASK_SUPPLEMENT_AVAILABLE));
+        }
+    }
+
+    @Override
     public void notifyRuntimeMayHaveWork(UUID runtimeId) {
         if (runtimeId == null) {
             return;

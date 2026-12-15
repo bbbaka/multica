@@ -11,20 +11,26 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
 
 /** Authorize each referenced target independently of the issue containing the activity. */
-final class ActivityReferences {
+public final class ActivityReferences {
+    ActivityReferences() {}
+
     private record Ref(ObjectNode details, String key, String label, UUID id) {}
 
     private final List<Ref> issues = new ArrayList<>();
     private final List<Ref> projects = new ArrayList<>();
 
-    JsonNode collect(String action, JsonNode details) {
-        List<String> keys = switch (action) {
+    public static List<String> prefixes(String action) {
+        return switch (action) {
             case "duplicate_marked", "duplicate_unmarked" -> List.of("original");
             case "duplicate_added", "duplicate_removed" -> List.of("duplicate");
             case "blocker_added", "blocker_removed" -> List.of("blocker");
             case "parent_changed", "project_changed" -> List.of("from", "to");
             default -> List.of();
         };
+    }
+
+    JsonNode collect(String action, JsonNode details) {
+        List<String> keys = prefixes(action);
         if (keys.isEmpty()) {
             return details;
         }

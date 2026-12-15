@@ -7,9 +7,9 @@ import ai.multica.server.daemon.DaemonAccessService.DaemonPrincipal;
 import ai.multica.server.daemon.DaemonModels.DaemonApiException;
 import ai.multica.server.daemon.DaemonModels.RuntimeRow;
 import ai.multica.server.daemon.DaemonTaskPayloadHydrator.HydratedClaim;
-import ai.multica.server.daemon.RuntimeRedisStores.SupplementIdleMarker;
 import ai.multica.server.events.DomainEventListeners;
 import ai.multica.server.issues.IssueWakeupDispatcher;
+import ai.multica.server.issues.TaskSupplementChanged;
 import ai.multica.server.plugins.PluginActionService;
 import ai.multica.server.plugins.PluginException;
 import ai.multica.server.plugins.PluginManagementService;
@@ -1721,15 +1721,14 @@ public class DaemonClaimAndLifecycleService {
                 && req.capabilities() != null
                 && req.capabilities().contains("task-supplement-author-v1");
 
-        // Fast-path idle gate check
-        SupplementIdleMarker idle = stores.checkSupplementIdle(taskId);
-        if (idle != null) {
-            access.requireDaemonRuntimeAuthorized(
-                    principal, idle.workspaceId(), idle.runtimeDaemonId(), idle.runtimeOwnerId());
+        // A changed binding or capability must be checked against the database.
+        var gate = stores.supplements().load(taskId, includeAgentAuthored);
+        var idle = gate.idle();
+        if (idle != null && access.verifyDaemonRuntimeAuthorized(
+                principal, idle.workspaceId(), idle.runtimeDaemonId(), idle.runtimeOwnerId())) {
             return json.createObjectNode();
         }
 
-        long observedGateVersion = stores.currentSupplementGateVersion(taskId);
         record ClaimState(
                 String status,
                 UUID issueId,
@@ -1773,10 +1772,10 @@ public class DaemonClaimAndLifecycleService {
             }
         }
 
-        if (!"running".equals(state.status()) || !state.hasClaimable()) {
+        if (state.scopeWorkspaceId() != null && !state.hasClaimable()) {
             if ("running".equals(state.status())) {
-                stores.markSupplementIdle(
-                        taskId, observedGateVersion, workspaceId, state.runtimeId(),
+                stores.supplements().markIdle(
+                        taskId, gate.version(), includeAgentAuthored, workspaceId,
                         state.runtimeDaemonId(), state.runtimeOwnerId());
             }
             return json.createObjectNode();
@@ -1907,13 +1906,7 @@ public class DaemonClaimAndLifecycleService {
         }
         stores.bumpSupplementGate(auth.task().id());
         if (auth.task().issueId() != null) {
-            publishWorkspaceEvent(
-                    auth.workspaceId(),
-                    "comment:updated",
-                    "system",
-                    null,
-                    Map.of("issue_id", auth.task().issueId().toString(), "comment_id", commentId.toString()),
-                    null);
+            events.publishEvent(new TaskSupplementChanged(auth.workspaceId(), commentId));
         }
         return out;
     }

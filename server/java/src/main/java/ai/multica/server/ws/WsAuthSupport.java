@@ -99,8 +99,6 @@ public class WsAuthSupport {
         }
     }
 
-    public record PreUpgradeCredential(String token, String selectedSubprotocol, boolean present) {}
-
     public record AuthResult(UUID userId, int httpStatus, String errorJson) {
         public boolean ok() {
             return userId != null && errorJson == null;
@@ -172,52 +170,20 @@ public class WsAuthSupport {
         return false;
     }
 
-    public PreUpgradeCredential extractPreUpgradeCredential(HttpServletRequest request) {
-        String authHeader = request.getHeader(HttpHeaders.AUTHORIZATION);
-        if (authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
-            String token = authHeader.substring(7).strip();
-            if (!token.isEmpty()) {
-                return new PreUpgradeCredential(token, null, true);
-            }
-        }
-
+    // Like the Go hub, only cookie-based sessions skip first-frame auth and its auth_ack.
+    String authCookie(HttpServletRequest request) {
         Cookie[] cookies = request.getCookies();
         if (cookies != null) {
             for (Cookie cookie : cookies) {
                 if (AUTH_COOKIE_NAME.equals(cookie.getName())
                         && cookie.getValue() != null
                         && !cookie.getValue().isEmpty()) {
-                    return new PreUpgradeCredential(cookie.getValue(), null, true);
+                    return cookie.getValue();
                 }
             }
         }
 
-        var protoHeaders = request.getHeaders("Sec-WebSocket-Protocol");
-        if (protoHeaders != null) {
-            List<String> tokens = new ArrayList<>();
-            while (protoHeaders.hasMoreElements()) {
-                for (String part : protoHeaders.nextElement().split(",")) {
-                    String p = part.strip();
-                    if (!p.isEmpty()) {
-                        tokens.add(p);
-                    }
-                }
-            }
-            for (int i = 0; i < tokens.size(); i++) {
-                String p = tokens.get(i);
-                if (("bearer".equalsIgnoreCase(p) || "multica-auth".equalsIgnoreCase(p))
-                        && i + 1 < tokens.size()) {
-                    return new PreUpgradeCredential(tokens.get(i + 1), p, true);
-                }
-                if (p.startsWith("multica.token.")) {
-                    return new PreUpgradeCredential(p.substring("multica.token.".length()), p, true);
-                }
-                if (p.startsWith("bearer.")) {
-                    return new PreUpgradeCredential(p.substring("bearer.".length()), p, true);
-                }
-            }
-        }
-        return new PreUpgradeCredential("", null, false);
+        return null;
     }
 
     public AuthResult authenticateToken(String rawToken, UUID workspaceId) {
@@ -242,15 +208,13 @@ public class WsAuthSupport {
     }
 
     private AuthResult authenticatePersonalToken(String rawToken, UUID workspaceId) {
-        record PatRow(UUID userId, UUID workspaceId, boolean allowsRest) {}
+        record PatRow(UUID id, UUID userId, UUID workspaceId, boolean allowsRest) {}
         PatRow pat;
         try {
             pat = jdbc.sql("""
-                    SELECT user_id, workspace_id,
+                    SELECT id, user_id, workspace_id,
                            (coalesce(cardinality(scopes), 0) = 0
-                            OR 'full' = ANY(scopes)
-                            OR 'api' = ANY(scopes)
-                            OR '*' = ANY(scopes)) AS allows_rest
+                            OR 'full' = ANY(scopes)) AS allows_rest
                     FROM personal_access_token
                     WHERE token_hash = ?
                       AND NOT revoked
@@ -268,6 +232,13 @@ public class WsAuthSupport {
         }
         if (pat.workspaceId() != null && !pat.workspaceId().equals(workspaceId)) {
             return new AuthResult(null, 401, "{\"error\":\"invalid token\"}");
+        }
+        try {
+            jdbc.sql("UPDATE personal_access_token SET last_used_at = now() WHERE id = ?")
+                    .param(pat.id())
+                    .update();
+        } catch (DataAccessException ignored) {
+            // Usage bookkeeping is best effort, as in the Go PAT resolver.
         }
         return verifyAccountState(pat.userId(), null);
     }

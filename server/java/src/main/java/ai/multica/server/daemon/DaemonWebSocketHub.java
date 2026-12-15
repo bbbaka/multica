@@ -5,9 +5,14 @@ import ai.multica.server.daemon.DaemonClaimAndLifecycleService.BatchClaimRequest
 import ai.multica.server.daemon.DaemonModels.DaemonApiException;
 import ai.multica.server.daemon.DaemonModels.HeartbeatResponse;
 import ai.multica.server.daemon.DaemonModels.RuntimeLease;
+import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.tasks.DaemonWakeupEvent;
+import ai.multica.server.workspaces.DaemonWorkspacesChanged;
+import ai.multica.server.ws.DaemonRelayFrame;
 import ai.multica.server.ws.RealtimeMetrics;
+import ai.multica.server.ws.ShardedRedisRealtimeRelay;
+import ai.multica.server.ws.UlidGenerator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -39,6 +44,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
@@ -71,6 +77,8 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
     private final RuntimeRedisStores stores;
     private final ObjectMapper json;
     private final RealtimeMetrics metrics;
+    private final ShardedRedisRealtimeRelay relay;
+    private final LinkedHashSet<String> invalidations = new LinkedHashSet<>();
 
     private volatile HeartbeatProcessor heartbeatProcessor;
 
@@ -93,7 +101,8 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
             DaemonAccessService access,
             @Lazy DaemonClaimAndLifecycleService claimService,
             RuntimeRedisStores stores,
-            ObjectMapper json, RealtimeMetrics metrics) {
+            ObjectMapper json, RealtimeMetrics metrics, ShardedRedisRealtimeRelay relay) {
+        this.relay = relay;
         this.metrics = metrics;
         this.jdbc = jdbc;
         this.access = access;
@@ -349,88 +358,130 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
 
     @EventListener
     public void onDaemonWakeup(DaemonWakeupEvent event) {
-        if (event == null || event.runtimeId() == null || event.kind() == null) {
-            return;
-        }
+        if (event == null || event.kind() == null) return;
         switch (event.kind()) {
-            case DaemonWakeupEvent.KIND_TASK_AVAILABLE -> {
+            case DaemonWakeupEvent.KIND_TASK_AVAILABLE, DaemonWakeupEvent.KIND_RUNTIME_MAY_HAVE_WORK -> {
+                if (event.runtimeId() == null) return;
                 stores.bumpClaimVersion(event.runtimeId());
-                ObjectNode p = json.createObjectNode();
-                p.put("runtime_id", event.runtimeId().toString());
-                if (event.taskId() != null) {
-                    p.put("task_id", event.taskId().toString());
-                }
-                deliverToRuntime(event.runtimeId(), encodeFrame("daemon:task_available", p));
+                taskHint("daemon:task_available", event.runtimeId(), event.taskId());
             }
-            case DaemonWakeupEvent.KIND_RUNTIME_MAY_HAVE_WORK -> {
-                stores.bumpClaimVersion(event.runtimeId());
-                ObjectNode p = json.createObjectNode();
-                p.put("runtime_id", event.runtimeId().toString());
-                deliverToRuntime(event.runtimeId(), encodeFrame("daemon:task_available", p));
-            }
+            case DaemonWakeupEvent.KIND_TASK_SUPPLEMENT_AVAILABLE ->
+                    notifySupplementAvailable(event.runtimeId(), event.taskId());
             case DaemonWakeupEvent.KIND_TASK_TERMINAL -> {
-                if (event.taskId() != null) {
-                    ObjectNode p = json.createObjectNode();
-                    p.put("runtime_id", event.runtimeId().toString());
-                    p.put("task_id", event.taskId().toString());
-                    deliverToRuntime(event.runtimeId(), encodeFrame("daemon:task_terminal", p));
+                if (event.runtimeId() != null && event.taskId() != null) {
+                    taskHint("daemon:task_terminal", event.runtimeId(), event.taskId());
                 }
             }
             default -> {}
         }
     }
 
+    private void taskHint(String type, UUID runtimeId, UUID taskId) {
+        ObjectNode payload = json.createObjectNode().put("runtime_id", runtimeId.toString());
+        if (taskId != null) payload.put("task_id", taskId.toString());
+        notifyLocalAndRelay(type, taskId, payload);
+    }
+
     public void notifySupplementAvailable(UUID runtimeId, UUID taskId) {
-        if (runtimeId == null || taskId == null) {
-            return;
-        }
+        if (taskId == null) return;
         stores.bumpSupplementGate(taskId);
-        ObjectNode p = json.createObjectNode();
-        p.put("runtime_id", runtimeId.toString());
-        p.put("task_id", taskId.toString());
-        deliverToRuntime(runtimeId, encodeFrame("daemon:task_supplement_available", p));
+        if (runtimeId != null) taskHint("daemon:task_supplement_available", runtimeId, taskId);
     }
 
     public void notifyPendingWork(UUID runtimeId, String kind) {
-        if (runtimeId == null || kind == null || kind.isEmpty()) {
-            return;
-        }
-        ObjectNode p = json.createObjectNode();
-        p.put("runtime_id", runtimeId.toString());
-        p.put("kind", kind);
-        deliverToRuntime(runtimeId, encodeFrame("daemon:pending_work", p));
+        if (runtimeId == null) return;
+        ObjectNode payload = json.createObjectNode().put("runtime_id", runtimeId.toString());
+        if (kind != null && !kind.isEmpty()) payload.put("kind", kind);
+        notifyLocalAndRelay("daemon:pending_work", runtimeId, payload);
     }
 
     public void notifyRuntimeProfilesChanged(UUID workspaceId, UUID runtimeProfileId) {
-        if (workspaceId == null) {
-            return;
-        }
-        ObjectNode p = json.createObjectNode();
-        p.put("workspace_id", workspaceId.toString());
-        if (runtimeProfileId != null) {
-            p.put("runtime_profile_id", runtimeProfileId.toString());
-        }
-        deliverToWorkspace(workspaceId, encodeFrame("daemon:runtime_profiles_changed", p));
+        if (workspaceId == null) return;
+        ObjectNode payload = json.createObjectNode().put("workspace_id", workspaceId.toString());
+        if (runtimeProfileId != null) payload.put("runtime_profile_id", runtimeProfileId.toString());
+        notifyLocalAndRelay("daemon:runtime_profiles_changed", workspaceId, payload);
     }
 
-    public void notifyWorkspacesChanged(UUID userId) {
-        if (userId == null) {
-            return;
-        }
-        deliverToUser(userId, encodeFrame("daemon:workspaces_changed", json.createObjectNode()));
+    @TransactionalEventListener(fallbackExecution = true)
+    public void onWorkspacesChanged(DaemonWorkspacesChanged event) {
+        UUID userId = event.userId();
+        if (userId != null) notifyLocalAndRelay("daemon:workspaces_changed", userId, json.createObjectNode());
     }
 
     public void notifyRuntimeGone(UUID runtimeId) {
-        if (runtimeId == null) {
-            return;
+        if (runtimeId == null) return;
+        notifyLocalAndRelay("daemon:heartbeat_ack", runtimeId, json.createObjectNode()
+                .put("runtime_id", runtimeId.toString()).put("status", "runtime_gone").put("runtime_gone", true));
+    }
+
+    private void notifyLocalAndRelay(String type, UUID shardKey, ObjectNode payload) {
+        String eventId = UlidGenerator.next();
+        String scopeId = shardKey == null ? eventId : shardKey.toString();
+        String frame = encodeFrame(type, payload);
+        // A daemon can still wake immediately while the Redis writer is unavailable.
+        deliver(type, payload, new DaemonRelayFrame(scopeId, eventId, frame));
+        if (relay.supportsShardedRelay()) {
+            boolean success = relay.publish(eventId, type, "daemon_runtime", scopeId, "", "", frame);
+            metrics.recordDaemonRelay("daemon:heartbeat_ack".equals(type), success ? "published_total" : "publish_errors");
         }
-        Set<ClientConnection> targets = byRuntime.remove(runtimeId);
-        if (targets == null || targets.isEmpty()) {
-            return;
+    }
+
+    @EventListener
+    public void onDaemonRelay(DaemonRelayFrame frame) {
+        JsonNode message;
+        try {
+            message = json.readTree(frame.payloadJson());
+        } catch (IOException ignored) {
+            message = json.nullNode();
         }
-        for (ClientConnection client : targets) {
-            client.leases.remove(runtimeId);
-            sendRuntimeGoneToClient(client, runtimeId);
+        String type = message.path("type").asText("");
+        metrics.recordDaemonRelay("daemon:heartbeat_ack".equals(type), "received_total");
+        deliver(type, message.path("payload"), frame);
+    }
+
+    private void deliver(String type, JsonNode payload, DaemonRelayFrame frame) {
+        UUID runtimeId = ReadContext.parseId(payload.path("runtime_id").textValue());
+        boolean gone = "daemon:heartbeat_ack".equals(type);
+        Set<ClientConnection> targets = switch (type) {
+            case "daemon:task_available", "daemon:pending_work" ->
+                    runtimeId == null ? null : byRuntime.get(runtimeId);
+            case "daemon:task_supplement_available", "daemon:task_terminal" ->
+                    runtimeId == null || !payload.path("task_id").isTextual() || payload.path("task_id").asText().isEmpty()
+                            ? null : byRuntime.get(runtimeId);
+            case "daemon:runtime_profiles_changed" -> {
+                UUID workspace = ReadContext.parseId(payload.path("workspace_id").textValue());
+                yield workspace == null ? null : byWorkspace.get(workspace);
+            }
+            case "daemon:workspaces_changed" -> {
+                UUID user = ReadContext.parseId(frame.scopeId());
+                yield user == null ? null : byUser.get(user);
+            }
+            case "daemon:heartbeat_ack" -> runtimeId != null && "runtime_gone".equals(payload.path("status").textValue())
+                    && payload.path("runtime_gone").isBoolean() && payload.path("runtime_gone").booleanValue()
+                    ? byRuntime.remove(runtimeId) : null;
+            default -> null;
+        };
+        boolean delivered = false;
+        boolean duplicate = false;
+        if (targets != null) {
+            for (ClientConnection client : targets) {
+                if (gone) client.leases.remove(runtimeId);
+                if (client.markSeen(frame.eventId())) {
+                    client.enqueueOrEvict(frame.payloadJson());
+                    delivered |= !client.closed.get();
+                } else duplicate = true;
+            }
+        }
+        if (gone && frame.eventId() != null && !frame.eventId().isEmpty()) {
+            // Invalidate newly registered connections even on a replay. Only a no-target
+            // loopback counts as a duplicate, and a first miss cannot consume a later hit.
+            synchronized (invalidations) {
+                if (targets == null || targets.isEmpty()) duplicate |= invalidations.contains(frame.eventId());
+                else if (invalidations.add(frame.eventId()) && invalidations.size() > 512) invalidations.removeFirst();
+            }
+        }
+        if (delivered || !duplicate) {
+            metrics.recordDaemonRelay(gone, delivered ? "delivered_hit_total" : "delivered_miss_total");
         }
     }
 
@@ -453,33 +504,6 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
         Set<ClientConnection> set = byRuntime.get(runtimeId);
         if (set != null) {
             set.remove(client);
-        }
-    }
-
-    private void deliverToRuntime(UUID runtimeId, String frame) {
-        Set<ClientConnection> set = byRuntime.get(runtimeId);
-        if (set != null) {
-            for (ClientConnection c : set) {
-                c.enqueueOrEvict(frame);
-            }
-        }
-    }
-
-    private void deliverToWorkspace(UUID workspaceId, String frame) {
-        Set<ClientConnection> set = byWorkspace.get(workspaceId);
-        if (set != null) {
-            for (ClientConnection c : set) {
-                c.enqueueOrEvict(frame);
-            }
-        }
-    }
-
-    private void deliverToUser(UUID userId, String frame) {
-        Set<ClientConnection> set = byUser.get(userId);
-        if (set != null) {
-            for (ClientConnection c : set) {
-                c.enqueueOrEvict(frame);
-            }
         }
     }
 
@@ -540,6 +564,14 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
         final BlockingQueue<String> sendQueue = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY + 2);
         final Semaphore rpcSemaphore = new Semaphore(MAX_IN_FLIGHT_RPC);
         final AtomicBoolean closed = new AtomicBoolean(false);
+        private final LinkedHashSet<String> seen = new LinkedHashSet<>();
+
+        synchronized boolean markSeen(String eventId) {
+            if (eventId == null || eventId.isEmpty()) return true;
+            if (!seen.add(eventId)) return false;
+            if (seen.size() > 128) seen.removeFirst();
+            return true;
+        }
 
         ClientConnection(WebSocketSession session, WsHandshakeState hs) {
             this.session = session;

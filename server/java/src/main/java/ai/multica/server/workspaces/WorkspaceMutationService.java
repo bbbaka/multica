@@ -401,13 +401,7 @@ class WorkspaceMutationService {
         String reqId = CloudClient.resolveRequestId(request);
         entitlements.ensureNoLiveSubscriptionBeforeWorkspaceDelete(ctx.workspaceId(), ctx.userId(), reqId);
 
-        List<UUID> memberUserIds = jdbc.sql(LIST_MEMBERS)
-                .param("workspace_id", ctx.workspaceId())
-                .query((rs, row) -> rs.getObject("user_id", UUID.class))
-                .list();
-
         teardown.deleteWorkspaceData(ctx.workspaceId(), ctx.userId());
-        notifyDaemonsWorkspacesChanged(memberUserIds);
     }
 
     // =========================================================================
@@ -1486,7 +1480,7 @@ class WorkspaceMutationService {
     }
 
     private void notifyDaemonsWorkspacesChanged(List<UUID> userIds) {
-        // Daemon workspace set refresh is resolved dynamically on heartbeat/poll in Java server.
+        DaemonWorkspacesChanged.publish(events, userIds);
     }
 
     private record ExistingRow(String settingsJson, String avatarUrl) {}

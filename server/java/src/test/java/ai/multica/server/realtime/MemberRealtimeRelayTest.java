@@ -53,6 +53,18 @@ class MemberRealtimeRelayTest {
     }
 
     @Test
+    void primaryOrExplicitFullHubOwnsTheStreamEvenWithTheHybridFlag() {
+        var hybrid = context.withPropertyValues(ENABLED, "REDIS_URL=redis://localhost:1");
+        hybrid.withPropertyValues("MULTICA_JAVA_PRIMARY=true")
+                .run(app -> assertThat(app).doesNotHaveBean(MemberRealtimeRelay.class));
+        hybrid.withPropertyValues("MULTICA_JAVA_FULL_REALTIME_HUB=true")
+                .run(app -> assertThat(app).doesNotHaveBean(MemberRealtimeRelay.class));
+        hybrid.withPropertyValues("MULTICA_JAVA_PRIMARY=true", "MULTICA_JAVA_FULL_REALTIME_HUB=false")
+                .run(app -> assertThat(app).hasSingleBean(MemberRealtimeRelay.class));
+        verify(redis, never()).execute(ArgumentMatchers.<RedisCallback<Void>>any());
+    }
+
+    @Test
     void optInRequiresRedisAndOnlyAcceptsShardedMode() {
         context.run(app -> assertThat(app).doesNotHaveBean(MemberRealtimeRelay.class));
         context.withPropertyValues("MULTICA_JAVA_REALTIME_RELAY=false", "REDIS_URL=")

@@ -260,6 +260,9 @@ class CommentTriggerService {
                 toEnqueue.add(candidate);
             }
         }
+        if (!resultsByAgent.isEmpty()) {
+            actors.publishTaskSupplementChange(ctx.workspaceId(), comment.id());
+        }
 
         InvokeOriginator originator = actors.invokeOriginator(request, ctx);
         UUID actorUserId = "member".equals(actor.type()) ? actor.userId() : null;
@@ -335,8 +338,6 @@ class CommentTriggerService {
 
         for (UUID taskId : candidateTasks) {
             record BoundSupp(UUID commentId, UUID taskId, UUID runtimeId) {}
-            UUID deterministicReqId = UUID.nameUUIDFromBytes(
-                    ("comment:" + comment.id() + ":" + taskId).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             BoundSupp bound = transactions.execute(tx -> {
                 jdbc.sql(LOCK_TASK_FOR_SUPPLEMENT_BIND)
                         .param("task_id", taskId)
@@ -353,7 +354,7 @@ class CommentTriggerService {
                         .param("max_agent_bindings", MAX_AGENT_BINDINGS_PER_TURN)
                         .param("max_bindings_per_agent", MAX_BINDINGS_PER_AGENT)
                         .param("comment_id", comment.id())
-                        .param("client_request_id", deterministicReqId)
+                        .param("client_request_id", comment.id())
                         .query((rs, i) -> new BoundSupp(
                                 rs.getObject("comment_id", UUID.class),
                                 rs.getObject("task_id", UUID.class),
@@ -362,24 +363,8 @@ class CommentTriggerService {
                         .orElse(null);
             });
             if (bound != null) {
-                IssueActorSupport.runPostCommit(() -> {
-                    actors.publishRealtimeOnly(new WorkspaceEvent(
-                            "task:supplement_created",
-                            ctx.workspaceId(),
-                            actor.type(),
-                            actor.id(),
-                            Map.of(
-                                    "task_id", bound.taskId().toString(),
-                                    "comment_id", comment.id().toString(),
-                                    "issue_id", issue.id().toString(),
-                                    "status", "pending"),
-                            null));
-                    if (bound.runtimeId() != null) {
-                        wakeupBroadcaster.notifyTaskAvailable(
-                                bound.runtimeId(), candidate.agent().id(), bound.taskId());
-                    }
-                });
-                return new DispatchResult("coalesced", "steered");
+                wakeupBroadcaster.notifyTaskSupplementAvailable(bound.runtimeId(), bound.taskId());
+                return new DispatchResult("steered", "steered");
             }
         }
         return null;

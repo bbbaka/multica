@@ -100,8 +100,7 @@ public class RuntimeRedisStores {
     private final Map<UUID, AtomicLong> memClaimVersions = new ConcurrentHashMap<>();
     private final Map<UUID, EmptyClaimMarker> memEmptyClaims = new ConcurrentHashMap<>();
     private final Map<UUID, Instant> memReclaimBackstop = new ConcurrentHashMap<>();
-    private final Map<UUID, AtomicLong> memSupplementGateVersion = new ConcurrentHashMap<>();
-    private final Map<UUID, SupplementIdleMarker> memSupplementIdle = new ConcurrentHashMap<>();
+    private final TaskSupplementGate supplements;
 
     @Autowired
     public RuntimeRedisStores(
@@ -113,6 +112,7 @@ public class RuntimeRedisStores {
         this.useRedis = candidate != null && !redisUrl.isEmpty();
         this.redis = this.useRedis ? candidate : null;
         this.json = json;
+        this.supplements = new TaskSupplementGate(this.redis, json);
     }
 
     public static RuntimeRedisStores inMemory(ObjectMapper json) {
@@ -198,14 +198,6 @@ public class RuntimeRedisStores {
     // =========================================================================
 
     private record EmptyClaimMarker(long version, Instant expiresAt) {}
-
-    public record SupplementIdleMarker(
-            long version,
-            UUID workspaceId,
-            UUID runtimeId,
-            String runtimeDaemonId,
-            UUID runtimeOwnerId,
-            Instant expiresAt) {}
 
     public void bumpClaimVersion(UUID runtimeId) {
         if (runtimeId == null) {
@@ -293,59 +285,11 @@ public class RuntimeRedisStores {
     }
 
     public void bumpSupplementGate(UUID taskId) {
-        if (taskId == null) {
-            return;
-        }
-        memSupplementGateVersion.computeIfAbsent(taskId, k -> new AtomicLong()).incrementAndGet();
-        memSupplementIdle.remove(taskId);
-        if (useRedis) {
-            try {
-                String verKey = "mul:task_supplement_gate:{" + taskId + "}:version";
-                redis.opsForValue().increment(verKey);
-                redis.expire(verKey, Duration.ofHours(24));
-                redis.delete("mul:task_supplement_gate:{" + taskId + "}:idle");
-            } catch (RuntimeException ignored) {
-            }
-        }
+        supplements.signal(taskId);
     }
 
-    public long currentSupplementGateVersion(UUID taskId) {
-        if (useRedis) {
-            try {
-                String raw = redis.opsForValue().get("mul:task_supplement_gate:{" + taskId + "}:version");
-                return raw == null ? 0L : Long.parseLong(raw);
-            } catch (RuntimeException ignored) {
-            }
-        }
-        AtomicLong v = memSupplementGateVersion.get(taskId);
-        return v == null ? 0L : v.get();
-    }
-
-    public SupplementIdleMarker checkSupplementIdle(UUID taskId) {
-        SupplementIdleMarker m = memSupplementIdle.get(taskId);
-        if (m != null && m.expiresAt().isAfter(Instant.now()) && m.version() == currentSupplementGateVersion(taskId)) {
-            return m;
-        }
-        return null;
-    }
-
-    public void markSupplementIdle(
-            UUID taskId,
-            long observedVersion,
-            UUID workspaceId,
-            UUID runtimeId,
-            String runtimeDaemonId,
-            UUID runtimeOwnerId) {
-        if (taskId == null || currentSupplementGateVersion(taskId) != observedVersion) {
-            return;
-        }
-        memSupplementIdle.put(taskId, new SupplementIdleMarker(
-                observedVersion,
-                workspaceId,
-                runtimeId,
-                runtimeDaemonId,
-                runtimeOwnerId,
-                Instant.now().plus(Duration.ofMinutes(5))));
+    TaskSupplementGate supplements() {
+        return supplements;
     }
 
     // =========================================================================

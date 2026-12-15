@@ -43,6 +43,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import org.springframework.context.event.EventListener;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -62,6 +64,9 @@ class IssueTaskActionService {
 
     private static final String CREATE_TASK_SUPPLEMENT = SUPPLEMENT_SQL.statement("CreateTaskSupplement");
     private static final String GET_SUPPLEMENT_BY_REQUEST = SUPPLEMENT_SQL.statement("GetTaskSupplementByRequest");
+    private static final String GET_SUPPLEMENT_CAPABILITY = SUPPLEMENT_SQL.statement("GetTaskSupplementCapability");
+    private static final String RETRY_SUPPLEMENT = SUPPLEMENT_SQL.statement("RetryTaskSupplement");
+    private static final String GET_SUPPLEMENT_FOR_RUN = SUPPLEMENT_SQL.statement("GetTaskSupplementForRun");
     private static final String MARK_TRANSCRIPT_PURGED =
             TASK_MSG_SQL.statement("MarkTaskTranscriptPurged");
     private static final String DELETE_TASK_MESSAGES =
@@ -590,42 +595,26 @@ class IssueTaskActionService {
             throw IssueApiException.forbidden("only workspace members can send additional messages");
         }
 
+        TaskRecord task = supplementTarget(request, ctx, issue, taskId);
         CreateSupplementInput in = IssueJsonSupport.readBody(
                 request, IssueApiException.COMMENT_BODY_MAX_BYTES, CreateSupplementInput.class);
-        String content = in.content() == null ? "" : in.content().replace("\u0000", "").strip();
-        if (content.isEmpty()) {
+        String content = in.content() == null ? "" : in.content().replace("\u0000", "");
+        IssueApiException.checkMaxChars("content", content, IssueApiException.COMMENT_CONTENT_MAX_CHARS);
+        if (content.isBlank()) {
             throw IssueApiException.badRequest("content is required");
         }
-        IssueApiException.checkMaxChars("content", content, IssueApiException.COMMENT_CONTENT_MAX_CHARS);
-        UUID clientReqId = (in.clientRequestId() == null || in.clientRequestId().isBlank())
-                ? UuidV7.next()
-                : IssueJsonSupport.parseUuidOrBadRequest(in.clientRequestId(), "client_request_id");
+        UUID clientReqId = IssueJsonSupport.parseUuidOrBadRequest(in.clientRequestId(), "client_request_id");
 
-        TaskRecord task = loadTaskOrNotFound(taskId);
-        if (!issue.id().equals(task.issueId())) {
-            throw IssueApiException.notFound("task not found on this issue");
-        }
-        if (!actors.canInvokeAgent(request, ctx, task.agentId())) {
-            throw IssueApiException.forbidden("you do not have permission to steer this agent");
-        }
-
-        // Idempotency check by (task_id, workspace_id, author_id, client_request_id).
-        UUID existingCommentId = jdbc.sql(GET_SUPPLEMENT_BY_REQUEST)
+        CreatedSupplementOutcome replay = replaySupplement(request, ctx, task, actor.userId(), clientReqId);
+        if (replay != null) return replay;
+        if (!"running".equals(task.status())) throw turnEnded();
+        boolean supportsSteering = jdbc.sql(GET_SUPPLEMENT_CAPABILITY)
                 .param("task_id", taskId)
-                .param("workspace_id", ctx.workspaceId())
-                .param("author_id", actor.userId())
-                .param("client_request_id", clientReqId)
-                .query((rs, i) -> rs.getObject("comment_id", UUID.class))
-                .optional()
-                .orElse(null);
-        if (existingCommentId != null) {
-            CommentRow replayRow = projection.loadCommentInWorkspace(ctx.workspaceId(), existingCommentId);
-            if (replayRow != null) {
-                return new CreatedSupplementOutcome(
-                        200,
-                        projection.projectComment(
-                                ctx.workspaceId(), replayRow, request, issue.revision(), null, null));
-            }
+                .query((rs, n) -> "task-supplement-v1".equals(rs.getString("capability")))
+                .optional().orElse(false);
+        if (!supportsSteering) {
+            throw IssueApiException.ofCode(412, "task_supplement_unsupported",
+                    "this run does not support additional messages");
         }
 
         record CreatedSuppTx(
@@ -635,33 +624,41 @@ class IssueTaskActionService {
                 String issueLastActivityAt,
                 CommentSupplementView supplement) {}
 
-        CreatedSuppTx txOut = transactions.execute(tx -> {
-            WakeupWrite.bind(jdbc, "member", actor.userId(), null);
-            return jdbc.sql(CREATE_TASK_SUPPLEMENT)
-                    .param("task_id", taskId)
-                    .param("issue_id", issue.id())
-                    .param("workspace_id", ctx.workspaceId())
-                    .param("author_id", actor.userId())
-                    .param("content", content)
-                    .param("client_request_id", clientReqId)
-                    .query((rs, i) -> {
-                        CommentRow c = projection.readCommentRow(rs, i);
-                        CommentSupplementView s = new CommentSupplementView(
-                                rs.getObject("supplement_task_id", UUID.class).toString(),
-                                rs.getString("supplement_status"),
-                                rs.getString("supplement_failure_reason"),
-                                ReadContext.timestamp(rs.getTimestamp("supplement_delivered_at")));
-                        return new CreatedSuppTx(
-                                c,
-                                rs.getLong("issue_revision"),
-                                ReadContext.timestamp(rs.getTimestamp("issue_updated_at")),
-                                ReadContext.timestamp(rs.getTimestamp("issue_last_activity_at")),
-                                s);
-                    })
-                    .optional()
-                    .orElseThrow(() -> IssueApiException.conflict(
-                            "task is no longer running or does not support steering supplements"));
-        });
+        CreatedSuppTx txOut;
+        try {
+            txOut = transactions.execute(tx -> {
+                WakeupWrite.bind(jdbc, "member", actor.userId(), null);
+                return jdbc.sql(CREATE_TASK_SUPPLEMENT)
+                        .param("task_id", taskId)
+                        .param("issue_id", issue.id())
+                        .param("workspace_id", ctx.workspaceId())
+                        .param("author_id", actor.userId())
+                        .param("content", content)
+                        .param("client_request_id", clientReqId)
+                        .query((rs, i) -> {
+                            CommentRow c = projection.readCommentRow(rs, i);
+                            CommentSupplementView s = new CommentSupplementView(
+                                    rs.getObject("supplement_task_id", UUID.class).toString(),
+                                    task.agentId(),
+                                    rs.getString("supplement_status"),
+                                    rs.getString("supplement_failure_reason"),
+                                    ReadContext.timestamp(rs.getTimestamp("supplement_delivered_at")));
+                            return new CreatedSuppTx(
+                                    c,
+                                    rs.getLong("issue_revision"),
+                                    ReadContext.timestamp(rs.getTimestamp("issue_updated_at")),
+                                    ReadContext.timestamp(rs.getTimestamp("issue_last_activity_at")),
+                                    s);
+                        })
+                        .optional()
+                        .orElseThrow(IssueTaskActionService::turnEnded);
+            });
+        } catch (DuplicateKeyException concurrent) {
+            // The losing statement rolled back its comment. Only the same author can replay the winner.
+            replay = replaySupplement(request, ctx, task, actor.userId(), clientReqId);
+            if (replay != null) return replay;
+            throw IssueApiException.conflict("client_request_id is already in use");
+        }
 
         CommentView commentView = projection.projectComment(
                 ctx.workspaceId(),
@@ -674,9 +671,6 @@ class IssueTaskActionService {
         Map<String, Object> createdPayload = new LinkedHashMap<>();
         createdPayload.put("comment", commentView);
         createdPayload.put("issue_title", issue.title());
-        createdPayload.put("issue_assignee_type", issue.assigneeType());
-        createdPayload.put("issue_assignee_id", issue.assigneeId() == null ? null : issue.assigneeId().toString());
-        createdPayload.put("issue_status", issue.status());
         createdPayload.put("issue_revision", txOut.issueRevision());
         if (txOut.issueUpdatedAt() != null) createdPayload.put("issue_updated_at", txOut.issueUpdatedAt());
         if (txOut.issueLastActivityAt() != null) {
@@ -684,25 +678,12 @@ class IssueTaskActionService {
         }
         actors.publishDomainEvent(new WorkspaceEvent(
                 "comment:created", ctx.workspaceId(), "member", actor.userId(), createdPayload, null));
-        actors.publishRealtimeOnly(new WorkspaceEvent(
-                "task:supplement_created",
-                ctx.workspaceId(),
-                "member",
-                actor.userId(),
-                Map.of(
-                        "task_id", taskId.toString(),
-                        "comment_id", txOut.comment().id().toString(),
-                        "issue_id", issue.id().toString(),
-                        "status", "pending"),
-                null));
-        if (task.runtimeId() != null) {
-            wakeupBroadcaster.notifyTaskAvailable(task.runtimeId(), task.agentId(), task.id());
-        }
-
+        notifyTaskSupplement(task);
+        actors.maybeAutoArchiveActorInboxOnAgentTrigger(ctx.workspaceId(), issue.id(), actor);
         return new CreatedSupplementOutcome(201, commentView);
     }
 
-    CommentView retryTaskSupplement(
+    Map<String, String> retryTaskSupplement(
             HttpServletRequest request,
             ReadContext ctx,
             String issueKey,
@@ -716,63 +697,70 @@ class IssueTaskActionService {
             throw IssueApiException.forbidden("only workspace members can retry additional messages");
         }
 
-        TaskRecord task = loadTaskOrNotFound(taskId);
-        if (!issue.id().equals(task.issueId())) {
-            throw IssueApiException.notFound("task not found on this issue");
-        }
-        if (!actors.canInvokeAgent(request, ctx, task.agentId())) {
-            throw IssueApiException.forbidden("you do not have permission to steer this agent");
-        }
-
-        CommentRow comment = projection.loadCommentInWorkspace(ctx.workspaceId(), commentId);
-        if (comment == null || !issue.id().equals(comment.issueId()) || comment.deletedAt() != null) {
-            throw IssueApiException.notFound("comment not found");
-        }
-
-        int updated = transactions.execute(tx -> jdbc.sql("""
-                UPDATE task_supplement s
-                SET status = 'pending',
-                    failure_reason = NULL,
-                    delivered_at = NULL,
-                    updated_at = now()
-                FROM agent_task_queue t
-                JOIN task_supplement_capability cap ON cap.task_id = t.id
-                WHERE s.task_id = :task_id
-                  AND s.comment_id = :comment_id
-                  AND s.workspace_id = :ws
-                  AND s.issue_id = :issue_id
-                  AND s.status = 'failed'
-                  AND t.id = s.task_id
-                  AND t.status = 'running'
-                  AND cap.capability = 'task-supplement-v1'
-                """)
+        TaskRecord task = supplementTarget(request, ctx, issue, taskId);
+        boolean pending = jdbc.sql(RETRY_SUPPLEMENT)
                 .param("task_id", taskId)
                 .param("comment_id", commentId)
-                .param("ws", ctx.workspaceId())
+                .param("workspace_id", ctx.workspaceId())
                 .param("issue_id", issue.id())
-                .update());
-
-        if (updated == 0) {
-            throw IssueApiException.conflict(
-                    "supplement cannot be retried unless it failed and the task is still running");
+                .query((rs, n) -> true)
+                .optional()
+                .orElseGet(() -> jdbc.sql(GET_SUPPLEMENT_FOR_RUN)
+                        .param("task_id", taskId)
+                        .param("comment_id", commentId)
+                        .param("workspace_id", ctx.workspaceId())
+                        .query((rs, n) -> "pending".equals(rs.getString("status")))
+                        .optional().orElse(false));
+        if (!pending) {
+            throw IssueApiException.ofCode(409, "task_supplement_not_retryable", "this message cannot be retried");
         }
+        actors.publishTaskSupplementChange(ctx.workspaceId(), commentId);
+        notifyTaskSupplement(task);
+        return Map.of("supplement_task_id", taskId.toString(), "supplement_status", "pending");
+    }
 
-        actors.publishRealtimeOnly(new WorkspaceEvent(
-                "task:supplement_updated",
-                ctx.workspaceId(),
-                "member",
-                actor.userId(),
-                Map.of(
-                        "task_id", taskId.toString(),
-                        "comment_id", commentId.toString(),
-                        "issue_id", issue.id().toString(),
-                        "status", "pending"),
-                null));
-        if (task.runtimeId() != null) {
-            wakeupBroadcaster.notifyTaskAvailable(task.runtimeId(), task.agentId(), task.id());
+    @EventListener
+    void onTaskSupplementChanged(TaskSupplementChanged event) {
+        CommentRow comment = projection.loadCommentInWorkspace(event.workspaceId(), event.commentId());
+        if (comment == null) return;
+        CommentView projected = projection.projectComment(event.workspaceId(), comment, null, null, null, null);
+        actors.publishRealtimeOnly(new WorkspaceEvent("comment:updated", event.workspaceId(), "system",
+                null, Map.of("comment", projected), null));
+    }
+
+    private static IssueApiException turnEnded() {
+        return IssueApiException.ofCode(409, "task_supplement_turn_ended", "this run has ended");
+    }
+
+    private TaskRecord supplementTarget(HttpServletRequest request, ReadContext ctx, IssueRow issue, UUID taskId) {
+        TaskRecord task = loadTaskOrNotFound(taskId);
+        if (!issue.id().equals(task.issueId())) throw IssueApiException.notFound("task not found");
+        if (!actors.canInvokeAgent(request, ctx, task.agentId())) {
+            throw IssueApiException.forbidden("invocation_not_allowed", "you cannot run this agent");
         }
+        return task;
+    }
 
-        return projection.projectComment(ctx.workspaceId(), comment, request, null, null, null);
+    private CreatedSupplementOutcome replaySupplement(
+            HttpServletRequest request, ReadContext ctx, TaskRecord task, UUID author, UUID requestId) {
+        UUID commentId = jdbc.sql(GET_SUPPLEMENT_BY_REQUEST)
+                .param("task_id", task.id())
+                .param("workspace_id", ctx.workspaceId())
+                .param("author_id", author)
+                .param("client_request_id", requestId)
+                .query((rs, i) -> rs.getObject("comment_id", UUID.class))
+                .optional().orElse(null);
+        if (commentId == null) return null;
+        notifyTaskSupplement(task);
+        CommentRow row = projection.loadCommentInWorkspace(ctx.workspaceId(), commentId);
+        if (row == null) throw IssueApiException.of(500, "failed to load additional message");
+        return new CreatedSupplementOutcome(
+                200, projection.projectComment(ctx.workspaceId(), row, request, null, null, null));
+    }
+
+    private void notifyTaskSupplement(TaskRecord task) {
+        wakeupBroadcaster.notifyTaskSupplementAvailable(
+                "running".equals(task.status()) ? task.runtimeId() : null, task.id());
     }
 
     // =========================================================================

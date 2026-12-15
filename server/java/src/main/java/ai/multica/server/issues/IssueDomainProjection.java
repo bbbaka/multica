@@ -198,6 +198,7 @@ class IssueDomainProjection {
 
     record CommentSupplementView(
             String taskId,
+            @JsonInclude(JsonInclude.Include.NON_NULL) UUID agentId,
             String status,
             @JsonInclude(JsonInclude.Include.NON_NULL) String failureReason,
             @JsonInclude(JsonInclude.Include.NON_NULL) String deliveredAt) {}
@@ -671,6 +672,7 @@ class IssueDomainProjection {
                     .param("comment_ids", new SqlArrayValue("uuid", new Object[] {commentId}))
                     .query((rs, n) -> new CommentSupplementView(
                             rs.getObject("task_id", UUID.class).toString(),
+                            rs.getObject("agent_id", UUID.class),
                             rs.getString("status"),
                             rs.getString("failure_reason"),
                             ReadContext.timestamp(rs.getTimestamp("delivered_at"))))

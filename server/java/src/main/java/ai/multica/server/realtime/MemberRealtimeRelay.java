@@ -3,6 +3,7 @@ package ai.multica.server.realtime;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import ai.multica.server.reads.WorkspaceEvent;
+import ai.multica.server.ws.ShardedRedisRealtimeRelay;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -17,8 +18,12 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Condition;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisStreamCommands.XAddOptions;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -30,7 +35,16 @@ import org.springframework.stereotype.Component;
 /** Routes only self-directed events with an explicit workspace-member or account scope. */
 @Component
 @ConditionalOnProperty(name = "MULTICA_JAVA_REALTIME_RELAY", havingValue = "true")
+@Conditional(MemberRealtimeRelay.HybridOnly.class)
 class MemberRealtimeRelay {
+    // The full hub already publishes member and user events, with the same id used for local delivery.
+    static class HybridOnly implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            return !ShardedRedisRealtimeRelay.fullHub(context.getEnvironment());
+        }
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(MemberRealtimeRelay.class);
     private static final Set<String> MEMBER_TYPES = Set.of(
             "issue_view_preference:changed", "pin:created", "pin:deleted", "pin:reordered");

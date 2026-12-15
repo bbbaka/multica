@@ -37,6 +37,7 @@ class WorkspaceTeardownService {
 
     private static final SqlcQueries WS_SQL = SqlcQueries.load("workspace.sql");
     private static final SqlcQueries DEL_SQL = SqlcQueries.load("workspace_delete.sql");
+    private static final String LIST_MEMBERS = SqlcQueries.load("member.sql").statement("ListMembers", "workspace_id");
     private static final SqlcQueries SEAT_SQL = SqlcQueries.load("seat_capacity.sql");
     private static final SqlcQueries SEARCH_SQL = SqlcQueries.load("search_index.sql");
     private static final SqlcQueries STATUS_SQL = SqlcQueries.load("issue_status.sql");
@@ -202,6 +203,10 @@ class WorkspaceTeardownService {
         prepareQoderWorkspaceDeletion(workspaceId);
 
         try {
+            List<UUID> memberUserIds = jdbc.sql(LIST_MEMBERS)
+                    .param("workspace_id", workspaceId)
+                    .query((rs, row) -> rs.getObject("user_id", UUID.class))
+                    .list();
             // 2. Phase 1: Batched bulk purge outside the workspace lock.
             purgeWorkspaceAgentTasks(workspaceId);
             purgeWorkspaceIssueFeed(workspaceId);
@@ -327,6 +332,7 @@ class WorkspaceTeardownService {
                             actorUserId,
                             Map.of("workspace_id", workspaceId.toString()),
                             null));
+            DaemonWorkspacesChanged.publish(events, memberUserIds);
         } catch (DataAccessException e) {
             if (isLockTimeoutOrDeadlock(e)) {
                 throw HttpFailure.error(503, "workspace is busy, please retry deletion shortly");
