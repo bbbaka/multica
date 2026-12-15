@@ -247,7 +247,7 @@ public final class ChatWakeupDispatcher {
         boolean fresh = revision != null && jdbc.sql(CHANNEL.statement("LockChannelChatContextGenerationByRevision"))
                 .param("chat_session_id", session).param("revision", revision)
                 .query((rs, i) -> rs.getBoolean("pending_fresh")).single();
-        var task = tasks.enqueueChatTask(new ChatTaskEnqueueRequest(w.workspaceId(), session, w.agentId(),
+        var task = tasks.enqueueChatWakeup(new ChatTaskEnqueueRequest(w.workspaceId(), session, w.agentId(),
                 w.requesterId(), 2, fresh, false, null, revision, null));
         boolean deliver = w.sourceTaskId() != null && jdbc.sql(CHANNEL.statement("CopyChannelTaskDelivery"))
                 .param("child_task_id", task.id()).param("parent_task_id", w.sourceTaskId()).update() > 0;

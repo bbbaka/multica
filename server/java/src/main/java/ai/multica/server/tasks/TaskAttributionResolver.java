@@ -126,6 +126,7 @@ final class TaskAttributionResolver {
             UUID authorId,
             String content,
             UUID sourceTaskId,
+            Instant createdAt,
             Instant deletedAt) {
 
         static CommentRow fromResultSet(ResultSet rs) throws SQLException {
@@ -139,6 +140,7 @@ final class TaskAttributionResolver {
                     rs.getObject("author_id", UUID.class),
                     rs.getString("content"),
                     rs.getObject("source_task_id", UUID.class),
+                    rs.getTimestamp("created_at").toInstant(),
                     deleted == null ? null : deleted.toInstant());
         }
     }
@@ -151,7 +153,8 @@ final class TaskAttributionResolver {
             String authorType,
             UUID authorId,
             String content,
-            UUID sourceTaskId) {
+            UUID sourceTaskId,
+            Instant createdAt) {
 
         static DocCommentRow fromResultSet(ResultSet rs) throws SQLException {
             return new DocCommentRow(
@@ -162,7 +165,8 @@ final class TaskAttributionResolver {
                     rs.getString("author_type"),
                     rs.getObject("author_id", UUID.class),
                     rs.getString("content"),
-                    rs.getObject("source_task_id", UUID.class));
+                    rs.getObject("source_task_id", UUID.class),
+                    rs.getTimestamp("created_at").toInstant());
         }
     }
 
@@ -198,6 +202,7 @@ final class TaskAttributionResolver {
                 comment.authorType(),
                 comment.authorId(),
                 comment.sourceTaskId(),
+                comment.createdAt(),
                 TaskAttribution.SOURCE_DELEGATION);
         return applyAttributionFallback(workspaceId, raw, agent);
     }
@@ -241,6 +246,7 @@ final class TaskAttributionResolver {
                         comment.authorType(),
                         comment.authorId(),
                         comment.sourceTaskId(),
+                        comment.createdAt(),
                         hopSource);
             }
             // System-authored comments carry no human actor; fall through to issue provenance.
@@ -260,7 +266,8 @@ final class TaskAttributionResolver {
             return resolveAutopilotProvenance(workspaceId, issue.originId(), evidenceRunId, triggerId);
         }
         if ("member".equals(issue.creatorType()) && issue.creatorId() != null) {
-            return TaskAttribution.directHuman(issue.creatorId(), TaskAttribution.EVIDENCE_ISSUE_ASSIGNMENT, issue.id());
+            return new TaskAttribution(issue.creatorId(), issue.creatorId(), TaskAttribution.SOURCE_DIRECT_HUMAN,
+                    TaskAttribution.EVIDENCE_ISSUE_ASSIGNMENT, issue.id(), null, null);
         }
         if (("quick_create".equals(issue.originType()) || "agent_create".equals(issue.originType()))
                 && issue.originId() != null) {
@@ -303,6 +310,7 @@ final class TaskAttributionResolver {
                 comment.authorType(),
                 comment.authorId(),
                 comment.sourceTaskId(),
+                comment.createdAt(),
                 agentAuthoredSource);
     }
 
@@ -313,9 +321,10 @@ final class TaskAttributionResolver {
             String authorType,
             UUID authorId,
             UUID sourceTaskId,
+            Instant createdAt,
             String agentAuthoredSource) {
         if ("member".equals(authorType) && authorId != null) {
-            return TaskAttribution.directHuman(authorId, evidenceKind, commentId);
+            return TaskAttribution.directHuman(authorId, evidenceKind, commentId, createdAt);
         }
         if ("agent".equals(authorType) && sourceTaskId != null) {
             ParentTaskPeople parent = loadTaskPeopleInWorkspace(workspaceId, sourceTaskId);

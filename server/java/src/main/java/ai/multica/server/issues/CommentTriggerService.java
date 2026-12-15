@@ -265,10 +265,9 @@ class CommentTriggerService {
         }
 
         InvokeOriginator originator = actors.invokeOriginator(request, ctx);
-        UUID actorUserId = "member".equals(actor.type()) ? actor.userId() : null;
 
         for (TriggerCandidate candidate : toEnqueue) {
-            DispatchResult res = enqueueOrCoalesceCommentTask(issue, comment, candidate, actorUserId);
+            DispatchResult res = enqueueOrCoalesceCommentTask(issue, comment, candidate);
             resultsByAgent.put(candidate.agent().id(), res);
         }
 
@@ -371,7 +370,7 @@ class CommentTriggerService {
     }
 
     private DispatchResult enqueueOrCoalesceCommentTask(
-            IssueRow issue, CommentRow comment, TriggerCandidate candidate, UUID actorUserId) {
+            IssueRow issue, CommentRow comment, TriggerCandidate candidate) {
         RunOrigin origin = candidate.explicitMention() ? RunOrigin.NAMED : RunOrigin.DERIVED;
         boolean isLeader = candidate.squadId() != null;
         try {
@@ -381,7 +380,7 @@ class CommentTriggerService {
                     candidate.agent().id(),
                     issue.priority(),
                     origin,
-                    actorUserId,
+                    null,
                     comment.id(),
                     List.of(),
                     candidate.explicitMention(),
@@ -445,6 +444,9 @@ class CommentTriggerService {
                 .optional()
                 .orElse(null);
         if (merged != null) {
+            if ("member".equals(comment.authorType())) {
+                taskQueue.recordHumanDelegation(comment.authorId(), comment.createdAtRaw().toInstant());
+            }
             IssueActorSupport.runPostCommit(() -> actors.publishRealtimeOnly(new WorkspaceEvent(
                     "task:coalesced",
                     issue.workspaceId(),

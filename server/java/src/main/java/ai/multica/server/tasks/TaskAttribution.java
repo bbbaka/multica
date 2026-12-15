@@ -1,5 +1,6 @@
 package ai.multica.server.tasks;
 
+import java.time.Instant;
 import java.util.Set;
 import java.util.UUID;
 
@@ -11,7 +12,16 @@ public record TaskAttribution(
         String evidenceKind,
         UUID evidenceRefId,
         UUID delegatedFromTaskId,
-        UUID ruleVersionId) {
+        UUID ruleVersionId,
+        boolean humanAction,
+        Instant humanActedAt) {
+
+    // Inheriting a principal for access control does not imply a new member action.
+    public TaskAttribution(UUID originatorUserId, UUID accountableUserId, String source,
+                           String evidenceKind, UUID evidenceRefId, UUID delegatedFromTaskId, UUID ruleVersionId) {
+        this(originatorUserId, accountableUserId, source, evidenceKind, evidenceRefId, delegatedFromTaskId,
+                ruleVersionId, false, null);
+    }
 
     public static final String SOURCE_DIRECT_HUMAN = "direct_human";
     public static final String SOURCE_DELEGATION = "delegation";
@@ -51,10 +61,14 @@ public record TaskAttribution(
     }
 
     public static TaskAttribution directHuman(UUID userId, String evidenceKind, UUID evidenceRefId) {
+        return directHuman(userId, evidenceKind, evidenceRefId, null);
+    }
+
+    static TaskAttribution directHuman(UUID userId, String evidenceKind, UUID evidenceRefId, Instant actedAt) {
         if (userId == null) {
             return unattributed();
         }
-        return new TaskAttribution(userId, userId, SOURCE_DIRECT_HUMAN, evidenceKind, evidenceRefId, null, null);
+        return new TaskAttribution(userId, userId, SOURCE_DIRECT_HUMAN, evidenceKind, evidenceRefId, null, null, true, actedAt);
     }
 
     public static TaskAttribution unattributed() {

@@ -1098,6 +1098,7 @@ class SourceContextService {
                     .single();
         });
 
+        taskQueue.recordHumanDelegation(userId, null);
         IssueActorSupport.runPostCommit(() -> {
             actors.publishRealtimeOnly(new WorkspaceEvent(
                     "task:queued",

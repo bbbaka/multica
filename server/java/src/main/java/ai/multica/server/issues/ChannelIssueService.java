@@ -86,6 +86,7 @@ public class ChannelIssueService {
                 .param("trigger_evidence_kind", null, Types.VARCHAR).param("trigger_evidence_ref_id", null, Types.OTHER)
                 .query((rs, i) -> true).optional().orElse(false);
         if (inserted) {
+            tasks.recordHumanDelegation(sender, null);
             WorkspaceEvent.publish(events, new WorkspaceEvent("task:queued", workspace, "system", null,
                     Map.of("task_id", task.toString(), "agent_id", agent.toString(), "issue_id", "", "status", "queued"), null));
             IssueActorSupport.runPostCommit(() -> wakeups.notifyTaskAvailable(target.runtime(), agent, task));

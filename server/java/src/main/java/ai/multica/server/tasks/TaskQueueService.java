@@ -9,6 +9,7 @@ import ai.multica.server.tasks.TaskAttributionResolver.AgentRow;
 import ai.multica.server.tasks.TaskAttributionResolver.CommentRow;
 import ai.multica.server.tasks.TaskAttributionResolver.DocCommentRow;
 import ai.multica.server.tasks.TaskAttributionResolver.IssueRow;
+import ai.multica.server.telemetry.MemberDelegations;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -179,6 +180,7 @@ public class TaskQueueService {
     private final TaskWakeupBroadcaster wakeupBroadcaster;
     private final ObjectMapper json;
     private final TaskAttributionResolver attributionResolver;
+    private final MemberDelegations delegations;
     private final RuntimeOverlaySealer overlaySealer;
 
     @Autowired
@@ -188,6 +190,7 @@ public class TaskQueueService {
             ApplicationEventPublisher events,
             TaskWakeupBroadcaster wakeupBroadcaster,
             ObjectMapper json,
+            MemberDelegations delegations,
             @Autowired(required = false) RuntimeOverlaySealer overlaySealer) {
         this.jdbc = jdbc;
         this.transactions = transactions;
@@ -195,7 +198,18 @@ public class TaskQueueService {
         this.wakeupBroadcaster = wakeupBroadcaster;
         this.json = json;
         this.attributionResolver = new TaskAttributionResolver(jdbc);
+        this.delegations = delegations;
         this.overlaySealer = overlaySealer;
+    }
+
+    public void recordHumanDelegation(UUID member, Instant actedAt) {
+        delegations.record(member, actedAt);
+    }
+
+    private void recordHumanDelegation(TaskAttribution attribution) {
+        if (attribution.humanAction()) {
+            recordHumanDelegation(attribution.originatorUserId(), attribution.humanActedAt());
+        }
     }
 
     public static int priorityToInt(String priority) {
@@ -430,6 +444,7 @@ public class TaskQueueService {
             throw e;
         }
 
+        recordHumanDelegation(attribution);
         if ("queued".equals(created.status())) {
             publishQueuedTaskPostCommit(req.workspaceId(), created);
         }
@@ -437,6 +452,14 @@ public class TaskQueueService {
     }
 
     public TaskRecord enqueueChatTask(ChatTaskEnqueueRequest req) {
+        return enqueueChatTask(req, true);
+    }
+
+    public TaskRecord enqueueChatWakeup(ChatTaskEnqueueRequest req) {
+        return enqueueChatTask(req, false);
+    }
+
+    private TaskRecord enqueueChatTask(ChatTaskEnqueueRequest req, boolean humanAction) {
         if (req.workspaceId() == null || req.chatSessionId() == null || req.agentId() == null) {
             throw new TaskValidationException("workspace_id, chat_session_id, and agent_id are required");
         }
@@ -502,6 +525,7 @@ public class TaskQueueService {
                     .orElseThrow(() -> new TaskNotFoundException("agent or workspace is gone"));
         });
 
+        if (humanAction) recordHumanDelegation(attribution);
         if ("queued".equals(created.status())) {
             publishQueuedTaskPostCommit(req.workspaceId(), created);
         }
@@ -574,6 +598,7 @@ public class TaskQueueService {
             return new DocEnqueueResult(created, false);
         });
 
+        recordHumanDelegation(attribution);
         if (result.merged()) {
             runPostCommit(() -> publishTaskEvent("task:coalesced", req.workspaceId(), result.task(), Map.of()));
         } else {
@@ -623,6 +648,7 @@ public class TaskQueueService {
             return row;
         });
 
+        recordHumanDelegation(attribution);
         publishQueuedTaskPostCommit(req.workspaceId(), created);
         return created;
     }
@@ -1219,6 +1245,7 @@ public class TaskQueueService {
             throw e;
         }
 
+        if (!txOutcome.coalesced()) recordHumanDelegation(attribution);
         deleteTaskTokensBestEffort(txOutcome.cancelled().id());
         Long issueRevision = resolveIssueRevision(issueId);
 
@@ -1390,7 +1417,7 @@ public class TaskQueueService {
 
     private DocCommentRow loadDocCommentInWorkspace(UUID workspaceId, UUID docId, UUID commentId) {
         return jdbc.sql("""
-                SELECT id, workspace_id, doc_id, parent_id, author_type, author_id, content, source_task_id
+                SELECT id, workspace_id, doc_id, parent_id, author_type, author_id, content, source_task_id, created_at
                 FROM doc_comment
                 WHERE id = :id AND doc_id = :doc_id AND workspace_id = :ws
                 """)

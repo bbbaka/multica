@@ -240,6 +240,12 @@ Keep the Go command as the default writer during comparison. The Java scheduler 
 use `MULTICA_JAVA_WORKERS`. Domain-event consumers use `MULTICA_JAVA_DOMAIN_LISTENERS`. Both settings
 and `MULTICA_JAVA_FULL_REALTIME_HUB` can override the primary role independently with `true` or `false`.
 Use an isolated database when exercising recovery, billing, notifications, cleanup and delivery workers.
+
+Set `DO_NOT_TRACK=1` or `DO_NOT_TRACK=true` to disable self-host telemetry and the member delegation
+ledger. Keep it set during comparisons and integration tests. With workers enabled and no opt-out,
+one server sends a daily deployment snapshot using the same instance identity, pending bytes and
+PostgreSQL leadership lock as Go. See the [environment variable guide](../../apps/docs/content/docs/environment-variables.mdx)
+for the fixed destination and scope. `ANALYTICS_DISABLED` is a separate client analytics setting.
 With workers enabled and `MULTICA_VCS_SECRET_KEY` configured, one process supervises managed Qoder Cloud Agents.
 It holds a dedicated PostgreSQL session lock, registers each workspace against the local API and uses the
 encrypted connection journal to resume active runs. Keep the key and API loopback address available.

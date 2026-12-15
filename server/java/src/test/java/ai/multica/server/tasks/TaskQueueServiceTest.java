@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import ai.multica.server.reads.WorkspaceEvent;
+import ai.multica.server.telemetry.MemberDelegations;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -17,8 +19,12 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties = {
@@ -35,6 +41,14 @@ class TaskQueueServiceTest {
 
     @TestConfiguration
     static class EventCaptureConfig {
+        // Enable the ledger independently of the network worker.
+        @Bean
+        @Primary
+        MemberDelegations activeLedger(JdbcClient jdbc, PlatformTransactionManager manager) {
+            return new MemberDelegations(jdbc, manager,
+                    new MockEnvironment().withProperty("MULTICA_JAVA_PRIMARY", "true"));
+        }
+
         @Bean
         CapturedEvents capturedEvents() {
             return new CapturedEvents();
@@ -203,6 +217,7 @@ class TaskQueueServiceTest {
             jdbc.update("DELETE FROM agent WHERE workspace_id = ?", workspace);
             jdbc.update("DELETE FROM agent_runtime WHERE workspace_id = ?", workspace);
             jdbc.update("DELETE FROM notification_preference WHERE workspace_id = ?", workspace);
+            jdbc.update("DELETE FROM member_delegation_day WHERE user_id IN (?,?,?)", ownerUser, memberUser, outsiderUser);
             jdbc.update("DELETE FROM member WHERE workspace_id = ?", workspace);
             jdbc.update("DELETE FROM search_index_change WHERE workspace_id = ?", workspace);
             jdbc.update("DELETE FROM workspace WHERE id = ?", workspace);
@@ -245,6 +260,40 @@ class TaskQueueServiceTest {
                 authorId,
                 content,
                 sourceTaskId);
+    }
+
+    private List<LocalDate> delegationDays(UUID user) {
+        return jdbc.queryForList("SELECT activity_date FROM member_delegation_day WHERE user_id=? ORDER BY activity_date",
+                LocalDate.class, user);
+    }
+
+    @Test
+    void delegationUsesTheOriginalActionDayAndNeverCountsInheritedIdentities() {
+        var inherited = createIssue(41, "Inherited", "medium", publicProject, null);
+        var task = taskQueueService.enqueueIssueTask(
+                IssueTaskEnqueueRequest.directAssign(workspace, inherited, agentA, "medium", null));
+        assertThat(task.originatorUserId()).isEqualTo(ownerUser);
+        assertThat(delegationDays(ownerUser)).isEmpty();
+
+        var session = jdbc.queryForObject("""
+                INSERT INTO chat_session(workspace_id, agent_id, creator_id) VALUES (?,?,?) RETURNING id
+                """, UUID.class, workspace, agentB, memberUser);
+        taskQueueService.enqueueChatWakeup(ChatTaskEnqueueRequest.standard(workspace, session, agentB, memberUser));
+        assertThat(delegationDays(memberUser)).isEmpty();
+
+        var mentioned = createIssue(42, "Mention", "medium", publicProject, null);
+        var comment = createComment(mentioned, null, "member", memberUser, "Please review", null);
+        jdbc.update("UPDATE comment SET created_at='2025-01-03 00:01:00+04' WHERE id=?", comment);
+        taskQueueService.enqueueIssueTask(IssueTaskEnqueueRequest.mention(workspace, mentioned, agentA, "medium", comment));
+        assertThat(delegationDays(memberUser)).containsExactly(LocalDate.of(2025, 1, 2));
+        assertThat(delegationDays(ownerUser)).isEmpty();
+        var now = jdbc.queryForObject("SELECT (now() AT TIME ZONE 'UTC')::date", LocalDate.class);
+        for (int number : List.of(43, 44)) {
+            var assigned = createIssue(number, "Explicit", "medium", publicProject, null);
+            taskQueueService.enqueueIssueTask(
+                    IssueTaskEnqueueRequest.directAssign(workspace, assigned, agentA, "medium", ownerUser));
+        }
+        assertThat(delegationDays(ownerUser)).containsExactly(now);
     }
 
     @Test
@@ -417,6 +466,7 @@ class TaskQueueServiceTest {
         assertThat(chatTask.id().version()).isEqualTo(7);
         assertThat(chatTask.priority()).isEqualTo(2);
         assertThat(chatTask.chatSessionId()).isEqualTo(chatSession);
+        assertThat(delegationDays(memberUser)).hasSize(1);
 
         // 2. Doc comment enqueue + coalescing on second comment in same thread
         UUID docId = jdbc.queryForObject(
@@ -452,6 +502,8 @@ class TaskQueueServiceTest {
                 rootDocComment,
                 memberUser);
 
+        jdbc.update("UPDATE doc_comment SET created_at='2025-01-01 06:00:00+00' WHERE id=?", rootDocComment);
+        jdbc.update("UPDATE doc_comment SET created_at='2025-01-02 06:00:00+00' WHERE id=?", replyDocComment);
         DocEnqueueResult firstDoc = taskQueueService.enqueueDocTask(
                 new DocTaskEnqueueRequest(workspace, docId, rootDocComment, agentA));
         assertThat(firstDoc.merged()).isFalse();
@@ -466,6 +518,8 @@ class TaskQueueServiceTest {
         assertThat(secondDoc.task().id()).isEqualTo(firstDoc.task().id());
         assertThat(secondDoc.task().docCommentId()).isEqualTo(replyDocComment);
         assertThat(secondDoc.task().originatorUserId()).isEqualTo(memberUser);
+        assertThat(delegationDays(ownerUser)).containsExactly(LocalDate.of(2025, 1, 1));
+        assertThat(delegationDays(memberUser)).contains(LocalDate.of(2025, 1, 2));
         assertThat(capturedEvents.forWorkspaceOrRuntime(workspace, runtimeA))
                 .anySatisfy(ev -> assertThat(ev).isInstanceOf(WorkspaceEvent.class)
                         .extracting(e -> ((WorkspaceEvent) e).type())
@@ -502,6 +556,7 @@ class TaskQueueServiceTest {
                 autopilotId,
                 triggerId);
 
+        jdbc.update("DELETE FROM member_delegation_day WHERE user_id=?", memberUser);
         TaskRecord autopilotTask = taskQueueService.enqueueAutopilotTask(
                 new AutopilotTaskEnqueueRequest(
                         workspace, autopilotId, runId, triggerId, agentB, null, "Nightly Sweep"));
@@ -509,6 +564,7 @@ class TaskQueueServiceTest {
         assertThat(autopilotTask.priority()).isZero();
         assertThat(autopilotTask.originatorSource()).isEqualTo(TaskAttribution.SOURCE_TRIGGER_OWNER);
         assertThat(autopilotTask.originatorUserId()).isEqualTo(memberUser);
+        assertThat(delegationDays(memberUser)).isEmpty();
         assertThat(jdbc.queryForObject("SELECT task_id FROM autopilot_run WHERE id = ?", UUID.class, runId))
                 .isEqualTo(autopilotTask.id());
     }

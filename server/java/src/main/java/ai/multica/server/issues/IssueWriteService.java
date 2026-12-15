@@ -1840,6 +1840,7 @@ class IssueWriteService {
                 .param("user_id", initiatorId, Types.OTHER)
                 .update());
 
+        taskQueue.recordHumanDelegation(initiatorId, null);
         IssueActorSupport.runPostCommit(() -> {
             actors.publishRealtimeOnly(new WorkspaceEvent(
                     "task:queued",
