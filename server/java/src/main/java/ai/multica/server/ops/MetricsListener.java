@@ -1,5 +1,6 @@
 package ai.multica.server.ops;
 
+import ai.multica.server.channels.media.ChannelMediaReconciler;
 import ai.multica.server.ws.RealtimeMetrics;
 import com.sun.net.httpserver.HttpExchange;
 import com.zaxxer.hikari.HikariDataSource;
@@ -44,7 +45,8 @@ class MetricsListener {
     private final InetSocketAddress address;
 
     MetricsListener(@Value("${METRICS_ADDR:}") String address, @Value("${VERSION:dev}") String version,
-            @Value("${COMMIT:unknown}") String commit, DataSource source, RealtimeMetrics realtime) {
+            @Value("${COMMIT:unknown}") String commit, DataSource source, RealtimeMetrics realtime,
+            ChannelMediaReconciler media) {
         this.address = IsolatedServer.parseAddress(address);
         if (this.address == null) return;
         if (this.address.isUnresolved() || !this.address.getAddress().isLoopbackAddress()) {
@@ -59,6 +61,11 @@ class MetricsListener {
             poolMetric(pool, "idle_conns", HikariPoolMXBean::getIdleConnections);
             poolMetric(pool, "total_conns", HikariPoolMXBean::getTotalConnections);
             poolMetric(pool, "max_conns", ignored -> pool.getMaximumPoolSize());
+        }
+        for (String key : media.counters().keySet()) {
+            CounterWithCallback.builder().name("multica_channel_media_reconciler_" + key + "_total")
+                    .help("Channel media reconciliation " + key + ".")
+                    .callback(callback -> callback.call(media.counters().get(key))).register(registry);
         }
         GaugeWithCallback.builder().name("multica_realtime_active_connections").help("Current realtime connections.")
                 .callback(callback -> callback.call(realtime.activeConnections())).register(registry);

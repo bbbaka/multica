@@ -44,6 +44,8 @@ class MetricsListenerTest {
                 assertThat(result.body()).contains("multica_build_info", "multica_http_requests_total", "route=\"/api/config\"",
                         "multica_http_request_duration_seconds_bucket", "multica_http_requests_by_client_total",
                         "multica_realtime_active_connections 1", "multica_daemonws_active_connections 1",
+                        "multica_channel_media_reconciler_objects_deleted_total 0",
+                        "multica_channel_media_reconciler_tombstone_referenced_total 0",
                         "multica_db_pool_max_conns", "jvm_memory").doesNotContain("custom-private-value", "/healthz");
                 var open = get(client, scrape, "/metrics", "application/openmetrics-text");
                 assertThat(open.headers().firstValue("Content-Type").orElse("")).startsWith("application/openmetrics-text");

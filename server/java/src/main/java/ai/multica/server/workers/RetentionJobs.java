@@ -3,17 +3,13 @@ package ai.multica.server.workers;
 import ai.multica.server.UuidV7;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.storage.ObjectStorage;
-import ai.multica.server.storage.ThumbnailService;
+import ai.multica.server.storage.TimedObjectDeletion;
 import java.io.IOException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
@@ -92,7 +88,7 @@ final class RetentionJobs {
                         .param("workspace_id", intent.workspace()).param("source_context_id", intent.context())
                         .param("attachment_id", intent.attachment()).param("object_url", intent.url())
                         .query(Boolean.class).single();
-                if (!referenced) delete(intent.key(), false);
+                if (!referenced) TimedObjectDeletion.delete(storage, intent.key(), false);
             } catch (IOException | RuntimeException | InterruptedException e) {
                 jdbc.sql(SOURCE.statement("ReleaseSourceContextObjectIntent"))
                         .param("last_error", "Object cleanup failed (" + e.getClass().getSimpleName() + ")")
@@ -130,7 +126,7 @@ final class RetentionJobs {
             for (String url : urls) {
                 if (Thread.currentThread().isInterrupted()) return;
                 try {
-                    delete(storage.keyFromUrl(url), true);
+                    TimedObjectDeletion.delete(storage, storage.keyFromUrl(url), true);
                 } catch (IOException | IllegalArgumentException e) {
                     LOG.warn("Retaining source context {} after object deletion failed ({})",
                             item.id(), e.getClass().getSimpleName());
@@ -145,26 +141,6 @@ final class RetentionJobs {
                 jdbc.sql(SOURCE.statement("DeleteAbandonedIssueSourceContext"))
                         .param("workspace_id", item.workspace()).param("id", item.id()).update();
             });
-        }
-    }
-
-    private void delete(String key, boolean includeThumbnail) throws IOException, InterruptedException {
-        if (key == null || key.isBlank()) throw new IOException("Missing object key");
-        var deletion = new FutureTask<Void>(() -> {
-            storage.deleteObject(key);
-            if (includeThumbnail) {
-                var thumbnail = ThumbnailService.thumbnailKey(key);
-                if (thumbnail.isPresent()) storage.deleteObject(thumbnail.get());
-            }
-            return null;
-        });
-        Thread.ofVirtual().name("source-context-delete").start(deletion);
-        try {
-            deletion.get(30, TimeUnit.SECONDS);
-        } catch (ExecutionException | TimeoutException e) {
-            throw new IOException("Source context object deletion failed", e);
-        } finally {
-            deletion.cancel(true);
         }
     }
 }
