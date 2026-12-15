@@ -47,10 +47,11 @@ final class ChannelRouter {
     private final ObjectProvider<ChannelSupervisor> supervisor;
     private final ApplicationEventPublisher events;
     private final ChannelMediaPipeline media;
+    private final ChannelActivity activity;
 
     ChannelRouter(JdbcClient jdbc, TransactionTemplate tx, AccountPolicy accounts, ChatAccessSupport access,
             ChannelIssueService issues, TaskQueueService tasks, Environment env, ObjectProvider<ChannelSupervisor> supervisor,
-            ApplicationEventPublisher events, ChannelMediaPipeline media) {
+            ApplicationEventPublisher events, ChannelMediaPipeline media, ChannelActivity activity) {
         this.jdbc = jdbc;
         this.tx = tx;
         this.accounts = accounts;
@@ -61,6 +62,7 @@ final class ChannelRouter {
         this.supervisor = supervisor;
         this.events = events;
         this.media = media;
+        this.activity = activity;
     }
 
     private record Sender(UUID id, String email, boolean member) {}
@@ -94,6 +96,7 @@ final class ChannelRouter {
                     .param("installation_id", row.id()).param("message_id", target.message()).param("claim_token", token).update();
             if (marked != 1) throw new IllegalStateException("Channel claim lost");
             media.submit(row, in, result);
+            activity.submit(row, in, result);
             return result;
         });
     }

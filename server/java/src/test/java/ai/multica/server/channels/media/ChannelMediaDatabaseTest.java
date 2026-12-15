@@ -6,7 +6,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
-import ai.multica.server.channels.ChannelTestSchema;
+import ai.multica.server.IsolatedTestSchema;
 import ai.multica.server.channels.media.ChannelMediaService.Media;
 import ai.multica.server.storage.LocalObjectStorage;
 import java.io.IOException;
@@ -37,7 +37,7 @@ class ChannelMediaDatabaseTest {
     private final UUID sender = UUID.randomUUID();
     private final UUID installation = UUID.randomUUID();
     private static final byte[] DATA = {1, 2, 3, 4};
-    private ChannelTestSchema schema;
+    private IsolatedTestSchema schema;
     private JdbcTemplate db;
     private LocalObjectStorage storage;
     private ChannelMediaService media;
@@ -45,7 +45,7 @@ class ChannelMediaDatabaseTest {
 
     @BeforeEach
     void prepare() {
-        schema = new ChannelTestSchema(database, "channel_media_pending_object", "chat_message", "chat_session", "attachment",
+        schema = new IsolatedTestSchema(database, "channel_media_pending_object", "chat_message", "chat_session", "attachment",
                 "issue", "comment", "channel_installation", "channel_chat_session_binding");
         db = schema.db;
         storage = spy(new LocalObjectStorage(files, ""));

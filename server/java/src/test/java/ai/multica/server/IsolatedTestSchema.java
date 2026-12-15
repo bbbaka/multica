@@ -1,4 +1,4 @@
-package ai.multica.server.channels;
+package ai.multica.server;
 
 import java.util.Properties;
 import java.util.UUID;
@@ -10,14 +10,14 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** An isolated search path for workers that must scan queues across all workspaces. */
-public final class ChannelTestSchema implements AutoCloseable {
-    private final String name = "channel_" + UUID.randomUUID().toString().replace("-", "");
+public final class IsolatedTestSchema implements AutoCloseable {
+    private final String name = "worker_" + UUID.randomUUID().toString().replace("-", "");
     private final JdbcTemplate admin;
     public final JdbcTemplate db;
     public final JdbcClient client;
     public final TransactionTemplate transactions;
 
-    public ChannelTestSchema(JdbcConnectionDetails details, String... tables) {
+    public IsolatedTestSchema(JdbcConnectionDetails details, String... tables) {
         String url = details.getJdbcUrl();
         var source = new DriverManagerDataSource(url, details.getUsername(), details.getPassword());
         var props = new Properties();

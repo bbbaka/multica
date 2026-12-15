@@ -6,7 +6,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import ai.multica.server.channels.ChannelTestSchema;
+import ai.multica.server.IsolatedTestSchema;
 import ai.multica.server.channels.ChannelTextSender;
 import ai.multica.server.channels.ChannelTextSender.DeliveryException;
 import ai.multica.server.channels.ChannelTextSender.Kind;
@@ -47,7 +47,7 @@ class ChannelReplyDatabaseTest {
     @Autowired JdbcConnectionDetails database;
     @Autowired ObjectMapper json;
     @Autowired(required = false) RedisConnectionFactory factory;
-    private ChannelTestSchema schema;
+    private IsolatedTestSchema schema;
     private JdbcTemplate db;
     private ChannelReplyStore store;
     private final UUID workspace = UUID.randomUUID();
@@ -64,7 +64,7 @@ class ChannelReplyDatabaseTest {
 
     @BeforeEach
     void prepare() {
-        schema = new ChannelTestSchema(database, "workspace", "agent", "agent_task_queue", "task_message",
+        schema = new IsolatedTestSchema(database, "workspace", "agent", "agent_task_queue", "task_message",
                 "chat_session", "chat_message", "attachment", "channel_installation", "channel_chat_session_binding",
                 "channel_reply_delivery", "channel_task_delivery", "channel_outbound_message");
         db = schema.db;

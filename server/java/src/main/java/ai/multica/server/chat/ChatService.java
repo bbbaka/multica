@@ -1,6 +1,7 @@
 package ai.multica.server.chat;
 
 import ai.multica.server.UuidV7;
+import ai.multica.server.channels.SlackChatHistory;
 import ai.multica.server.chat.ChatAccessSupport.GatedSession;
 import ai.multica.server.chat.ChatAccessSupport.ResolvedActor;
 import ai.multica.server.chat.ChatAccessSupport.TurnTaskContext;
@@ -197,6 +198,7 @@ public class ChatService {
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
     private final ChatAccessSupport access;
+    private final SlackChatHistory slack;
     private final ChatWakeupService wakeupService;
     private final TaskQueueService taskQueueService;
     private final TaskWakeupBroadcaster wakeupBroadcaster;
@@ -212,6 +214,7 @@ public class ChatService {
             JdbcClient jdbc,
             TransactionTemplate transactions,
             ChatAccessSupport access,
+            SlackChatHistory slack,
             ChatWakeupService wakeupService,
             TaskQueueService taskQueueService,
             TaskWakeupBroadcaster wakeupBroadcaster,
@@ -221,6 +224,7 @@ public class ChatService {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.access = access;
+        this.slack = slack;
         this.wakeupService = wakeupService;
         this.taskQueueService = taskQueueService;
         this.wakeupBroadcaster = wakeupBroadcaster;
@@ -241,49 +245,29 @@ public class ChatService {
                 "chat history is only available from within an agent task",
                 "this task is not a chat task");
 
-        int limit = 30;
-        String rawLimit = request.getParameter("limit");
-        if (rawLimit != null && !rawLimit.isBlank()) {
-            try {
-                limit = Math.max(1, Math.min(50, Integer.parseInt(rawLimit.strip())));
-            } catch (NumberFormatException ignored) {
-                limit = 30;
-            }
-        }
+        String beforeRaw = request.getParameter("before");
+        int requested = historyLimit(request);
+        var remote = slack.read(ctx.workspaceId(), turn, false, null, beforeRaw, requested);
+        if (remote != null) return remote;
+        int limit = requested == 0 ? 30 : requested;
 
         OffsetDateTime beforeTs = null;
         UUID beforeId = null;
-        String beforeRaw = request.getParameter("before");
-        if (beforeRaw != null && !beforeRaw.isBlank()) {
+        if (beforeRaw != null && beforeRaw.contains("|")) {
             int pipe = beforeRaw.indexOf('|');
-            if (pipe <= 0 || pipe == beforeRaw.length() - 1) {
-                throw ChatApiException.of(400, "invalid cursor");
-            }
             try {
-                beforeTs = OffsetDateTime.parse(beforeRaw.substring(0, pipe));
-            } catch (DateTimeParseException e) {
-                throw ChatApiException.of(400, "invalid cursor");
-            }
-            beforeId = ReadContext.parseId(beforeRaw.substring(pipe + 1));
-            if (beforeId == null) {
-                throw ChatApiException.of(400, "invalid cursor");
+                UUID id = ReadContext.parseId(beforeRaw.substring(pipe + 1));
+                if (id != null) {
+                    beforeTs = OffsetDateTime.parse(beforeRaw.substring(0, pipe));
+                    beforeId = id;
+                }
+            } catch (DateTimeParseException ignored) {
+                // The transcript API treats malformed or stale cursors as the latest page.
             }
         }
 
         List<RawMessageRow> rows;
         if (turn.channelContextRevision() != null) {
-            Boolean genExists = jdbc.sql("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM channel_chat_context_generation
-                        WHERE chat_session_id = ? AND revision = ?
-                    )
-                    """)
-                    .params(turn.chatSessionId(), turn.channelContextRevision())
-                    .query(Boolean.class)
-                    .single();
-            if (!Boolean.TRUE.equals(genExists)) {
-                throw ChatApiException.of(404, "chat context generation not found");
-            }
             rows = jdbc.sql(LIST_MESSAGES_CHANNEL_CTX)
                     .param("chat_session_id", turn.chatSessionId())
                     .param("channel_context_revision", turn.channelContextRevision())
@@ -308,7 +292,7 @@ public class ChatService {
         boolean hasMore = filtered.size() > limit;
         List<RawMessageRow> page = new ArrayList<>(hasMore ? filtered.subList(0, limit) : filtered);
         String nextCursor = null;
-        if (hasMore && !page.isEmpty()) {
+        if (page.size() == limit) {
             RawMessageRow oldest = page.get(page.size() - 1);
             nextCursor = ChatModels.formatRfc3339Nano(oldest.createdAt().toInstant()) + "|" + oldest.id();
         }
@@ -318,18 +302,17 @@ public class ChatService {
         List<ChatChannelMessageView> messages = page.stream()
                 .map(m -> new ChatChannelMessageView(
                         m.id().toString(),
-                        "user".equals(m.role()) ? "User" : "Bot",
+                        "assistant".equals(m.role()) ? "Bot" : "User",
                         null,
-                        m.role(),
+                        "assistant".equals(m.role()) ? "assistant" : "user",
                         "wakeup".equals(m.messageKind()) ? "" : m.content(),
-                        ChatModels.formatRfc3339(m.createdAt()),
+                        ChatModels.formatRfc3339Nano(m.createdAt().toInstant()),
                         null,
                         0,
                         null))
                 .toList();
 
-        String note = messages.isEmpty() ? noHistoryNote(channelType) : null;
-        return new ChatChannelHistoryView(null, null, null, channelType, null, messages, nextCursor, note);
+        return new ChatChannelHistoryView(null, null, null, channelType, null, messages, nextCursor, null);
     }
 
     public ChatChannelHistoryView getChatThread(HttpServletRequest request, ReadContext ctx) {
@@ -338,11 +321,22 @@ public class ChatService {
                 ctx,
                 "chat history is only available from within an agent task",
                 "this task is not a chat task");
-        String channelType = resolveSessionChannelType(turn.chatSessionId());
-        String note = channelType.isEmpty()
+        var remote = slack.read(ctx.workspaceId(), turn, true, request.getParameter("id"),
+                request.getParameter("before"), historyLimit(request));
+        if (remote != null) return remote;
+        String channelType = slack.configured() ? resolveSessionChannelType(turn.chatSessionId()) : "";
+        String note = !slack.configured()
                 ? "No chat channel integration is configured on this server."
                 : noHistoryNote(channelType);
         return new ChatChannelHistoryView(null, null, null, channelType, null, List.of(), null, note);
+    }
+
+    private static int historyLimit(HttpServletRequest request) {
+        try {
+            return Math.clamp(Integer.parseInt(request.getParameter("limit")), 0, 50);
+        } catch (NumberFormatException missing) {
+            return 0;
+        }
     }
 
     // ── Routes 4 & 5: Pending Chat Tasks ────────────────────────────────────
@@ -1802,9 +1796,10 @@ public class ChatService {
 
     private static String noHistoryNote(String channelType) {
         if (channelType == null || channelType.isEmpty()) {
-            return "No messages in this conversation yet.";
+            return "This conversation is not connected to a chat channel, so there is no channel history to read.";
         }
-        return "No saved transcript messages for this " + channelType + " conversation yet.";
+        return "This conversation is on " + channelType + ", whose backlog this server cannot read. "
+                + "You can see the messages addressed to you in this session, but not the rest of the room.";
     }
 
     private static ChatSessionView toSingleSessionView(SessionRow s, ChannelBindingInfo binding) {

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+import ai.multica.server.IsolatedTestSchema;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.channels.ChannelCryptoSupport.SecretBox;
 import ai.multica.server.channels.GitHubSnapshotRefresh.Address;
@@ -69,6 +70,7 @@ class ChannelIntegrationTest {
     private static HttpServer provider;
     private static String base;
     private static volatile String socketUrl = "";
+    private static volatile boolean rateLimited;
     private static String pem;
     private static volatile String head = "test-head";
     private static volatile String statusReply;
@@ -102,6 +104,11 @@ class ChannelIntegrationTest {
                 Call call = new Call(exchange.getRequestMethod(), exchange.getRequestURI(), exchange.getRequestHeaders(),
                         new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 calls.add(call);
+                if (rateLimited && call.path().startsWith("/conversations.")) {
+                    exchange.getResponseHeaders().set("Retry-After", "1");
+                    exchange.sendResponseHeaders(429, -1);
+                    return;
+                }
                 if (call.path().equals("/media-redirect")) {
                     exchange.getResponseHeaders().set("Location", "/file/bot123456:dummy_telegram/documents/note.txt");
                     exchange.sendResponseHeaders(302, -1);
@@ -166,6 +173,21 @@ class ChannelIntegrationTest {
             case "/bots.info" -> "{\"ok\":true,\"bot\":{\"app_id\":\"A001\"}}";
             case "/apps.connections.open" -> "{\"ok\":true,\"url\":\"" + (socketUrl.isBlank() ? "wss://example.test/" : socketUrl) + "\"}";
             case "/chat.postMessage", "/chat.update" -> "{\"ok\":true,\"ts\":\"15.90\"}";
+            case "/conversations.history", "/conversations.replies" -> """
+                    {"ok":true,"has_more":true,"messages":[
+                      {"ts":"14.20","user":"U01","text":"reply"},
+                      {"ts":"13.20","user":"U01","text":"previous context"},
+                      {"ts":"12.20","user":"sender","text":"wrong route","metadata":{"event_type":"multica_channel_outbound",
+                        "event_payload":{"binding_id":"other"}}},
+                      {"ts":"11.20","user":"sender","attachments":[{"title":"Alert","fields":[{"title":"Env","value":"test"}]}],
+                        "reply_count":1,"latest_reply":"14.20"},
+                      {"ts":"10.20","user":"sender","text":"<@U01> /clear inspect"},
+                      {"ts":"9.20","user":"sender","text":"outside context"}
+                    ]}
+                    """;
+            case "/users.info" -> "{\"ok\":true,\"users\":[{\"id\":\"sender\",\"profile\":{\"display_name\":\"Example\"}}]}";
+            case "/conversations.info" -> "{\"ok\":true,\"channel\":{\"id\":\"C01\",\"name\":\"news\"}}";
+            case "/chat.getPermalink" -> "{\"ok\":true,\"permalink\":\"https://team.slack.com/archives/C01/p1020\"}";
             case "/v1.0/gateway/connections/open" -> "{\"endpoint\":\"" + socketUrl + "\",\"ticket\":\"local\"}";
             case "/v1.0/robot/oToMessages/batchSend" -> "{\"processQueryKey\":\"ding-reply\"}";
             case "/callback/ws/endpoint" -> "{\"code\":0,\"data\":{\"URL\":\"" + socketUrl + "?service_id=7\"}}";
@@ -272,6 +294,7 @@ class ChannelIntegrationTest {
     @BeforeEach
     void fixture() {
         calls.clear();
+        rateLimited = false;
         larkPolls.clear();
         socketUrl = "";
         wxReplies.clear();
@@ -1188,6 +1211,71 @@ class ChannelIntegrationTest {
     }
 
     @Test
+    void slackHistoryScopesLiveTaskTokensToTheFrozenChannelRouteAndInputGeneration() throws Exception {
+        enableRuntime();
+        var row = bot("slack", "{\"bot_token\":\"xoxb-dummy_bot\",\"app_token\":\"xapp-1-A001-dummy_app\"}");
+        var result = router.receive(row, new ChannelProvider.Inbound(
+                new ChannelProvider.Target("C01", "10.20", "10.20", "sender", true), "/clear inspect", true));
+        UUID task = router.flush(result.session(), 2);
+        assertThat(task).isNotNull();
+        jdbc.update("UPDATE agent_task_queue SET status='running' WHERE id=?", task);
+        jdbc.update("""
+                INSERT INTO chat_message(id,chat_session_id,role,content,task_id,channel_outbound_type,
+                  channel_outbound_installation_id,channel_outbound_chat_id,channel_outbound_message_ids)
+                VALUES (?,?,'assistant','reply',?,'slack',?,'C01',ARRAY['14.20'])
+                """, UUID.randomUUID(), result.session(), task, row.id());
+        String token = "mat_" + UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO task_token(token_hash,task_id,agent_id,workspace_id,user_id,expires_at)
+                VALUES (?,?,?,?,?,now()+interval '1 hour')
+                """, ChannelCryptoSupport.sha256Hex(token), task, agent, ws, owner);
+        mvc.perform(authorized(get("/api/chat/history").header("X-Workspace-ID", ws).header("X-Task-ID", task)
+                .header("X-Actor-Source", "task_token"))).andExpect(status().isForbidden());
+        assertThat(calls).isEmpty();
+        bearer = "Bearer " + token;
+        var history = ok(get("/api/chat/history").header("X-Workspace-ID", ws).param("channel", "C99"));
+        assertThat(history.path("channel_type").asText()).isEqualTo("slack");
+        assertThat(history.path("messages").size()).isEqualTo(3);
+        assertThat(history.at("/messages/0/text").asText()).isEqualTo("inspect");
+        assertThat(history.at("/messages/0/author").asText()).isEqualTo("Example");
+        assertThat(history.at("/messages/1/text").asText()).isEqualTo("Alert\nEnv test");
+        assertThat(history.at("/messages/1/thread_id").asText()).isEqualTo("11.20");
+        assertThat(history.at("/messages/2/role").asText()).isEqualTo("assistant");
+        assertThat(history.toString()).doesNotContain("wrong route", "outside context", "previous context");
+        var sent = calls.remove();
+        assertThat(sent.path()).isEqualTo("/conversations.history");
+        assertThat(sent.body()).contains("channel=C01", "oldest=10.20", "inclusive=true", "limit=20").doesNotContain("C99");
+        assertThat(sent.headers().getFirst("Authorization")).isEqualTo("Bearer xoxb-dummy_bot");
+        assertThat(calls.remove().path()).isEqualTo("/users.info");
+        var thread = ok(get("/api/chat/thread").header("X-Workspace-ID", ws).param("limit", "90"));
+        assertThat(thread.path("channel_name").asText()).isEqualTo("news");
+        assertThat(thread.path("thread_id").asText()).isEqualTo("10.20");
+        assertThat(thread.path("permalink").asText()).isEqualTo("https://team.slack.com/archives/C01/p1020");
+        assertThat(calls.remove().body()).contains("ts=10.20", "limit=50", "channel=C01");
+        calls.clear();
+        var stopped = ok(get("/api/chat/history").header("X-Workspace-ID", ws).param("before", "10.20"));
+        assertThat(stopped.path("messages").size()).isZero();
+        assertThat(calls).isEmpty();
+        rateLimited = true;
+        mvc.perform(authorized(get("/api/chat/history").header("X-Workspace-ID", ws))).andExpect(status().isBadGateway());
+        assertThat(calls.remove().path()).isEqualTo("/conversations.history");
+        jdbc.update("UPDATE channel_installation SET status='revoked' WHERE id=?", row.id());
+        var local = ok(get("/api/chat/history").header("X-Workspace-ID", ws).param("before", "stale"));
+        assertThat(local.path("messages").size()).isEqualTo(2);
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
+    void slackThreadSourcesRejectMismatchedChannelsAndUnknownQueryFields() {
+        String url = "https://team.slack.com/archives/C01/p1020";
+        assertThat(SlackChatHistory.safeLink("C01", url + "?cid=C01&thread_ts=10.20")).isNotNull();
+        for (String invalid : List.of(url.replace("C01", "C02"), url + "?other=1", url.replace("team.slack.com", "slack.com.example"),
+                url + "?cid=C01&cid=C01", url + "#unexpected", url.replace("https", "http"))) {
+            assertThat(SlackChatHistory.safeLink("C01", invalid)).isNull();
+        }
+    }
+
+    @Test
     void slackSlashIssueInAChannelEnqueuesOneAttributedQuickCreateAndNoChat() throws Exception {
         enableRuntime();
         var row = bot("slack", "{\"bot_token\":\"xoxb-dummy_bot\",\"app_token\":\"xapp-1-A001-dummy_app\"}");
@@ -1449,7 +1537,7 @@ class ChannelIntegrationTest {
     void telegramMediaRoundTripUsesTheWorkspaceLedgerAndMultipartUpload(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
             throws Exception {
         var row = telegramBot();
-        try (var schema = new ChannelTestSchema(database, "channel_media_pending_object", "chat_message", "chat_session",
+        try (var schema = new IsolatedTestSchema(database, "channel_media_pending_object", "chat_message", "chat_session",
                 "attachment", "issue", "comment", "channel_installation", "channel_chat_session_binding", "agent_task_queue")) {
             var media = new ai.multica.server.channels.media.ChannelMediaService(schema.client, schema.transactions,
                     new ai.multica.server.storage.LocalObjectStorage(dir, ""));
