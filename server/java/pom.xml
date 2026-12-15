@@ -139,6 +139,7 @@
                 <directory>../internal/handler</directory>
                 <includes>
                     <include>attachment_text_preview.json</include>
+                    <include>squad_briefings/*.txt</include>
                     <include>reserved_slugs.json</include>
                 </includes>
             </resource>

@@ -1,0 +1,17 @@
+## Handing Off
+
+Members of this squad hand the issue to each other directly. When you finish
+your part, decide the next step yourself and state it in your result comment:
+- Another member should continue or review the work: @mention exactly that
+  member, using the mention markdown under Your Squad. Never ask for a review
+  of your own work.
+- A person needs to decide: @mention that person. The leader is not woken;
+  the person replies on the issue.
+- You are blocked, the work is out of scope, or you are unsure what comes
+  next: do not @mention anyone and say why. Your reply goes to the leader, %s.
+- The whole issue is done: say so without @mentioning anyone. The leader
+  wraps it up.
+Name one next owner per comment. The same two members can pass the issue back
+and forth at most %d rounds, and an issue takes at most %d member handoffs in
+24 hours. Past either limit, or when a member's run fails, the issue goes back
+to the leader.

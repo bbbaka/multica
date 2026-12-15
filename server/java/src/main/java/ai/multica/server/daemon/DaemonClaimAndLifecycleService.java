@@ -318,7 +318,6 @@ public class DaemonClaimAndLifecycleService {
         boolean advertiseForceRecheck = (req.force_recheck_runtime_ids() != null && !req.force_recheck_runtime_ids().isEmpty())
                 || principal.hasCapability("force-recheck-v1");
         boolean advertisePollHints = principal.hasCapability("claim-poll-hints-v1");
-        boolean allowSkillRefs = principal.hasCapability("skill-bundle-refs-v1");
         boolean allowThreadConcurrency = principal.hasCapability("thread-concurrency-v1");
 
         List<RuntimeRow> authorizedRuntimes = resolveAuthorizedBatchRuntimes(principal, daemonId, req.runtime_ids());
@@ -389,7 +388,7 @@ public class DaemonClaimAndLifecycleService {
             RuntimeRow rt = runtimeMap.get(candidate.runtimeId());
             if (rt != null) {
                 ObjectNode delivered = finalizeAndDeliverClaim(
-                        candidate, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
+                        candidate, rt, principal);
                 if (delivered != null) {
                     tasksArr.add(delivered);
                 }
@@ -421,7 +420,7 @@ public class DaemonClaimAndLifecycleService {
                     continue;
                 }
                 ObjectNode delivered = finalizeAndDeliverClaim(
-                        claimed, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
+                        claimed, rt, principal);
                 if (delivered != null) {
                     tasksArr.add(delivered);
                 }
@@ -451,7 +450,6 @@ public class DaemonClaimAndLifecycleService {
 
     public ObjectNode claimTaskByRuntime(DaemonPrincipal principal, String rawRuntimeId) {
         RuntimeRow rt = access.requireDaemonRuntimeAccess(principal, rawRuntimeId);
-        boolean allowSkillRefs = principal.hasCapability("skill-bundle-refs-v1");
         boolean allowThreadConcurrency = principal.hasCapability("thread-concurrency-v1");
 
         promoteDueDeferredForRuntime(rt);
@@ -466,7 +464,7 @@ public class DaemonClaimAndLifecycleService {
                 .orElse(null);
         if (reclaimed != null) {
             ObjectNode delivered = finalizeAndDeliverClaim(
-                        reclaimed, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
+                        reclaimed, rt, principal);
             if (delivered != null) {
                 ObjectNode out = json.createObjectNode();
                 out.set("task", delivered);
@@ -488,7 +486,7 @@ public class DaemonClaimAndLifecycleService {
             TaskRecord claimed = claimSingleAgentTaskTx(cand.agentId(), rt.id(), allowThreadConcurrency);
             if (claimed != null) {
                 ObjectNode delivered = finalizeAndDeliverClaim(
-                        claimed, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
+                        claimed, rt, principal);
                 if (delivered != null) {
                     ObjectNode out = json.createObjectNode();
                     out.set("task", delivered);
@@ -578,9 +576,7 @@ public class DaemonClaimAndLifecycleService {
     private ObjectNode finalizeAndDeliverClaim(
             TaskRecord claimedTask,
             RuntimeRow rt,
-            boolean allowSkillRefs,
-            boolean allowThreadConcurrency,
-            boolean allowJoinedWakeups) {
+            DaemonPrincipal principal) {
         if (claimedTask.dispatchedAt() == null) {
             return null;
         }
@@ -589,7 +585,7 @@ public class DaemonClaimAndLifecycleService {
         try {
             initialDenial = wakeupDenial(claimedTask, rt.workspaceId());
             hydrated = initialDenial == null
-                    ? hydrator.hydrateForClaim(claimedTask, rt.workspaceId(), allowSkillRefs, allowThreadConcurrency)
+                    ? hydrator.hydrateForClaim(claimedTask, rt.workspaceId(), principal)
                     : null;
         } catch (RuntimeException e) {
             requeueFailedClaim(claimedTask);
@@ -713,7 +709,7 @@ public class DaemonClaimAndLifecycleService {
                             .query((rs, i) -> TaskRecord.fromResultSet(rs)).single();
                     return new DeliveryResult(false, true, null, null, cancelled);
                 }
-                if (allowJoinedWakeups && claimedTask.issueId() != null) {
+                if (principal.hasCapability("joined-wakeups-v1") && claimedTask.issueId() != null) {
                     JsonNode joined = issueWakeups.joinWaitingWakeups(claimedTask, lockedRt.workspaceId());
                     String notes = joinedWakeupNotes(joined != null ? joined : hydrator.context(claimedTask));
                     if (!notes.isEmpty()) hydrated.payload().put("wakeup_joined", notes);

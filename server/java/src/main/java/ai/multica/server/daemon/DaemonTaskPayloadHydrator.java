@@ -4,6 +4,7 @@ import ai.multica.server.account.AvatarUrls;
 import ai.multica.server.apps.AppOverlay;
 import ai.multica.server.channels.GitHubAndVcsService;
 import ai.multica.server.crypto.AgentSecretCodec;
+import ai.multica.server.daemon.DaemonAccessService.DaemonPrincipal;
 import ai.multica.server.daemon.DaemonModels.RuntimeProfileRow;
 import ai.multica.server.reads.IssueStatusReads;
 import ai.multica.server.reads.ReadContext;
@@ -73,6 +74,7 @@ public class DaemonTaskPayloadHydrator {
     private final AppOverlay apps;
     private final GitHubAndVcsService github;
     private final String wecomLocale;
+    private final SquadBriefing squads;
 
     public DaemonTaskPayloadHydrator(
             JdbcClient jdbc,
@@ -82,6 +84,7 @@ public class DaemonTaskPayloadHydrator {
             DaemonAccessService access,
             AppOverlay apps,
             GitHubAndVcsService github,
+            SquadBriefing squads,
             Environment env) {
         this.jdbc = jdbc;
         this.json = json;
@@ -90,6 +93,7 @@ public class DaemonTaskPayloadHydrator {
         this.access = access;
         this.apps = apps;
         this.github = github;
+        this.squads = squads;
         wecomLocale = "en".equalsIgnoreCase(env.getProperty("MULTICA_WECOM_DEFAULT_LOCALE", "").strip())
                 ? "en" : "zh-Hans";
     }
@@ -104,9 +108,11 @@ public class DaemonTaskPayloadHydrator {
         return hydrateInternal(task, workspaceId, false, false, false).payload();
     }
 
-    public HydratedClaim hydrateForClaim(TaskRecord task, UUID workspaceId, boolean allowSkillRefs, boolean allowThreadConcurrency) {
-        HydratedClaim claim = hydrateInternal(task, workspaceId, allowSkillRefs, allowThreadConcurrency, true);
+    public HydratedClaim hydrateForClaim(TaskRecord task, UUID workspaceId, DaemonPrincipal principal) {
+        HydratedClaim claim = hydrateInternal(task, workspaceId, principal.hasCapability("skill-bundle-refs-v1"),
+                principal.hasCapability("thread-concurrency-v1"), true);
         ObjectNode out = claim.payload();
+        squads.apply(out, task, workspaceId, context(task), principal.hasCapability("cli-comment-steer-v1"));
         if (task.dispatchedAt() != null) out.put("start_claim_supported", true);
         out.put("leader_role_resolved", true);
         out.put("docs_enabled", true);
@@ -316,12 +322,6 @@ public class DaemonTaskPayloadHydrator {
             // A captured thread survives deletion of its source issue. Do not recreate the stale parent link.
             if (identifier != null || source.isEmpty()) out.put("parent_issue_id", parentId.toString());
             if (identifier != null) out.put("parent_issue_identifier", identifier);
-        }
-        UUID squadId = ReadContext.parseId(context.path("squad_id").textValue());
-        if (squadId != null) {
-            jdbc.sql("SELECT name FROM squad WHERE id=? AND workspace_id=? AND leader_id=?")
-                    .params(squadId, workspace, task.agentId()).query(String.class).optional()
-                    .ifPresent(name -> out.put("squad_id", squadId.toString()).put("squad_name", name));
         }
         if (source.isEmpty()) return null;
         UUID capture = ReadContext.parseId(source);
