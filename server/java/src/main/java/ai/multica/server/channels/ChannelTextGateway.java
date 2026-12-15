@@ -50,7 +50,11 @@ final class ChannelTextGateway implements ChannelTextSender {
     @Override
     public String send(UUID taskId, String body, String placeholderId) throws DeliveryException, InterruptedException {
         Route route = route(taskId);
-        return provider(route).send(route.installation(), route.target(), body, placeholderId == null ? "" : placeholderId);
+        var sender = provider(route);
+        if (sender instanceof WecomProvider wecom && (placeholderId == null || placeholderId.isEmpty())) {
+            return wecom.sendTask(route.installation(), route.target(), taskId, body);
+        }
+        return sender.send(route.installation(), route.target(), body, placeholderId == null ? "" : placeholderId);
     }
 
     @Override

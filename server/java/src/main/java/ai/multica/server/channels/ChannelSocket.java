@@ -131,9 +131,12 @@ final class ChannelSocket implements WebSocket.Listener, AutoCloseable {
     }
 
     String wecom(String command, Object body) throws DeliveryException, InterruptedException {
-        String id = UUID.randomUUID().toString();
+        return wecom(UUID.randomUUID().toString(), command, body);
+    }
+
+    String wecom(String id, String command, Object body) throws DeliveryException, InterruptedException {
         var response = new CompletableFuture<JsonNode>();
-        pending.put(id, response);
+        if (pending.putIfAbsent(id, response) != null) throw new DeliveryException(Kind.RETRY);
         try {
             write(Map.of("cmd", command, "headers", Map.of("req_id", id), "body", body));
             JsonNode ack = response.get(10, TimeUnit.SECONDS);
@@ -146,7 +149,7 @@ final class ChannelSocket implements WebSocket.Listener, AutoCloseable {
         } catch (ExecutionException | TimeoutException failure) {
             throw new DeliveryException(Kind.UNKNOWN);
         } finally {
-            pending.remove(id);
+            pending.remove(id, response);
         }
     }
 

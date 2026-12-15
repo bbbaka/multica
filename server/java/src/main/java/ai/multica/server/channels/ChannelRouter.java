@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -36,6 +37,18 @@ final class ChannelRouter {
     private static final Logger LOG = LoggerFactory.getLogger(ChannelRouter.class);
     private static final SqlcQueries CHANNEL = SqlcQueries.load("channel.sql");
     private static final SqlcQueries CHAT = SqlcQueries.load("chat.sql");
+    // Match the ownership boundary of LinkUnownedChannelChatMessagesToTask. A reply from an older
+    // running input batch may arrive late, but a newer direct-chat turn fences older orphaned input.
+    private static final String PENDING = """
+            m.role='user' AND m.channel_ingested AND m.task_id IS NULL AND m.message_kind<>'channel_command'
+            AND NOT EXISTS (
+                SELECT 1 FROM chat_message prior
+                LEFT JOIN agent_task_queue turn ON turn.id=prior.task_id
+                LEFT JOIN agent_task_queue batch ON batch.id=COALESCE(turn.chat_input_task_id,turn.id)
+                WHERE prior.chat_session_id=m.chat_session_id AND prior.role<>'user'
+                  AND (prior.created_at,prior.id)>(m.created_at,m.id)
+                  AND (batch.id IS NULL OR batch.created_at>m.created_at))
+            """;
     private static final Pattern CONTROL = Pattern.compile("^/(new|clear|issue|help)(?=\\s|$)");
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
@@ -48,6 +61,8 @@ final class ChannelRouter {
     private final ApplicationEventPublisher events;
     private final ChannelMediaPipeline media;
     private final ChannelActivity activity;
+    private record Batch(UUID session, long revision) {}
+    private volatile Batch cursor;
 
     ChannelRouter(JdbcClient jdbc, TransactionTemplate tx, AccountPolicy accounts, ChatAccessSupport access,
             ChannelIssueService issues, TaskQueueService tasks, Environment env, ObjectProvider<ChannelSupervisor> supervisor,
@@ -263,33 +278,42 @@ final class ChannelRouter {
     @Bean
     ReplicaJob channelChatRun() {
         return new ReplicaJob("channel_chat_run", Duration.ofSeconds(1), Duration.ofSeconds(1),
-                Duration.ofSeconds(30), () -> {
-            var ids = supervisor.getObject().ownedIds();
-            if (ids.isEmpty()) return;
-            record Batch(UUID session, long revision) {}
-            // Unsealed user messages survive process restarts. Three seconds of silence forms one input batch.
-            var due = jdbc.sql("""
-                    SELECT m.chat_session_id,m.channel_context_revision
-                    FROM chat_message m JOIN channel_chat_session_binding b ON b.chat_session_id=m.chat_session_id
-                    JOIN chat_session c ON c.id=m.chat_session_id AND c.status='active'
-                    WHERE b.installation_id IN (:ids) AND m.role='user' AND m.channel_ingested
-                      AND m.task_id IS NULL AND m.message_kind<>'channel_command' AND m.channel_context_revision IS NOT NULL
-                    GROUP BY m.chat_session_id,m.channel_context_revision
-                    HAVING max(m.created_at) <= now()-interval '3 seconds'
-                    ORDER BY max(m.created_at) LIMIT 128
-                    """).param("ids", ids).query((rs, i) -> new Batch(rs.getObject(1, UUID.class), rs.getLong(2))).list();
-            for (var batch : due) {
-                if (Thread.interrupted()) throw new InterruptedException();
-                try {
-                    flush(batch.session(), batch.revision());
-                } catch (RuntimeException failure) {
-                    LOG.warn("Channel chat dispatch deferred ({})", failure.getClass().getSimpleName());
-                }
+                Duration.ofSeconds(30), () -> dispatchDue(supervisor.getObject().ownedIds()));
+    }
+
+    void dispatchDue(Set<UUID> ids) throws InterruptedException {
+        if (ids.isEmpty()) return;
+        Batch after = cursor;
+        // Page beyond denied or unavailable turns so they cannot starve later sessions on this replica.
+        var due = jdbc.sql("""
+                SELECT m.chat_session_id,COALESCE(m.channel_context_revision,1)
+                FROM chat_message m JOIN channel_chat_session_binding b ON b.chat_session_id=m.chat_session_id
+                JOIN chat_session c ON c.id=m.chat_session_id AND c.status='active'
+                WHERE b.installation_id IN (:ids) AND %s
+                  AND (:after::uuid IS NULL OR (m.chat_session_id,COALESCE(m.channel_context_revision,1))>(:after,:revision))
+                GROUP BY m.chat_session_id,COALESCE(m.channel_context_revision,1)
+                HAVING max(m.created_at) <= now()-interval '3 seconds'
+                ORDER BY 1,2 LIMIT 128
+                """.formatted(PENDING)).param("ids", ids).param("after", after == null ? null : after.session(), Types.OTHER)
+                .param("revision", after == null ? 0L : after.revision())
+                .query((rs, i) -> new Batch(rs.getObject(1, UUID.class), rs.getLong(2))).list();
+        for (var batch : due) {
+            if (Thread.interrupted()) throw new InterruptedException();
+            cursor = batch;
+            try {
+                flush(batch.session(), batch.revision(), true);
+            } catch (RuntimeException failure) {
+                LOG.warn("Channel chat dispatch deferred ({})", failure.getClass().getSimpleName());
             }
-        });
+        }
+        if (due.size() < 128) cursor = null;
     }
 
     UUID flush(UUID session, long revision) {
+        return flush(session, revision, false);
+    }
+
+    private UUID flush(UUID session, long revision, boolean debounce) {
         return tx.execute(status -> {
             record Chat(UUID workspace, UUID agent) {}
             var chat = jdbc.sql(CHAT.statement("LockChatSessionForEnqueue", "session")).param("session", session)
@@ -313,9 +337,9 @@ final class ChannelRouter {
                     .optional().orElse(null);
             if (generation == null || generation.sender() == null) return null;
             boolean pending = jdbc.sql("""
-                    SELECT EXISTS (SELECT 1 FROM chat_message WHERE chat_session_id=? AND channel_context_revision=?
-                    AND role='user' AND channel_ingested AND task_id IS NULL AND message_kind<>'channel_command')
-                    """).params(session, revision).query(Boolean.class).single();
+                    SELECT count(*)>0 AND (NOT ? OR max(m.created_at)<=now()-interval '3 seconds')
+                    FROM chat_message m WHERE m.chat_session_id=? AND COALESCE(m.channel_context_revision,1)=? AND %s
+                    """.formatted(PENDING)).params(debounce, session, revision).query(Boolean.class).single();
             if (!pending) return null;
             UUID sender = generation.sender();
             String email = jdbc.sql("""
@@ -337,8 +361,12 @@ final class ChannelRouter {
             jdbc.sql(CHANNEL.statement("CreateChannelTaskDeliveryFromSession")).param("chat_session_id", session)
                     .param("task_id", task.id()).param("context_revision", revision).query((rs, i) -> true).single();
             jdbc.sql(CHAT.statement("SetChatTaskInputOwnerSelf", "id")).param("id", task.id()).query((rs, i) -> true).single();
-            jdbc.sql(CHAT.statement("LinkUnownedChannelChatMessagesToTask"))
+            int linked = jdbc.sql(CHAT.statement("LinkUnownedChannelChatMessagesToTask"))
                     .param("chat_session_id", session).param("task_id", task.id()).update();
+            if (linked == 0) {
+                status.setRollbackOnly();
+                return null;
+            }
             jdbc.sql(CHAT.statement("DeferChatTaskForSealedPendingMedia")).param("task_id", task.id())
                     .query((rs, i) -> true).optional();
             if (generation.fresh()) {

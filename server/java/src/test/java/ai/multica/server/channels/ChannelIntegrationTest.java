@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.AfterAll;
@@ -1161,6 +1162,63 @@ class ChannelIntegrationTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> outbound.send(task, "after disconnect", ""))
                 .isInstanceOfSatisfying(ChannelTextSender.DeliveryException.class,
                         error -> assertThat(error.kind()).isEqualTo(ChannelTextSender.Kind.NOT_OWNER));
+    }
+
+    @Test
+    void dispatchRecoverySkipsAnsweredInputsAndDebouncesUnownedMessages() throws Exception {
+        enableRuntime();
+        var row = telegramBot();
+        bind(row.id(), owner, "800");
+        telegram.dispatch(row, telegramPrivate(1, "old"));
+        UUID session = jdbc.queryForObject("SELECT chat_session_id FROM channel_chat_session_binding WHERE installation_id=?",
+                UUID.class, row.id());
+        jdbc.update("UPDATE chat_message SET created_at=now()-interval '2 minutes' WHERE chat_session_id=?", session);
+        jdbc.update("""
+                INSERT INTO chat_message(id,chat_session_id,role,content,created_at)
+                VALUES (?,?,'assistant','completed',now()-interval '1 minute')
+                """, UUID.randomUUID(), session);
+        router.dispatchDue(Set.of(row.id()));
+        assertThat(router.flush(session, 1)).isNull();
+        telegram.dispatch(row, telegramPrivate(2, "current"));
+        router.dispatchDue(Set.of(row.id()));
+        String count = "SELECT count(*) FROM agent_task_queue WHERE chat_session_id=?";
+        assertThat(jdbc.queryForObject(count, Integer.class, session)).isZero();
+        jdbc.update("""
+                UPDATE chat_message SET created_at=now()-interval '10 seconds',channel_context_revision=NULL
+                WHERE chat_session_id=? AND content='current'
+                """, session);
+        router.dispatchDue(Set.of(row.id()));
+        router.dispatchDue(Set.of(row.id()));
+        assertThat(jdbc.queryForObject(count, Integer.class, session)).isOne();
+        assertThat(jdbc.queryForList("SELECT content FROM chat_message WHERE chat_session_id=? AND task_id IS NOT NULL",
+                String.class, session)).containsExactly("current");
+    }
+
+    @Test
+    void dispatchRecoveryPagesBeyondUnavailableGenerations() throws Exception {
+        enableRuntime();
+        var row = telegramBot();
+        bind(row.id(), owner, "800");
+        telegram.dispatch(row, telegramPrivate(1, "available"));
+        UUID session = jdbc.queryForObject("SELECT chat_session_id FROM channel_chat_session_binding WHERE installation_id=?",
+                UUID.class, row.id());
+        jdbc.update("UPDATE channel_chat_session_binding SET context_revision=129 WHERE chat_session_id=?", session);
+        jdbc.update("UPDATE channel_chat_context_generation SET revision=129 WHERE chat_session_id=?", session);
+        jdbc.update("""
+                UPDATE chat_message SET channel_context_revision=129,created_at=now()-interval '10 seconds'
+                WHERE chat_session_id=?
+                """, session);
+        jdbc.update("""
+                INSERT INTO chat_message(id,chat_session_id,role,content,channel_context_revision,channel_ingested,created_at)
+                SELECT gen_random_uuid(),?,'user','unavailable',n,true,now()-interval '10 seconds'
+                FROM generate_series(1,128) n
+                """, session);
+        router.dispatchDue(Set.of(row.id()));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_task_queue WHERE chat_session_id=?", Integer.class, session))
+                .isZero();
+        router.dispatchDue(Set.of(row.id()));
+        assertThat(jdbc.queryForList("SELECT content FROM chat_message WHERE chat_session_id=? AND task_id IS NOT NULL",
+                String.class, session)).containsExactly("available");
     }
 
     @Test

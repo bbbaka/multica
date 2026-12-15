@@ -3,6 +3,7 @@ package ai.multica.server.channels;
 import ai.multica.server.channels.ChannelTextSender.DeliveryException;
 import ai.multica.server.channels.ChannelTextSender.Kind;
 import ai.multica.server.storage.MimeSniffer;
+import ai.multica.server.workers.ReplicaJob;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
@@ -19,20 +20,24 @@ import java.util.function.BooleanSupplier;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import org.springframework.context.annotation.Bean;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 @Component
 final class WecomProvider implements ChannelProvider {
     private final ChannelRouter router;
     private final ProviderHttp http;
+    private final JdbcClient jdbc;
     private final SignedMediaDownload downloader;
     private final Map<UUID, Link> links = new ConcurrentHashMap<>();
 
-    private record Link(String app, ChannelSocket socket, BooleanSupplier owner) {}
+    private record Link(String app, ChannelSocket socket, BooleanSupplier owner, WecomStreams streams) {}
 
-    WecomProvider(ChannelRouter router, ProviderHttp http) {
+    WecomProvider(ChannelRouter router, ProviderHttp http, JdbcClient jdbc) {
         this.router = router;
         this.http = http;
+        this.jdbc = jdbc;
         downloader = new SignedMediaDownload(false, http.env.getProperty("MULTICA_WECOM_MEDIA_ALLOW_CIDRS", ""));
     }
 
@@ -52,7 +57,7 @@ final class WecomProvider implements ChannelProvider {
         String endpoint = ChannelCryptoSupport.propOrDefault(http.env, "MULTICA_WECOM_WS_URL", "wss://openws.work.weixin.qq.com");
         try (ChannelSocket socket = new ChannelSocket(endpoint)) {
             socket.wecom("aibot_subscribe", Map.of("bot_id", row.app(), "secret", http.open(row, "secret_encrypted")));
-            Link link = new Link(row.app(), socket, owner);
+            Link link = new Link(row.app(), socket, owner, new WecomStreams(jdbc, row.id(), socket, owner));
             links.put(row.id(), link);
             try {
                 Instant heartbeat = Instant.now().plusSeconds(30);
@@ -67,7 +72,7 @@ final class WecomProvider implements ChannelProvider {
                     var frame = ChannelCryptoSupport.JSON.readTree(bytes);
                     JsonNode body = frame.path("body");
                     switch (frame.path("cmd").asText("")) {
-                        case "aibot_msg_callback" -> dispatch(row, body);
+                        case "aibot_msg_callback" -> dispatch(row, body, frame.at("/headers/req_id").asText(""), link);
                         case "ping" -> socket.write(Map.of("cmd", "pong", "headers", frame.path("headers")));
                         case "aibot_event_callback" -> {
                             if ("disconnected_event".equals(body.at("/event/eventtype").asText())) return;
@@ -80,7 +85,8 @@ final class WecomProvider implements ChannelProvider {
         }
     }
 
-    void dispatch(Installation row, JsonNode body) throws DeliveryException, InterruptedException {
+    private void dispatch(Installation row, JsonNode body, String request, Link link)
+            throws DeliveryException, InterruptedException {
         if (!row.app().equals(body.path("aibotid").asText())) return;
         String sender = body.at("/from/userid").asText("");
         boolean group = "group".equals(body.path("chattype").asText(""));
@@ -124,6 +130,23 @@ final class WecomProvider implements ChannelProvider {
         var target = new Target(chat, "", id, sender, group);
         var outcome = router.receive(row, new Inbound(target, full, control, true, attachments));
         if (!outcome.reply().isBlank()) send(row, target, outcome.reply(), "");
+        else if (!request.isBlank() && outcome.message() != null && outcome.issue() == null) {
+            link.streams().open(request, chat, outcome.session(), outcome.message());
+        }
+    }
+
+    String sendTask(Installation row, Target target, UUID task, String body) throws DeliveryException, InterruptedException {
+        var link = links.get(row.id());
+        if (link == null || !link.app().equals(row.app()) || !link.owner().getAsBoolean()) throw new DeliveryException(Kind.NOT_OWNER);
+        String message = link.streams().finish(task, target.chat(), body);
+        return message == null ? send(row, target, body, "") : message;
+    }
+
+    @Bean
+    ReplicaJob wecomStreamCleanup() {
+        return new ReplicaJob("wecom-stream-cleanup", Duration.ofSeconds(5), Duration.ofSeconds(5), Duration.ofSeconds(20), () -> {
+            for (var link : links.values()) if (link.owner().getAsBoolean()) link.streams().sweep();
+        });
     }
 
     private static String stripMention(String text, String bot) {
