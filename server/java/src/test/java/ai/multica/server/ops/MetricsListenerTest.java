@@ -10,23 +10,41 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"METRICS_ADDR=127.0.0.1:0", "REDIS_URL=", "DATABASE_REPLICA_URL=", "JWT_SECRET=local-metrics", "MULTICA_CLOUD_URL="})
+        properties = {"DATABASE_URL=${MULTICA_TEST_DATABASE_URL:}", "METRICS_ADDR=127.0.0.1:0", "REDIS_URL=", "DATABASE_REPLICA_URL=", "JWT_SECRET=local-metrics", "MULTICA_CLOUD_URL="})
 class MetricsListenerTest {
     @LocalServerPort int port;
     @Autowired @Qualifier("metricsListener") IsolatedServer metrics;
     @Autowired RealtimeMetrics realtime;
     @Autowired DatabaseReads reads;
+    @Autowired ApplicationEventPublisher events;
 
     private HttpResponse<String> get(HttpClient client, int target, String path, String accept) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + target + path))
                 .header("Accept", accept).header("X-Client-Platform", "web").GET().build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "MULTICA_TEST_DATABASE_URL", matches = ".+")
+    void businessEventCountsOnlyCommittedChanges(@Autowired TransactionTemplate transactions) throws Exception {
+        transactions.executeWithoutResult(status -> {
+            BusinessEvent.TEAM_INVITE_SENT.record(events);
+            status.setRollbackOnly();
+        });
+        transactions.executeWithoutResult(status -> BusinessEvent.TEAM_INVITE_SENT.record(events));
+        try (var client = HttpClient.newHttpClient()) {
+            var result = get(client, metrics.address().getPort(), "/metrics", "text/plain");
+            assertThat(result.body()).containsPattern("(?m)^multica_team_invite_sent_total 1(\\.0)?$");
+        }
     }
 
     @Test
@@ -39,6 +57,10 @@ class MetricsListenerTest {
             get(client, port, "/api/issues/custom-private-value", "*/*");
             get(client, port, "/healthz", "*/*");
             reads.read(DatabaseReads.Business.ISSUE_LIST, ignored -> 1);
+            BusinessEvent.SIGNUP.record(events, "{\"referrer\":\"https://x.com/custom-private-value\"}");
+            BusinessEvent.ISSUE_CREATED.record(events, "manual", "custom-private-value");
+            BusinessEvent.SQUAD_CREATED.record(events);
+            BusinessEvent.RUNTIME_READY.observe(events, 1.5, "local", "custom-private-value");
             realtime.recordConnect();
             realtime.recordDaemonConnect();
             try {
@@ -53,6 +75,13 @@ class MetricsListenerTest {
                         "business=\"issue_list\"", "reason=\"replica_disabled\"", "jvm_memory").doesNotContain("custom-private-value", "/healthz");
                 var open = get(client, scrape, "/metrics", "application/openmetrics-text");
                 assertThat(open.headers().firstValue("Content-Type").orElse("")).startsWith("application/openmetrics-text");
+                for (String body : java.util.List.of(result.body(), open.body())) {
+                    assertThat(body).contains("multica_signup_total{signup_source=\"twitter\"}",
+                            "multica_squad_created_total 1", "multica_issue_created_total{",
+                            "source=\"manual\"", "platform=\"unknown\"", "multica_runtime_ready_seconds_bucket{",
+                            "provider=\"other\"", "multica_runtime_ready_seconds_count{")
+                            .doesNotContain("_created_events", "custom-private-value");
+                }
                 assertThat(open.body().stripTrailing()).endsWith("# EOF");
             } finally {
                 realtime.recordDisconnect();

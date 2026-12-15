@@ -1,6 +1,7 @@
 package ai.multica.server.ops;
 
 import ai.multica.server.DatabaseReads;
+import ai.multica.server.account.AccountEvent;
 import ai.multica.server.channels.media.ChannelMediaReconciler;
 import ai.multica.server.ws.RealtimeMetrics;
 import com.sun.net.httpserver.HttpExchange;
@@ -24,9 +25,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.ToIntFunction;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -34,6 +37,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.servlet.HandlerMapping;
 
@@ -41,8 +45,15 @@ import org.springframework.web.servlet.HandlerMapping;
 @ConditionalOnProperty(name = "METRICS_ADDR")
 class MetricsListener {
     private static final Logger LOG = LoggerFactory.getLogger(MetricsListener.class);
+    // The Java client reserves the "_created" family suffix for creation timestamps.
+    // Restore Go's public names on family headers and samples only, never inside label values.
+    private static final Pattern CREATED = Pattern.compile(
+            "(?m)^((?:# (?:HELP|TYPE|UNIT) )?multica_[a-z_]+_created)_events(?=_total[ {]|[ {])");
     private final PrometheusRegistry registry = new PrometheusRegistry();
     private final InetSocketAddress address;
+    private final EnumMap<BusinessEvent, Counter> business = new EnumMap<>(BusinessEvent.class);
+    private Histogram runtimeReady;
+    private Histogram cloudRequests;
 
     MetricsListener(@Value("${METRICS_ADDR:}") String address, @Value("${VERSION:dev}") String version,
             @Value("${COMMIT:unknown}") String commit, DatabaseReads reads, RealtimeMetrics realtime,
@@ -53,6 +64,17 @@ class MetricsListener {
             LOG.warn("Metrics listener is reachable beyond loopback. Restrict it to the monitoring network.");
         }
         JvmMetrics.builder().register(registry);
+        for (var event : BusinessEvent.values()) {
+            business.put(event, Counter.builder().name(event.metricName().replace("_created_total", "_created_events_total")).labelNames(event.keys())
+                    .help("Server " + event.name().toLowerCase(Locale.ROOT).replace('_', ' ') + " events.")
+                    .register(registry));
+        }
+        runtimeReady = Histogram.builder().name("multica_runtime_ready_seconds")
+                .help("Time to runtime readiness.").labelNames(BusinessEvent.RUNTIME_READY.keys())
+                .classicUpperBounds(1, 2.5, 5, 10, 30, 60, 120, 300, 600).register(registry);
+        cloudRequests = Histogram.builder().name("multica_cloudruntime_request_duration_seconds")
+                .help("Cloud runtime request duration.").labelNames("op")
+                .classicUpperBounds(.05, .1, .25, .5, 1, 2.5, 5, 10, 20, 30).register(registry);
         Info.builder().name("multica_build").help("Build information for the Multica server binary.")
                 .labelNames("version", "commit").register(registry)
                 .setLabelValues(version.isBlank() ? "dev" : version, commit.isBlank() ? "unknown" : commit);
@@ -83,6 +105,32 @@ class MetricsListener {
         for (String key : Set.of("connects_total", "disconnects_total", "slow_evictions_total")) {
             CounterWithCallback.builder().name("multica_daemonws_" + key).help("Daemon WebSocket " + key + ".")
                     .callback(callback -> callback.call(realtime.daemonSnapshot().get(key))).register(registry);
+        }
+    }
+
+    @TransactionalEventListener(fallbackExecution = true)
+    void accountEvent(AccountEvent event) {
+        if (address == null) return;
+        switch (event.name()) {
+            case "onboarding_started" -> business.get(BusinessEvent.ONBOARDING_STARTED)
+                    .labelValues(BusinessLabel.PLATFORM.normalize((String) event.properties().get("platform"))).inc();
+            case "onboarding_questionnaire_submitted" -> business.get(BusinessEvent.ONBOARDING_QUESTIONNAIRE_SUBMITTED).inc();
+            case "onboarding_source_submitted" -> business.get(BusinessEvent.ONBOARDING_SOURCE_SUBMITTED).inc();
+            case "onboarding_completed" -> business.get(BusinessEvent.ONBOARDING_COMPLETED)
+                    .labelValues(BusinessLabel.PATH.normalize((String) event.properties().get("completion_path"))).inc();
+            case "cloud_waitlist_joined" -> business.get(BusinessEvent.CLOUD_WAITLIST_JOINED).inc();
+        }
+    }
+
+    @TransactionalEventListener(fallbackExecution = true)
+    void record(BusinessEvent.Sample sample) {
+        if (address == null) return;
+        business.get(sample.event()).labelValues(sample.labels()).inc();
+        if (sample.event() == BusinessEvent.RUNTIME_READY && sample.seconds() > 0) {
+            runtimeReady.labelValues(sample.labels()).observe(sample.seconds());
+        }
+        if (sample.event() == BusinessEvent.CLOUDRUNTIME_REQUEST && sample.seconds() >= 0) {
+            cloudRequests.labelValues(sample.labels()[0]).observe(sample.seconds());
         }
     }
 
@@ -117,7 +165,8 @@ class MetricsListener {
         else new PrometheusTextFormatWriter(false).write(buffer, registry.scrape());
         String type = open ? "application/openmetrics-text; version=1.0.0; charset=utf-8"
                 : "text/plain; version=0.0.4; charset=utf-8";
-        IsolatedServer.send(exchange, 200, type, buffer.toByteArray());
+        String rendered = CREATED.matcher(buffer.toString(StandardCharsets.UTF_8)).replaceAll("$1");
+        IsolatedServer.send(exchange, 200, type, rendered.getBytes(StandardCharsets.UTF_8));
     }
 
     @Bean

@@ -23,6 +23,7 @@ import ai.multica.server.cloud.PaidFeatureCheck;
 import ai.multica.server.crypto.AgentArgsMasker;
 import ai.multica.server.crypto.AgentSecretCodec;
 import ai.multica.server.crypto.DataKeyException;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceAccess;
@@ -519,6 +520,7 @@ class AgentMutationController {
 
             support.reconcileStatusIfRuntimeOnline(created.agentId(), created.runtimeStatus());
             ProjectedPair projected = support.projectAgent(ctx, actor, created.agentId(), true, true);
+            BusinessEvent.AGENT_CREATED.record(events, runtime.runtimeMode(), "manual");
             support.publishAgentEvent("agent:created", ctx, actor, projected.broadcast());
             if ("workspace".equals(permission.legacyVisibility())) {
                 WorkspaceEvent.publish(

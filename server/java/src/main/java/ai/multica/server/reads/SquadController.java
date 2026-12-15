@@ -4,6 +4,7 @@ import ai.multica.server.RequestJson;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.auth.TaskPermission;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.SquadMutations.Add;
 import ai.multica.server.reads.SquadMutations.Create;
 import ai.multica.server.reads.SquadMutations.Edit;
@@ -120,6 +121,7 @@ class SquadController {
             var input = Objects.requireNonNullElse(RequestJson.read(request, Create.class),
                     new Create(null, null, null, null));
             var result = mutations.create(ctx, task, input);
+            BusinessEvent.SQUAD_CREATED.record(events);
             WorkspaceEvent.publish(events, ctx, "squad:created", Map.of("squad", result), null);
             return ResponseEntity.status(201).body(result);
         });

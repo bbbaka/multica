@@ -6,6 +6,7 @@ import static ai.multica.server.publicapi.PublicRateLimiter.Route.STAR_SPIN;
 import static ai.multica.server.RequestJson.read;
 
 import ai.multica.server.auth.NoSessionRequired;
+import ai.multica.server.ops.BusinessEvent;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.util.Map;
@@ -118,6 +119,7 @@ class PublicApi {
                 return error(429, "too many recent inquiries from this email");
             }
             var inquiry = queries.createInquiry(form, ClientIp.submitterIp(request), request.getHeader("User-Agent"));
+            BusinessEvent.CONTACT_SALES_SUBMITTED.record(events, form.source());
             events.publishEvent(form.submitted(inquiry.id()));
             return ResponseEntity.status(201).body(inquiry);
         } catch (DataAccessException e) {

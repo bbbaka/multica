@@ -1,6 +1,7 @@
 package ai.multica.server.auth;
 
 import ai.multica.server.account.Accounts;
+import ai.multica.server.ops.BusinessEvent;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.UUID;
@@ -99,6 +100,7 @@ class LoginAccounts {
         if (user == null) {
             user = jdbc.sql("INSERT INTO \"user\" (name, email) VALUES (?, ?) RETURNING *")
                     .params(initial, email).query(accounts::map).single();
+            BusinessEvent.SIGNUP.record(events, source);
             events.publishEvent(new Signup(user.id(), source, profile == null ? "email" : "google"));
         }
         if (profile == null) {
