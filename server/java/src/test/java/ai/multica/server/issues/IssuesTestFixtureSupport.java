@@ -108,7 +108,7 @@ abstract class IssuesTestFixtureSupport {
                 workspaceId,
                 "daemon-" + runtimeId,
                 ownerUserId,
-                toJson(Map.of("capabilities", caps)));
+                toJson(Map.of("capabilities", caps, "cli_version", "0.4.3")));
         return runtimeId;
     }
 

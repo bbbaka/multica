@@ -414,6 +414,15 @@ func TestJavaBackendParity(t *testing.T) {
 	t.Run("trigger-notices", func(t *testing.T) {
 		compareJavaTriggerNotices(t, original, direct)
 	})
+	t.Run("source-capture", func(t *testing.T) {
+		compareSourceCapture(t, original, direct)
+	})
+	t.Run("quick-create", func(t *testing.T) {
+		compareQuickCreate(t, original, direct)
+	})
+	t.Run("runtime-admission", func(t *testing.T) {
+		compareRuntimeAdmission(t, original, direct)
+	})
 	t.Run("membership", func(t *testing.T) {
 		compareJavaMembership(t, original, direct)
 	})

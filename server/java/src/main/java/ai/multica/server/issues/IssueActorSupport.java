@@ -4,8 +4,8 @@ import ai.multica.server.UuidV7;
 import ai.multica.server.auth.Authentication;
 import ai.multica.server.auth.TaskActor;
 import ai.multica.server.events.DomainEventListeners;
-import ai.multica.server.events.MentionParser;
 import ai.multica.server.events.MentionParser.Mention;
+import ai.multica.server.events.MentionParser;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -333,78 +333,6 @@ class IssueActorSupport {
                 .optional()
                 .orElse(null);
         return leaderId != null && canInvokeAgent(request, ctx, leaderId);
-    }
-
-    record RuntimeAccessCheck(UUID runtimeId, String status, boolean allowed, String blockReasonCode, String blockError) {}
-
-    RuntimeAccessCheck checkRuntimeForQuickCreate(HttpServletRequest request, ReadContext ctx, UUID runtimeId) {
-        if (runtimeId == null) {
-            return new RuntimeAccessCheck(null, null, false, "agent_runtime_required", "agent_runtime_id is required");
-        }
-        InvokeOriginator originator = invokeOriginator(request, ctx);
-        if (!originator.allowed() || originator.userId() == null) {
-            return new RuntimeAccessCheck(
-                    runtimeId, null, false, "runtime_access_denied", "you do not have permission to use this runtime");
-        }
-        record RuntimeRow(
-                UUID id,
-                UUID ownerId,
-                String visibility,
-                String status,
-                UUID profileId,
-                boolean sharedWithCaller) {}
-        RuntimeRow row = jdbc.sql("""
-                SELECT id, owner_id, visibility, status, profile_id, (?::uuid = ANY(shared_with)) AS shared_with_caller
-                FROM agent_runtime
-                WHERE id = ? AND workspace_id = ?
-                """)
-                .params(originator.userId(), runtimeId, ctx.workspaceId())
-                .query((rs, i) -> new RuntimeRow(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("owner_id", UUID.class),
-                        rs.getString("visibility"),
-                        rs.getString("status"),
-                        rs.getObject("profile_id", UUID.class),
-                        rs.getBoolean("shared_with_caller")))
-                .optional()
-                .orElse(null);
-        if (row == null) {
-            return new RuntimeAccessCheck(runtimeId, null, false, "target_unavailable", "agent runtime not found");
-        }
-        boolean canUse = originator.userId().equals(row.ownerId())
-                || "public".equals(row.visibility())
-                || ("private".equals(row.visibility()) && row.sharedWithCaller());
-        if (!canUse) {
-            return new RuntimeAccessCheck(
-                    runtimeId,
-                    row.status(),
-                    false,
-                    "runtime_access_denied",
-                    "you do not have permission to use this runtime");
-        }
-        if (row.profileId() != null) {
-            Boolean profileExists = jdbc.sql("""
-                    SELECT EXISTS (
-                        SELECT 1 FROM custom_runtime_profile
-                        WHERE id = ? AND workspace_id = ?
-                    )
-                    """)
-                    .params(row.profileId(), ctx.workspaceId())
-                    .query(Boolean.class)
-                    .single();
-            if (!Boolean.TRUE.equals(profileExists)) {
-                return new RuntimeAccessCheck(
-                        runtimeId, row.status(), false, "runtime_profile_missing", "custom runtime profile is missing");
-            }
-        }
-        if ("offline".equals(row.status())) {
-            return new RuntimeAccessCheck(runtimeId, row.status(), false, "runtime_offline", "agent runtime is offline");
-        }
-        if (!"online".equals(row.status())) {
-            return new RuntimeAccessCheck(
-                    runtimeId, row.status(), false, "runtime_unusable", "agent runtime is not available");
-        }
-        return new RuntimeAccessCheck(runtimeId, row.status(), true, null, null);
     }
 
     void refuseGuestMention(Actor actor, String content) {

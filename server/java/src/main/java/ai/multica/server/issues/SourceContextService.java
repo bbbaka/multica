@@ -1,5 +1,6 @@
 package ai.multica.server.issues;
 
+import ai.multica.server.GoJson;
 import ai.multica.server.UuidV7;
 import ai.multica.server.cloud.EntitlementClient;
 import ai.multica.server.cloud.GateDecision;
@@ -15,15 +16,15 @@ import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WakeupWrite;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.storage.ObjectStorage;
+import ai.multica.server.tasks.DaemonCliVersion;
 import ai.multica.server.tasks.IssueTaskEnqueueRequest;
+import ai.multica.server.tasks.ProjectAccessDeniedException;
+import ai.multica.server.tasks.QuickCreateTaskEnqueueRequest;
 import ai.multica.server.tasks.TaskQueueService;
-import ai.multica.server.tasks.TaskWakeupBroadcaster;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
@@ -47,6 +48,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -54,12 +59,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Implements comment sub-issue source context preview ({@code GET /api/comments/{commentId}/sub-issue-preview}),
- * manual & agent sub-issue creation ({@code POST /api/comments/{commentId}/sub-issues}), and failed/cancelled
+ * manual & agent sub-issue creation ({@code POST /api/comments/{commentId}/sub-issues}), and failed
  * source-context quick-create task retry ({@code POST /api/tasks/{taskId}/retry-source-context}).
  */
 @Service
 class SourceContextService {
-    static final String CAPABILITY_SOURCE_CONTEXT_QUICK_CREATE = "source_context_quick_create_v1";
     private static final int MAX_COMMENTS = 256;
     private static final int MAX_TEXT_BYTES = 1 << 20;
     private static final int MAX_AGENT_SNAPSHOT_BYTES = 64 << 10;
@@ -70,15 +74,15 @@ class SourceContextService {
     private static final SqlcQueries COMMENT_SQL = SqlcQueries.load("comment.sql");
     private static final SqlcQueries SOURCE_SQL = SqlcQueries.load("source_context.sql");
 
+    private static final String LIST_COMMENT_ANCESTORS = COMMENT_SQL.statement("ListCommentAncestorPath");
     private static final String LIST_COMMENT_THREAD_HISTORY = COMMENT_SQL.statement("ListCommentThreadHistory");
     private static final String RECORD_OBJECT_INTENT = SOURCE_SQL.statement("RecordSourceContextObjectIntent");
     private static final String CLEAR_OBJECT_INTENTS = SOURCE_SQL.statement("DeletePendingSourceContextObjectIntents");
     private static final String CREATE_CLONE = SqlcQueries.load("attachment.sql").statement("CreateSourceContextAttachment");
     private static final String CREATE_SOURCE_CONTEXT = SOURCE_SQL.statement("CreateIssueSourceContext");
-    private static final String GET_PENDING_BY_TASK =
-            SOURCE_SQL.statement("GetPendingIssueSourceContextByOriginTask");
-    private static final String TRANSFER_PENDING_TASK =
-            SOURCE_SQL.statement("TransferPendingIssueSourceContextTask");
+    private static final String LOCK_SOURCE_ISSUE =
+            SqlcQueries.load("issue.sql").statement("LockIssueForDescriptionUpdate", "id", "workspace_id");
+    private static final String LOCK_COMMENT_ANCESTORS = COMMENT_SQL.statement("LockCommentAncestorPath");
 
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
@@ -91,7 +95,7 @@ class SourceContextService {
     private final EntitlementClient entitlements;
     private final ObjectStorage storage;
     private final TaskQueueService taskQueue;
-    private final TaskWakeupBroadcaster wakeupBroadcaster;
+    private final QuickCreateSupport quickCreate;
     private final ApplicationEventPublisher events;
 
     SourceContextService(
@@ -106,7 +110,7 @@ class SourceContextService {
             EntitlementClient entitlements,
             ObjectStorage storage,
             TaskQueueService taskQueue,
-            TaskWakeupBroadcaster wakeupBroadcaster,
+            QuickCreateSupport quickCreate,
             ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.transactions = transactions;
@@ -119,7 +123,7 @@ class SourceContextService {
         this.entitlements = entitlements;
         this.storage = storage;
         this.taskQueue = taskQueue;
-        this.wakeupBroadcaster = wakeupBroadcaster;
+        this.quickCreate = quickCreate;
         this.events = events;
     }
 
@@ -205,7 +209,7 @@ class SourceContextService {
             String captureToken,
             String mode,
             ManualSubIssueInput issue,
-            AgentSubIssueInput agent) {}
+            AgentSubIssueInput quickCreate) {}
 
     record ManualSubIssueResponse(
             @JsonUnwrapped IssueView issue,
@@ -270,35 +274,41 @@ class SourceContextService {
         CreateSubIssueRequest body =
                 IssueJsonSupport.readBody(request, 256 << 10, CreateSubIssueRequest.class);
         String token = body.captureToken() == null ? "" : body.captureToken().strip();
-        if (token.isEmpty()) {
-            throw IssueApiException.badRequest("invalid_request", "capture_token is required");
+        String[] parts = token.split(":", -1);
+        UUID tokenIssue = parts.length == 3 ? ReadContext.parseId(parts[2]) : null;
+        if (tokenIssue == null || !"sha256".equals(parts[0]) || !parts[1].matches("[0-9a-fA-F]{64}")) {
+            throw IssueApiException.conflict("source_context_changed",
+                    "source context preview is invalid; refresh and try again");
         }
-        String mode = body.mode() == null ? "" : body.mode().strip();
-        if (!"manual".equals(mode) && !"agent".equals(mode)) {
-            throw IssueApiException.badRequest("invalid_request", "mode must be manual or agent");
+        BuiltSourceContext built;
+        try {
+            built = buildSourceContext(ctx, commentId);
+        } catch (IssueApiException failure) {
+            if ("anchor_comment_deleted".equals(failure.body().get("code"))
+                    && projection.loadIssueById(ctx, tokenIssue) == null) {
+                throw IssueApiException.conflict("source_issue_deleted", "source issue deleted");
+            }
+            throw failure;
         }
-        if ("manual".equals(mode) && (body.issue() == null || body.agent() != null)) {
-            throw IssueApiException.badRequest("invalid_request", "manual mode requires issue and forbids agent");
+        if (!built.sourceIssue().id().equals(tokenIssue) || !built.digest().equals(parts[1])) {
+            throw IssueApiException.conflict("source_context_changed", "source context changed");
         }
-        if ("agent".equals(mode) && (body.agent() == null || body.issue() != null)) {
-            throw IssueApiException.badRequest("invalid_request", "agent mode requires agent and forbids issue");
-        }
-
-        BuiltSourceContext built = buildSourceContext(ctx, commentId);
-        if (!built.captureToken().equals(token)) {
-            throw IssueApiException.conflict(
-                    "source_context_changed",
-                    "the comment thread or issue changed since preview; refresh before creating");
-        }
-
+        String mode = body.mode() == null ? "" : body.mode();
         PreparedAgentQuickCreate preparedAgent = null;
         if ("agent".equals(mode)) {
-            preparedAgent = validateAgentSubIssueInput(request, ctx, built, body.agent());
-        } else {
+            if (body.quickCreate() == null) {
+                throw IssueApiException.badRequest("quick_create is required for agent mode");
+            }
+            preparedAgent = validateAgentSubIssueInput(request, ctx, built, body.quickCreate());
+        } else if ("manual".equals(mode)) {
+            if (body.issue() == null) {
+                throw IssueApiException.badRequest("issue is required for manual mode");
+            }
             validateManualSubIssuePreFlight(ctx, body.issue());
+        } else {
+            throw IssueApiException.badRequest("mode must be manual or agent");
         }
 
-        // Enforce workspace storage quota before cloning attachments.
         long copyBytes = built.limits().attachmentBytes();
         if (copyBytes > 0) {
             checkStorageQuota(ctx.workspaceId(), copyBytes);
@@ -328,6 +338,7 @@ class SourceContextService {
                 return new SubIssueCreationOutcome(201, new ManualSubIssueResponse(createdView, disabled));
             } else {
                 UUID taskId = persistAgentQuickCreateSubIssue(
+                        request,
                         ctx,
                         actor.userId(),
                         built,
@@ -351,167 +362,120 @@ class SourceContextService {
     // 3. POST /api/tasks/{taskId}/retry-source-context
     // =========================================================================
 
-    QuickCreateTaskResponse retrySourceContextQuickCreate(
-            HttpServletRequest request, ReadContext ctx, String taskIdRaw) {
+    ObjectNode retrySourceContextQuickCreate(HttpServletRequest request, ReadContext ctx, String taskIdRaw) {
         UUID oldTaskId = IssueJsonSupport.parseUuidOrBadRequest(taskIdRaw, "task id");
-        Actor actor = actors.resolveActor(request, ctx);
-        if (!"member".equals(actor.type()) || actor.userId() == null) {
-            throw IssueApiException.forbidden("only workspace members can retry source-context runs");
+        if (ctx.userId() == null) {
+            throw IssueApiException.of(401, "user not authenticated");
         }
-
-        record OldTask(UUID id, UUID agentId, UUID runtimeId, UUID issueId, String status, String contextJson, UUID squadId, boolean isLeaderTask, int priority) {}
-        OldTask oldTask = jdbc.sql("""
-                SELECT id, agent_id, runtime_id, issue_id, status, context::text AS context,
-                       squad_id, is_leader_task, priority
-                FROM agent_task_queue
-                WHERE id = ?
+        record Retry(UUID agentId, UUID captureId, UUID projectId, UUID parentId) {}
+        Retry retry = jdbc.sql("""
+                SELECT q.agent_id, q.context->>'source_context_id' AS capture_id,
+                       q.context->>'project_id' AS project_id, q.context->>'parent_issue_id' AS parent_id
+                FROM agent_task_queue q JOIN agent a ON a.id = q.agent_id
+                WHERE q.id = ? AND a.workspace_id = ? AND a.archived_at IS NULL AND a.runtime_id IS NOT NULL
+                  AND q.status = 'failed' AND q.issue_id IS NULL AND q.chat_session_id IS NULL
+                  AND q.autopilot_run_id IS NULL AND q.context->>'type' = 'quick_create'
+                  AND q.context->>'requester_id' = ?
                 """)
-                .param(oldTaskId)
-                .query((rs, i) -> new OldTask(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("agent_id", UUID.class),
-                        rs.getObject("runtime_id", UUID.class),
-                        rs.getObject("issue_id", UUID.class),
-                        rs.getString("status"),
-                        rs.getString("context"),
-                        rs.getObject("squad_id", UUID.class),
-                        rs.getBoolean("is_leader_task"),
-                        rs.getInt("priority")))
-                .optional()
-                .orElseThrow(() -> IssueApiException.notFound("task not found"));
-
-        if (oldTask.issueId() != null
-                || (!"failed".equals(oldTask.status()) && !"cancelled".equals(oldTask.status()))) {
-            throw IssueApiException.conflict("only failed or cancelled quick-create tasks can be retried");
+                .params(oldTaskId, ctx.workspaceId(), ctx.userId().toString())
+                .query((rs, i) -> new Retry(rs.getObject("agent_id", UUID.class),
+                        ReadContext.parseId(rs.getString("capture_id")),
+                        ReadContext.parseId(rs.getString("project_id")),
+                        ReadContext.parseId(rs.getString("parent_id"))))
+                .optional().orElseThrow(SourceContextService::retryUnavailable);
+        if (retry.captureId() == null
+                || (retry.projectId() != null && !IssueDomainProjection.isProjectVisible(ctx, retry.projectId()))
+                || (retry.parentId() != null && projection.loadIssueById(ctx, retry.parentId()) == null)) {
+            throw retryUnavailable();
         }
-        if (!actors.canInvokeAgent(request, ctx, oldTask.agentId())) {
-            throw IssueApiException.dispatchBlocked(
-                    "invocation_not_allowed", "you do not have permission to invoke this agent");
+        if (!actors.canInvokeAgent(request, ctx, retry.agentId())) {
+            throw new IssueApiException(403, Map.of("reason_code", "invocation_not_allowed",
+                    "error", "you don't have permission to use this target"));
         }
-
-        UUID runtimeId = verifyAgentRuntimeSupportsSourceContext(ctx.workspaceId(), oldTask.agentId());
-
-        UUID newTaskId = UuidV7.next();
-        transactions.executeWithoutResult(tx -> {
-            record PendingCtx(UUID id, UUID sourceIssueId) {}
-            PendingCtx pending = jdbc.sql(GET_PENDING_BY_TASK)
-                    .param("workspace_id", ctx.workspaceId())
-                    .param("origin_task_id", oldTaskId)
-                    .query((rs, i) -> new PendingCtx(
-                            rs.getObject("id", UUID.class),
-                            rs.getObject("source_issue_id", UUID.class)))
-                    .optional()
-                    .orElseThrow(() -> IssueApiException.conflict(
-                            "source_context_retry_unavailable",
-                            "no pending captured context remains for this task"));
-
-            IssueRow sourceIssue = projection.loadIssueById(ctx, pending.sourceIssueId());
-            if (sourceIssue == null) {
-                throw IssueApiException.notFound("task not found");
-            }
-
-            jdbc.sql("""
-                    INSERT INTO agent_task_queue (
-                        id, agent_id, runtime_id, status, priority, context,
-                        is_leader_task, squad_id, usage_squad_id,
-                        initiator_user_id, originator_user_id, accountable_user_id,
-                        originator_source, retry_of_task_id, trigger_evidence_kind, trigger_evidence_ref_id
-                    ) VALUES (
-                        :id, :agent_id, :runtime_id, 'queued', :priority, COALESCE(:context::jsonb, '{}'::jsonb),
-                        :is_leader_task, :squad_id, :squad_id,
-                        :user_id, :user_id, :user_id,
-                        'direct_human', :old_task_id, 'issue_assignment', :source_issue_id
-                    )
-                    """)
-                    .param("id", newTaskId)
-                    .param("agent_id", oldTask.agentId())
-                    .param("runtime_id", runtimeId)
-                    .param("priority", oldTask.priority())
-                    .param("context", oldTask.contextJson() == null ? "{}" : oldTask.contextJson())
-                    .param("is_leader_task", oldTask.isLeaderTask())
-                    .param("squad_id", oldTask.squadId(), Types.OTHER)
-                    .param("user_id", actor.userId())
-                    .param("old_task_id", oldTaskId)
-                    .param("source_issue_id", pending.sourceIssueId())
-                    .update();
-
-            jdbc.sql(TRANSFER_PENDING_TASK)
-                    .param("workspace_id", ctx.workspaceId())
-                    .param("id", pending.id())
-                    .param("old_task_id", oldTaskId)
-                    .param("new_task_id", newTaskId)
-                    .query((rs, i) -> rs.getObject("id", UUID.class))
-                    .optional()
-                    .orElseThrow(() -> IssueApiException.conflict(
-                            "source_context_retry_unavailable", "failed to transfer pending source context"));
-        });
-
-        IssueActorSupport.runPostCommit(() -> {
-            actors.publishRealtimeOnly(new WorkspaceEvent(
-                    "task:queued",
-                    ctx.workspaceId(),
-                    "system",
-                    null,
-                    Map.of(
-                            "task_id", newTaskId.toString(),
-                            "agent_id", oldTask.agentId().toString(),
-                            "issue_id", "",
-                            "status", "queued"),
-                    null));
-            wakeupBroadcaster.notifyTaskAvailable(runtimeId, oldTask.agentId(), newTaskId);
-        });
-
-        return new QuickCreateTaskResponse(newTaskId.toString());
+        var child = taskQueue.retrySourceContextTask(
+                ctx.workspaceId(), ctx.userId(), retry.agentId(), oldTaskId, retry.captureId())
+                .orElseThrow(SourceContextService::retryUnavailable);
+        return projection.projectTaskById(ctx, request, child.id());
     }
 
-    // =========================================================================
-    // Internal Snapshot Building & Persistence
-    // =========================================================================
+    private static IssueApiException retryUnavailable() {
+        return IssueApiException.conflict("source_context_retry_unavailable",
+                "This context can no longer be retried. Start again from the branch point.");
+    }
+
+    private void lockCapture(ReadContext ctx, BuiltSourceContext built) {
+        UUID issueId = built.sourceIssue().id();
+        UUID anchorId = built.anchorComment().id();
+        jdbc.sql(LOCK_SOURCE_ISSUE)
+                .param("id", issueId)
+                .param("workspace_id", ctx.workspaceId())
+                .query((rs, i) -> rs.getObject("id", UUID.class))
+                .optional().orElseThrow(() -> IssueApiException.conflict("source_issue_deleted", "source issue deleted"));
+        var locked = jdbc.sql(LOCK_COMMENT_ANCESTORS)
+                .param("comment_id", anchorId)
+                .param("workspace_id", ctx.workspaceId())
+                .param("issue_id", issueId)
+                .query(UUID.class).list();
+        if (locked.isEmpty()) {
+            throw IssueApiException.conflict("anchor_comment_deleted", "anchor comment deleted");
+        }
+        if (!built.digest().equals(buildSourceContext(ctx, anchorId).digest())) {
+            throw IssueApiException.conflict("source_context_changed", "source context changed");
+        }
+    }
 
     private BuiltSourceContext buildSourceContext(ReadContext ctx, UUID anchorCommentId) {
         CommentRow anchor = projection.loadCommentInWorkspace(ctx.workspaceId(), anchorCommentId);
-        if (anchor == null) {
-            throw IssueApiException.notFound("comment not found");
-        }
-        IssueRow sourceIssue = projection.loadIssueById(ctx, anchor.issueId());
-        if (sourceIssue == null) {
-            throw IssueApiException.notFound("comment not found");
-        }
-        if (anchor.deletedAt() != null) {
+        if (anchor == null || anchor.deletedAt() != null) {
             throw IssueApiException.conflict("anchor_comment_deleted", "anchor comment deleted");
         }
-
-        // Walk up to thread root with cycle guard.
-        CommentRow root = anchor;
-        List<UUID> visited = new ArrayList<>();
-        visited.add(anchor.id());
-        while (root.parentId() != null) {
-            if (visited.contains(root.parentId()) || visited.size() > 256) {
-                throw IssueApiException.conflict(
-                        "source_context_invalid_path", "source context invalid comment thread");
-            }
-            visited.add(root.parentId());
-            CommentRow next = projection.loadCommentInWorkspace(ctx.workspaceId(), root.parentId());
-            if (next == null || !sourceIssue.id().equals(next.issueId())) {
-                throw IssueApiException.conflict(
-                        "source_context_invalid_path", "source context invalid comment thread");
-            }
-            root = next;
+        if (!"comment".equals(anchor.type())) throw invalidThread();
+        // The capture digest preserves the stored prefix and full UTC timestamps, even when
+        // the ordinary issue display projection would synthesize a prefix or truncate seconds.
+        record Source(IssueRow issue, String prefix, String created, String updated) {}
+        Source source = jdbc.sql("""
+                SELECT i.*, w.issue_prefix FROM issue i JOIN workspace w ON w.id = i.workspace_id
+                WHERE i.id = ? AND i.workspace_id = ?
+                """)
+                .params(anchor.issueId(), ctx.workspaceId())
+                .query((rs, i) -> new Source(projection.readIssueRow(rs, i), rs.getString("issue_prefix"),
+                        captureTime(rs.getTimestamp("created_at")), captureTime(rs.getTimestamp("updated_at"))))
+                .optional().orElseThrow(() -> IssueApiException.conflict("source_issue_deleted", "source issue deleted"));
+        IssueRow sourceIssue = source.issue();
+        if (!IssueDomainProjection.isProjectVisible(ctx, sourceIssue.projectId())) {
+            throw IssueApiException.conflict("anchor_comment_deleted", "anchor comment deleted");
+        }
+        record Ancestor(UUID id, UUID parent, boolean cycle) {}
+        var path = jdbc.sql(LIST_COMMENT_ANCESTORS)
+                .param("workspace_id", ctx.workspaceId()).param("issue_id", sourceIssue.id())
+                .param("comment_id", anchor.id())
+                .query((rs, i) -> new Ancestor(rs.getObject("id", UUID.class), rs.getObject("parent_id", UUID.class),
+                        rs.getBoolean("cycle"))).list();
+        if (path.isEmpty() || path.getFirst().parent() != null || !path.getLast().id().equals(anchor.id())
+                || path.stream().anyMatch(Ancestor::cycle)) {
+            throw invalidThread();
+        }
+        if (path.size() > MAX_COMMENTS) {
+            throw sourceContextTooLarge(new SourceContextLimitUsage(path.size(), 0, 0, 0));
         }
 
-        List<CommentRow> threadRows = jdbc.sql(LIST_COMMENT_THREAD_HISTORY)
-                .param("root_id", root.id())
+        record Entry(CommentRow comment, String updated) {}
+        var threadRows = jdbc.sql(LIST_COMMENT_THREAD_HISTORY)
+                .param("root_id", path.getFirst().id())
                 .param("workspace_id", ctx.workspaceId())
                 .param("issue_id", sourceIssue.id())
                 .param("anchor_created_at", OffsetDateTime.ofInstant(anchor.createdAtRaw().toInstant(), ZoneOffset.UTC),
                         Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("anchor_id", anchor.id())
                 .param("row_limit", MAX_COMMENTS + 1)
-                .query(projection::readCommentRow)
+                .query((rs, i) -> new Entry(projection.readCommentRow(rs, i), captureTime(rs.getTimestamp("updated_at"))))
                 .list();
-
-        if (threadRows.isEmpty()) {
-            throw IssueApiException.conflict("source_context_invalid_path", "source context invalid comment thread");
+        if (threadRows.isEmpty() || !threadRows.getFirst().comment().id().equals(path.getFirst().id())
+                || !threadRows.getLast().comment().id().equals(anchor.id())) {
+            throw invalidThread();
+        }
+        if (threadRows.size() > MAX_COMMENTS) {
+            throw sourceContextTooLarge(new SourceContextLimitUsage(threadRows.size(), 0, 0, 0));
         }
 
         List<RawAttachmentRow> allIssueAttachments = loadRawIssueAttachments(ctx.workspaceId(), sourceIssue.id());
@@ -520,7 +484,8 @@ class SourceContextService {
         Map<UUID, List<SourceContextAttachment>> commentSnapAttachments = new LinkedHashMap<>();
 
         Set<UUID> includedCommentIds = new LinkedHashSet<>();
-        for (CommentRow cr : threadRows) {
+        for (Entry entry : threadRows) {
+            CommentRow cr = entry.comment();
             if (cr.deletedAt() == null) {
                 includedCommentIds.add(cr.id());
             }
@@ -557,12 +522,11 @@ class SourceContextService {
             }
         }
 
-        int textBytes = utf8Len(sourceIssue.title()) + utf8Len(sourceIssue.description());
         List<SourceContextCommentSnapshot> commentSnapshots = new ArrayList<>(threadRows.size());
-        for (CommentRow c : threadRows) {
+        for (Entry entry : threadRows) {
+            CommentRow c = entry.comment();
             boolean isDeleted = c.deletedAt() != null;
             String body = isDeleted ? "" : Objects.toString(c.content(), "");
-            textBytes += utf8Len(body);
             String authorName = resolveAuthorName(ctx.workspaceId(), c.authorType(), c.authorId());
             commentSnapshots.add(new SourceContextCommentSnapshot(
                     c.id().toString(),
@@ -573,42 +537,67 @@ class SourceContextService {
                             c.authorType(),
                             c.authorId() == null ? "" : c.authorId().toString(),
                             authorName),
-                    c.createdAt(),
-                    c.updatedAt(),
+                    captureTime(c.createdAtRaw()),
+                    entry.updated(),
                     c.revision(),
                     isDeleted ? List.of() : commentSnapAttachments.getOrDefault(c.id(), List.of()),
                     isDeleted));
         }
 
-        SourceContextLimitUsage limits = new SourceContextLimitUsage(
-                threadRows.size(), textBytes, selectedAttachmentRows.size(), totalAttachmentBytes);
-
-        if (limits.commentCount() > MAX_COMMENTS
-                || limits.textBytes() > MAX_TEXT_BYTES
-                || limits.attachmentCount() > MAX_ATTACHMENTS
-                || limits.attachmentBytes() > MAX_ATTACHMENT_BYTES) {
-            throw sourceContextTooLarge(limits);
-        }
-
-        String identifier = projection.issuePrefix(ctx.workspaceId()) + "-" + sourceIssue.number();
+        String identifier = source.prefix() + "-" + sourceIssue.number();
         SourceContextIssueSnapshot issueSnap = new SourceContextIssueSnapshot(
                 sourceIssue.id().toString(),
                 identifier,
                 sourceIssue.number(),
                 sourceIssue.title(),
                 sourceIssue.description(),
-                sourceIssue.createdAt(),
-                sourceIssue.updatedAt(),
+                source.created(),
+                source.updated(),
                 sourceIssue.revision(),
                 issueSnapAttachments);
 
         SourceContextSnapshot snapshot = new SourceContextSnapshot(
                 0, "", "", issueSnap, commentSnapshots, anchor.id().toString());
+        var limits = new SourceContextLimitUsage(threadRows.size(), snapshotBytes(snapshot).length,
+                selectedAttachmentRows.size(), totalAttachmentBytes);
+        if (limits.textBytes() > MAX_TEXT_BYTES || limits.attachmentCount() > MAX_ATTACHMENTS
+                || limits.attachmentBytes() > MAX_ATTACHMENT_BYTES) {
+            throw sourceContextTooLarge(limits);
+        }
         String digest = computeCanonicalDigest(snapshot);
         String token = "sha256:" + digest + ":" + sourceIssue.id();
 
         return new BuiltSourceContext(
                 sourceIssue, anchor, snapshot, digest, token, limits, selectedAttachmentRows);
+    }
+
+    private static IssueApiException invalidThread() {
+        return IssueApiException.conflict("source_context_invalid_path", "source context invalid comment thread");
+    }
+
+    private static String captureTime(Timestamp timestamp) {
+        return timestamp == null ? "" : GoJson.rfc3339Nano(timestamp.toInstant());
+    }
+
+    private byte[] snapshotBytes(SourceContextSnapshot snapshot) {
+        try {
+            return GoJson.htmlSafe(json.writeValueAsString(snapshot)).getBytes(StandardCharsets.UTF_8);
+        } catch (JsonProcessingException e) {
+            throw IssueApiException.internal("failed to serialize source context");
+        }
+    }
+
+    private void checkAgentSnapshotSize(BuiltSourceContext built, UUID requester, String prompt) {
+        var clones = built.attachmentRows().stream()
+                .map(row -> new ClonedAttachment(new UUID(0, 0), row, "", ""))
+                .toList();
+        var projected = rewriteSnapshotWithClones(
+                built.snapshot(), requester, Instant.parse("2000-01-01T00:00:00.999999999Z"), clones);
+        int size = snapshotBytes(projected).length;
+        if (size > MAX_AGENT_SNAPSHOT_BYTES
+                || size + prompt.getBytes(StandardCharsets.UTF_8).length > MAX_AGENT_INPUT_BYTES) {
+            throw sourceContextTooLarge(built.limits());
+        }
     }
 
     private String computeCanonicalDigest(SourceContextSnapshot snapshot) {
@@ -639,16 +628,17 @@ class SourceContextService {
         SourceContextSnapshot canonical = new SourceContextSnapshot(
                 0, "", "", canonicalIssue, canonicalComments, snapshot.anchorCommentId());
         try {
-            byte[] serialized = json.writeValueAsBytes(canonical);
+            byte[] serialized = snapshotBytes(canonical);
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             return HexFormat.of().formatHex(md.digest(serialized));
-        } catch (JsonProcessingException | NoSuchAlgorithmException e) {
+        } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("Failed to hash source context snapshot", e);
         }
     }
 
     private SourceContextSnapshot rewriteSnapshotWithClones(
             SourceContextSnapshot base, UUID capturedBy, Instant capturedAt, List<ClonedAttachment> clones) {
+        UnaryOperator<String> rewrite = cloneLinkRewriter(clones);
         Map<String, UUID> cloneBySourceId = new LinkedHashMap<>();
         for (ClonedAttachment c : clones) {
             cloneBySourceId.put(c.source().id().toString(), c.cloneId());
@@ -661,7 +651,7 @@ class SourceContextService {
                 base.sourceIssue().identifier(),
                 base.sourceIssue().number(),
                 base.sourceIssue().title(),
-                base.sourceIssue().description(),
+                rewrite.apply(base.sourceIssue().description()),
                 base.sourceIssue().createdAt(),
                 base.sourceIssue().updatedAt(),
                 base.sourceIssue().revision(),
@@ -672,7 +662,7 @@ class SourceContextService {
                         c.id(),
                         c.parentId(),
                         c.type(),
-                        c.content(),
+                        rewrite.apply(c.content()),
                         c.author(),
                         c.createdAt(),
                         c.updatedAt(),
@@ -686,10 +676,25 @@ class SourceContextService {
         return new SourceContextSnapshot(
                 1,
                 capturedBy.toString(),
-                capturedAt.toString(),
+                GoJson.rfc3339Nano(capturedAt),
                 issueSnap,
                 rewrittenComments,
                 base.anchorCommentId());
+    }
+
+    private static UnaryOperator<String> cloneLinkRewriter(List<ClonedAttachment> clones) {
+        if (clones.isEmpty()) return UnaryOperator.identity();
+        Map<String, String> links = new LinkedHashMap<>();
+        for (ClonedAttachment clone : clones) {
+            String target = "/api/attachments/" + clone.cloneId() + "/download";
+            links.putIfAbsent("/api/attachments/" + clone.source().id() + "/download", target);
+            String stored = clone.source().url();
+            if (stored != null && !stored.isEmpty()) links.putIfAbsent(stored, target);
+        }
+        // Replace every original URL in a single pass so a replacement can never be rewritten.
+        var pattern = Pattern.compile(links.keySet().stream().map(Pattern::quote).collect(Collectors.joining("|")));
+        return text -> text == null ? null : pattern.matcher(text)
+                .replaceAll(match -> Matcher.quoteReplacement(links.get(match.group())));
     }
 
     private static SourceContextAttachment rewriteAttachment(
@@ -842,6 +847,7 @@ class SourceContextService {
         LocalDate dueDate = parseIsoDate(input.dueDate(), "due_date");
 
         IssueRow created = transactions.execute(tx -> {
+            lockCapture(ctx, built);
             WakeupWrite.bind(jdbc, actor.type(), actor.id(), actor.sourceTaskId());
             workflows.assertCustomStatusStillActiveInTx(ctx.workspaceId(), statusKey);
 
@@ -940,7 +946,6 @@ class SourceContextService {
     private record PreparedAgentQuickCreate(
             UUID agentId,
             UUID squadId,
-            UUID runtimeId,
             String prompt,
             String priority,
             String dueDate,
@@ -953,6 +958,7 @@ class SourceContextService {
             BuiltSourceContext built,
             AgentSubIssueInput input) {
         String prompt = input.prompt() == null ? "" : input.prompt().strip();
+        checkAgentSnapshotSize(built, ctx.userId(), prompt);
         if (prompt.isEmpty()) {
             throw IssueApiException.badRequest("invalid_request", "prompt is required");
         }
@@ -981,46 +987,25 @@ class SourceContextService {
         } else {
             agentId = IssueJsonSupport.parseUuidOrBadRequest(input.agentId(), "agent_id");
         }
-        if (!actors.canInvokeAgent(request, ctx, agentId)) {
-            throw IssueApiException.dispatchBlocked(
-                    "invocation_not_allowed", "you do not have permission to invoke this agent");
+        var target = quickCreate.requireTarget(request, ctx, agentId);
+        target.requireCapture();
+        String dueDate = QuickCreateSupport.dueDate(input.dueDate(), true);
+        if (!priority.isEmpty() || !dueDate.isEmpty()) {
+            target.requireVersion(DaemonCliVersion.QUICK_CREATE_FIELDS);
         }
-        UUID runtimeId = verifyAgentRuntimeSupportsSourceContext(ctx.workspaceId(), agentId);
-
-        String dueDate = input.dueDate() == null ? "" : input.dueDate().strip();
-        if (!dueDate.isEmpty()) {
-            parseIsoDate(dueDate, "due_date");
-        }
-
+        List<UUID> attachmentIds = quickCreate.visibleAttachments(ctx, input.attachmentIds());
         UUID projectId = null;
         if (input.projectId() != null && !input.projectId().isBlank()) {
             projectId = IssueJsonSupport.parseUuidOrBadRequest(input.projectId(), "project_id");
             verifyProjectUsable(ctx, projectId);
         }
 
-        List<UUID> attachmentIds = new ArrayList<>();
-        if (input.attachmentIds() != null) {
-            for (String raw : input.attachmentIds()) {
-                attachmentIds.add(IssueJsonSupport.parseUuidOrBadRequest(raw, "attachment_ids"));
-            }
-        }
-
-        // Check projected agent snapshot byte budget before cloning any object.
-        try {
-            int projectedSnapshotBytes = json.writeValueAsBytes(built.snapshot()).length + 256;
-            if (projectedSnapshotBytes > MAX_AGENT_SNAPSHOT_BYTES
-                    || projectedSnapshotBytes + prompt.getBytes(StandardCharsets.UTF_8).length > MAX_AGENT_INPUT_BYTES) {
-                throw sourceContextTooLarge(built.limits());
-            }
-        } catch (JsonProcessingException e) {
-            throw IssueApiException.internal("failed to measure source context");
-        }
-
         return new PreparedAgentQuickCreate(
-                agentId, squadId, runtimeId, prompt, priority, dueDate, projectId, attachmentIds);
+                agentId, squadId, prompt, priority, dueDate, projectId, attachmentIds);
     }
 
     private UUID persistAgentQuickCreateSubIssue(
+            HttpServletRequest request,
             ReadContext ctx,
             UUID userId,
             BuiltSourceContext built,
@@ -1029,58 +1014,20 @@ class SourceContextService {
             String snapshotJson,
             List<ClonedAttachment> clones,
             PreparedAgentQuickCreate prepared) {
-        UUID runtimeId = verifyAgentRuntimeSupportsSourceContext(ctx.workspaceId(), prepared.agentId());
-        UUID taskId = UuidV7.next();
-
-        ObjectNode taskContext = json.createObjectNode();
-        taskContext.put("type", "quick_create");
-        taskContext.put("workspace_id", ctx.workspaceId().toString());
-        taskContext.put("prompt", prepared.prompt());
-        taskContext.put("parent_issue_id", built.sourceIssue().id().toString());
-        taskContext.put("source_context_id", contextId.toString());
-        if (!prepared.priority().isEmpty()) {
-            taskContext.put("priority", prepared.priority());
-        }
-        if (!prepared.dueDate().isEmpty()) {
-            taskContext.put("due_date", prepared.dueDate());
-        }
-        if (prepared.projectId() != null) {
-            taskContext.put("project_id", prepared.projectId().toString());
-        }
-        if (!prepared.attachmentIds().isEmpty()) {
-            ArrayNode attArr = taskContext.putArray("attachment_ids");
-            prepared.attachmentIds().forEach(id -> attArr.add(id.toString()));
-        }
-
-        int priorityInt = prepared.priority().isEmpty() ? 2 : TaskQueueService.priorityToInt(prepared.priority());
-
-        transactions.executeWithoutResult(tx -> {
+        quickCreate.requireTarget(request, ctx, prepared.agentId()).requireCapture();
+        return transactions.execute(tx -> {
+            lockCapture(ctx, built);
             insertClonedAttachmentsInTx(ctx.workspaceId(), userId, contextId, clones);
-
-            jdbc.sql("""
-                    INSERT INTO agent_task_queue (
-                        id, agent_id, runtime_id, status, priority, context,
-                        is_leader_task, squad_id, usage_squad_id,
-                        initiator_user_id, originator_user_id, accountable_user_id,
-                        originator_source, trigger_evidence_kind, trigger_evidence_ref_id
-                    ) VALUES (
-                        :id, :agent_id, :runtime_id, 'queued', :priority, :context::jsonb,
-                        :is_leader_task, :squad_id, :squad_id,
-                        :user_id, :user_id, :user_id,
-                        'direct_human', 'issue_assignment', :source_issue_id
-                    )
-                    """)
-                    .param("id", taskId)
-                    .param("agent_id", prepared.agentId())
-                    .param("runtime_id", runtimeId)
-                    .param("priority", priorityInt)
-                    .param("context", taskContext.toString())
-                    .param("is_leader_task", prepared.squadId() != null)
-                    .param("squad_id", prepared.squadId(), Types.OTHER)
-                    .param("user_id", userId)
-                    .param("source_issue_id", built.sourceIssue().id())
-                    .update();
-
+            UUID taskId;
+            try {
+                taskId = taskQueue.enqueueQuickCreateTask(new QuickCreateTaskEnqueueRequest(
+                        ctx.workspaceId(), userId, prepared.agentId(), prepared.squadId(), prepared.prompt(),
+                        prepared.priority(), prepared.dueDate(), prepared.projectId(), built.sourceIssue().id(),
+                        prepared.attachmentIds(), contextId)).id();
+            } catch (ProjectAccessDeniedException denied) {
+                throw IssueApiException.ofCode(403, "project_access_blocked",
+                        "the agent's owner is not a member of this private project");
+            }
             OffsetDateTime capturedOdt = OffsetDateTime.ofInstant(capturedAt, ZoneOffset.UTC);
             jdbc.sql(CREATE_SOURCE_CONTEXT)
                     .param("id", contextId)
@@ -1098,25 +1045,8 @@ class SourceContextService {
                     .param("attached_at", null, Types.TIMESTAMP_WITH_TIMEZONE)
                     .query((rs, i) -> rs.getObject("id", UUID.class))
                     .single();
+            return taskId;
         });
-
-        taskQueue.recordHumanDelegation(userId, null);
-        IssueActorSupport.runPostCommit(() -> {
-            actors.publishRealtimeOnly(new WorkspaceEvent(
-                    "task:queued",
-                    ctx.workspaceId(),
-                    "system",
-                    null,
-                    Map.of(
-                            "task_id", taskId.toString(),
-                            "agent_id", prepared.agentId().toString(),
-                            "issue_id", "",
-                            "status", "queued"),
-                    null));
-            wakeupBroadcaster.notifyTaskAvailable(runtimeId, prepared.agentId(), taskId);
-        });
-
-        return taskId;
     }
 
     private void insertClonedAttachmentsInTx(
@@ -1159,58 +1089,6 @@ class SourceContextService {
                 .query(Integer.class)
                 .single();
         return counter;
-    }
-
-    private UUID verifyAgentRuntimeSupportsSourceContext(UUID workspaceId, UUID agentId) {
-        record AgentRt(UUID runtimeId, boolean archived, String rtStatus, String rtMetadata) {}
-        AgentRt row = jdbc.sql("""
-                SELECT a.runtime_id, (a.archived_at IS NOT NULL) AS archived,
-                       r.status AS rt_status, r.metadata::text AS rt_metadata
-                FROM agent a
-                LEFT JOIN agent_runtime r ON r.id = a.runtime_id
-                WHERE a.id = ? AND a.workspace_id = ? AND a.kind = 'user'
-                """)
-                .params(agentId, workspaceId)
-                .query((rs, i) -> new AgentRt(
-                        rs.getObject("runtime_id", UUID.class),
-                        rs.getBoolean("archived"),
-                        rs.getString("rt_status"),
-                        rs.getString("rt_metadata")))
-                .optional()
-                .orElseThrow(() -> IssueApiException.badRequest("invalid_request", "agent not found"));
-
-        if (row.archived() || row.runtimeId() == null) {
-            throw IssueApiException.dispatchBlocked("target_unavailable", "agent is unavailable");
-        }
-        if ("offline".equals(row.rtStatus())) {
-            throw IssueApiException.dispatchBlocked("runtime_offline", "agent runtime is offline");
-        }
-        if (!"online".equals(row.rtStatus())) {
-            throw IssueApiException.dispatchBlocked("runtime_unusable", "agent runtime is unavailable");
-        }
-        if (!runtimeHasCapability(row.rtMetadata(), CAPABILITY_SOURCE_CONTEXT_QUICK_CREATE)) {
-            throw IssueApiException.unprocessable(
-                    "source_context_quick_create_unsupported",
-                    "selected agent runtime must be updated before using captured context");
-        }
-        return row.runtimeId();
-    }
-
-    private boolean runtimeHasCapability(String rawMetadata, String capability) {
-        if (rawMetadata == null || rawMetadata.isBlank()) {
-            return false;
-        }
-        try {
-            JsonNode meta = json.readTree(rawMetadata);
-            for (JsonNode cap : meta.path("capabilities")) {
-                if (capability.equals(cap.asText())) {
-                    return true;
-                }
-            }
-        } catch (JsonProcessingException ignored) {
-            return false;
-        }
-        return false;
     }
 
     private void checkStorageQuota(UUID workspaceId, long extraBytes) {
@@ -1284,7 +1162,7 @@ class SourceContextService {
                 SELECT id, issue_id, comment_id, filename, url, content_type, size_bytes, created_at
                 FROM attachment
                 WHERE workspace_id = ? AND issue_id = ? AND source_context_id IS NULL
-                ORDER BY created_at ASC, id ASC
+                ORDER BY id ASC
                 """)
                 .params(workspaceId, issueId)
                 .query((rs, i) -> {
@@ -1297,7 +1175,7 @@ class SourceContextService {
                             rs.getString("url"),
                             rs.getString("content_type"),
                             rs.getLong("size_bytes"),
-                            ts == null ? "" : ts.toInstant().toString());
+                            captureTime(ts));
                 })
                 .list();
     }
@@ -1342,7 +1220,4 @@ class SourceContextService {
         return (dot > slash && dot < filename.length() - 1) ? filename.substring(dot) : "";
     }
 
-    private static int utf8Len(String s) {
-        return s == null ? 0 : s.getBytes(StandardCharsets.UTF_8).length;
-    }
 }

@@ -9,7 +9,6 @@ import ai.multica.server.collab.CollabResponseBody;
 import ai.multica.server.config.PublicFeatureFlags;
 import ai.multica.server.issues.AttachmentProjection.AttachmentView;
 import ai.multica.server.issues.IssueActorSupport.Actor;
-import ai.multica.server.issues.IssueActorSupport.RuntimeAccessCheck;
 import ai.multica.server.issues.IssueDomainProjection.IssueRefView;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
 import ai.multica.server.issues.IssueDomainProjection.IssueRunOutcome;
@@ -27,8 +26,10 @@ import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WakeupWrite;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.storage.ObjectStorage;
+import ai.multica.server.tasks.DaemonCliVersion;
+import ai.multica.server.tasks.ProjectAccessDeniedException;
+import ai.multica.server.tasks.QuickCreateTaskEnqueueRequest;
 import ai.multica.server.tasks.TaskQueueService;
-import ai.multica.server.tasks.TaskWakeupBroadcaster;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -131,7 +132,7 @@ class IssueWriteService {
     private final SourceContextService sourceContexts;
     private final ObjectStorage storage;
     private final TaskQueueService taskQueue;
-    private final TaskWakeupBroadcaster wakeupBroadcaster;
+    private final QuickCreateSupport quickCreate;
     private final String collabEndpoint;
     private final String collabSecret;
     private final HttpClient collabHttpClient;
@@ -151,7 +152,7 @@ class IssueWriteService {
             SourceContextService sourceContexts,
             ObjectStorage storage,
             TaskQueueService taskQueue,
-            TaskWakeupBroadcaster wakeupBroadcaster) {
+            QuickCreateSupport quickCreate) {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.json = json;
@@ -166,7 +167,7 @@ class IssueWriteService {
         this.sourceContexts = sourceContexts;
         this.storage = storage;
         this.taskQueue = taskQueue;
-        this.wakeupBroadcaster = wakeupBroadcaster;
+        this.quickCreate = quickCreate;
 
         String rawUrl = env.getProperty("COLLAB_INTERNAL_URL", "").strip();
         String sec = env.getProperty("COLLAB_SECRET", "").strip();
@@ -269,7 +270,6 @@ class IssueWriteService {
             String prompt,
             String agentId,
             String squadId,
-            String agentRuntimeId,
             String priority,
             String dueDate,
             String projectId,
@@ -1722,137 +1722,68 @@ class IssueWriteService {
 
     QuickCreateResponse quickCreateIssue(HttpServletRequest request, ReadContext ctx) {
         QuickCreateRequest req = IssueJsonSupport.readBody(request, 256 << 10, QuickCreateRequest.class);
-        Actor actor = actors.resolveActor(request, ctx);
-
-        String prompt = req.prompt() == null ? "" : sanitizeNullBytes(req.prompt()).strip();
+        String prompt = req.prompt() == null ? "" : req.prompt().strip();
         if (prompt.isEmpty()) {
             throw IssueApiException.badRequest("prompt is required");
         }
-        IssueApiException.checkMaxChars("prompt", prompt, IssueApiException.ISSUE_DESCRIPTION_MAX_CHARS);
-
         String priority = req.priority() == null ? "" : req.priority().strip().toLowerCase(Locale.ROOT);
-        if (!priority.isEmpty() && !VALID_PRIORITIES.contains(priority)) {
-            throw IssueApiException.badRequest("invalid priority");
+        if (!priority.isEmpty() && !Set.of("urgent", "high", "medium", "low").contains(priority)) {
+            throw IssueApiException.badRequest("priority must be one of: urgent, high, medium, low");
         }
-        if (req.dueDate() != null && !req.dueDate().isBlank()) {
-            parseOptionalDate(req.dueDate(), "due_date");
+        String dueDate = QuickCreateSupport.dueDate(req.dueDate(), false);
+        boolean hasAgent = req.agentId() != null && !req.agentId().isBlank();
+        boolean hasSquad = req.squadId() != null && !req.squadId().isBlank();
+        if (hasAgent == hasSquad) {
+            throw IssueApiException.badRequest("exactly one of agent_id or squad_id is required");
         }
+        if (ctx.userId() == null) {
+            throw IssueApiException.of(401, "user not authenticated");
+        }
+        UUID squadId = IssueJsonSupport.parseOptionalUuid(req.squadId(), "squad_id");
+        UUID agentId;
+        if (squadId != null) {
+            agentId = jdbc.sql("SELECT leader_id, archived_at FROM squad WHERE id = ? AND workspace_id = ?")
+                    .params(squadId, ctx.workspaceId())
+                    .query((rs, i) -> {
+                        if (rs.getTimestamp("archived_at") != null) {
+                            throw IssueApiException.badRequest("squad is archived");
+                        }
+                        return rs.getObject("leader_id", UUID.class);
+                    })
+                    .optional().orElseThrow(() -> IssueApiException.notFound("squad not found"));
+        } else {
+            agentId = IssueJsonSupport.parseUuidOrBadRequest(req.agentId(), "agent_id");
+        }
+        var target = quickCreate.requireTarget(request, ctx, agentId);
+        target.requireAttachments(req.attachmentIds());
+        if (!priority.isEmpty() || !dueDate.isEmpty()) {
+            target.requireVersion(DaemonCliVersion.QUICK_CREATE_FIELDS);
+        }
+        List<UUID> attachments = quickCreate.visibleAttachments(ctx, req.attachmentIds());
         UUID projectId = IssueJsonSupport.parseOptionalUuid(req.projectId(), "project_id");
         if (projectId != null) {
-            verifyProjectVisibleAndActive(ctx, projectId, false);
+            Boolean archived = jdbc.sql("SELECT archived_at IS NOT NULL FROM project WHERE id = ? AND workspace_id = ?")
+                    .params(projectId, ctx.workspaceId()).query(Boolean.class).optional().orElse(null);
+            if (archived == null || !IssueDomainProjection.isProjectVisible(ctx, projectId)) {
+                throw IssueApiException.badRequest("project not found");
+            }
+            if (archived) {
+                throw IssueApiException.conflict("project_archived", "project is archived; restore it before adding issues");
+            }
         }
         UUID parentIssueId = IssueJsonSupport.parseOptionalUuid(req.parentIssueId(), "parent_issue_id");
         if (parentIssueId != null && projection.loadIssueById(ctx, parentIssueId) == null) {
             throw IssueApiException.badRequest("parent issue not found in this workspace");
         }
-        List<UUID> attachmentIds = parseUuidList(req.attachmentIds(), "attachment_ids");
-
-        boolean hasAgent = req.agentId() != null && !req.agentId().isBlank();
-        boolean hasSquad = req.squadId() != null && !req.squadId().isBlank();
-        boolean hasRuntime = req.agentRuntimeId() != null && !req.agentRuntimeId().isBlank();
-        int targetModes = (hasAgent ? 1 : 0) + (hasSquad ? 1 : 0) + (hasRuntime ? 1 : 0);
-        if (targetModes != 1) {
-            throw IssueApiException.badRequest(
-                    "specify exactly one of agent_id, squad_id, or agent_runtime_id");
+        try {
+            var task = taskQueue.enqueueQuickCreateTask(new QuickCreateTaskEnqueueRequest(
+                    ctx.workspaceId(), ctx.userId(), agentId, squadId, prompt, priority, dueDate,
+                    projectId, parentIssueId, attachments, null));
+            return new QuickCreateResponse(task.id().toString());
+        } catch (ProjectAccessDeniedException denied) {
+            throw new IssueApiException(403, Map.of("reason_code", "project_access_blocked",
+                    "error", "the agent's owner is not a member of this private project"));
         }
-
-        UUID targetAgentId;
-        UUID targetRuntimeId;
-        UUID squadId = null;
-        boolean isLeaderTask = false;
-
-        if (hasRuntime) {
-            UUID rtId = IssueJsonSupport.parseUuidOrBadRequest(req.agentRuntimeId(), "agent_runtime_id");
-            RuntimeAccessCheck check = actors.checkRuntimeForQuickCreate(request, ctx, rtId);
-            if (!check.allowed()) {
-                throw IssueApiException.dispatchBlocked(check.blockReasonCode(), check.blockError());
-            }
-            targetRuntimeId = rtId;
-            targetAgentId = resolveOrLookupSystemAgentForRuntime(ctx.workspaceId(), rtId);
-        } else {
-            if (hasSquad) {
-                squadId = IssueJsonSupport.parseUuidOrBadRequest(req.squadId(), "squad_id");
-                targetAgentId = jdbc.sql("""
-                        SELECT leader_id FROM squad
-                        WHERE id = ? AND workspace_id = ? AND archived_at IS NULL
-                        """)
-                        .params(squadId, ctx.workspaceId())
-                        .query(UUID.class)
-                        .optional()
-                        .orElseThrow(() -> IssueApiException.dispatchBlocked(
-                                "target_unavailable", "squad not found or archived"));
-                isLeaderTask = true;
-            } else {
-                targetAgentId = IssueJsonSupport.parseUuidOrBadRequest(req.agentId(), "agent_id");
-            }
-            if (!actors.canInvokeAgent(request, ctx, targetAgentId)) {
-                throw IssueApiException.dispatchBlocked(
-                        "invocation_not_allowed", "you do not have permission to invoke this agent");
-            }
-            targetRuntimeId = verifyUserAgentReadyForQuickCreate(ctx.workspaceId(), targetAgentId);
-        }
-
-        UUID initiatorId = actors.invokeOriginator(request, ctx).userId();
-        UUID taskId = UuidV7.next();
-        ObjectNode taskContext = json.createObjectNode();
-        taskContext.put("type", "quick_create");
-        taskContext.put("workspace_id", ctx.workspaceId().toString());
-        taskContext.put("prompt", prompt);
-        if (!priority.isEmpty()) taskContext.put("priority", priority);
-        if (req.dueDate() != null && !req.dueDate().isBlank()) {
-            taskContext.put("due_date", req.dueDate().strip());
-        }
-        if (projectId != null) taskContext.put("project_id", projectId.toString());
-        if (parentIssueId != null) taskContext.put("parent_issue_id", parentIssueId.toString());
-        if (!attachmentIds.isEmpty()) {
-            ArrayNode arr = taskContext.putArray("attachment_ids");
-            attachmentIds.forEach(id -> arr.add(id.toString()));
-        }
-
-        int prioInt = priority.isEmpty() ? 2 : TaskQueueService.priorityToInt(priority);
-        boolean finalLeader = isLeaderTask;
-        UUID finalSquad = squadId;
-
-        transactions.executeWithoutResult(tx -> jdbc.sql("""
-                INSERT INTO agent_task_queue (
-                    id, agent_id, runtime_id, status, priority, context,
-                    is_leader_task, squad_id, usage_squad_id,
-                    initiator_user_id, originator_user_id, accountable_user_id,
-                    originator_source
-                ) VALUES (
-                    :id, :agent_id, :runtime_id, 'queued', :priority, :context::jsonb,
-                    :is_leader_task, :squad_id, :squad_id,
-                    :user_id, :user_id, :user_id,
-                    CASE WHEN :user_id::uuid IS NOT NULL THEN 'direct_human' ELSE 'unattributed' END
-                )
-                """)
-                .param("id", taskId)
-                .param("agent_id", targetAgentId)
-                .param("runtime_id", targetRuntimeId)
-                .param("priority", prioInt)
-                .param("context", taskContext.toString())
-                .param("is_leader_task", finalLeader)
-                .param("squad_id", finalSquad, Types.OTHER)
-                .param("user_id", initiatorId, Types.OTHER)
-                .update());
-
-        taskQueue.recordHumanDelegation(initiatorId, null);
-        IssueActorSupport.runPostCommit(() -> {
-            actors.publishRealtimeOnly(new WorkspaceEvent(
-                    "task:queued",
-                    ctx.workspaceId(),
-                    actor.type(),
-                    actor.id(),
-                    Map.of(
-                            "task_id", taskId.toString(),
-                            "agent_id", targetAgentId.toString(),
-                            "issue_id", "",
-                            "status", "queued"),
-                    null));
-            wakeupBroadcaster.notifyTaskAvailable(targetRuntimeId, targetAgentId, taskId);
-        });
-
-        return new QuickCreateResponse(taskId.toString());
     }
 
     // =========================================================================
@@ -2731,65 +2662,6 @@ class IssueWriteService {
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("Unable to sign collaboration ticket", e);
         }
-    }
-
-    private UUID resolveOrLookupSystemAgentForRuntime(UUID workspaceId, UUID runtimeId) {
-        UUID existing = jdbc.sql("""
-                SELECT id FROM agent
-                WHERE workspace_id = ? AND runtime_id = ? AND archived_at IS NULL
-                ORDER BY (kind = 'system') DESC, created_at ASC
-                LIMIT 1
-                """)
-                .params(workspaceId, runtimeId)
-                .query(UUID.class)
-                .optional()
-                .orElse(null);
-        if (existing != null) {
-            return existing;
-        }
-        String rtMode = jdbc.sql("SELECT runtime_mode FROM agent_runtime WHERE id = ?")
-                .param(runtimeId)
-                .query(String.class)
-                .optional()
-                .orElse("local");
-        UUID minted = UuidV7.next();
-        jdbc.sql("""
-                INSERT INTO agent (id, workspace_id, runtime_id, name, runtime_mode, kind, visibility, permission_mode)
-                VALUES (?, ?, ?, 'Quick Create Helper', ?, 'system', 'private', 'private')
-                """)
-                .params(minted, workspaceId, runtimeId, rtMode)
-                .update();
-        return minted;
-    }
-
-    private UUID verifyUserAgentReadyForQuickCreate(UUID workspaceId, UUID agentId) {
-        record AgRt(UUID runtimeId, boolean archived, String rtStatus) {}
-        AgRt row = jdbc.sql("""
-                SELECT a.runtime_id, (a.archived_at IS NOT NULL) AS archived, r.status AS rt_status
-                FROM agent a
-                LEFT JOIN agent_runtime r ON r.id = a.runtime_id
-                WHERE a.id = ? AND a.workspace_id = ? AND a.kind = 'user'
-                """)
-                .params(agentId, workspaceId)
-                .query((rs, i) -> new AgRt(
-                        rs.getObject("runtime_id", UUID.class),
-                        rs.getBoolean("archived"),
-                        rs.getString("rt_status")))
-                .optional()
-                .orElseThrow(() -> IssueApiException.dispatchBlocked("target_unavailable", "agent not found"));
-        if (row.archived()) {
-            throw IssueApiException.dispatchBlocked("target_unavailable", "agent is archived");
-        }
-        if (row.runtimeId() == null) {
-            throw IssueApiException.dispatchBlocked("runtime_unusable", "agent has no runtime");
-        }
-        if ("offline".equals(row.rtStatus())) {
-            throw IssueApiException.dispatchBlocked("runtime_offline", "agent runtime is offline");
-        }
-        if (!"online".equals(row.rtStatus())) {
-            throw IssueApiException.dispatchBlocked("runtime_unusable", "agent runtime is not available");
-        }
-        return row.runtimeId();
     }
 
     private void deleteS3UrlsBestEffort(List<String> urls) {

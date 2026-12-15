@@ -197,13 +197,15 @@ class CommentsAndSubIssuesIntegrationTest extends IssuesTestFixtureSupport {
         UUID agent = createUserAgent(ws, runtime, owner, "SubIssueAgent");
         UUID issueAtt = createUnboundAttachment(ws, "member", owner, "context.txt", "Original attachment payload");
 
+        String originalDownload = "/api/attachments/" + issueAtt + "/download";
+        String storedUrl = jdbc.queryForObject("SELECT url FROM attachment WHERE id=?", String.class, issueAtt);
         JsonNode sourceIssue = exchangeJson(
                 post("/api/issues"),
                 ownerToken,
                 ws,
                 Map.of(
                         "title", "Parent Investigation",
-                        "description", "Detailed reproduction notes",
+                        "description", "Detailed reproduction notes " + originalDownload,
                         "attachment_ids", List.of(issueAtt.toString())),
                 201);
         UUID sourceIssueId = UUID.fromString(sourceIssue.path("id").asText());
@@ -212,7 +214,7 @@ class CommentsAndSubIssuesIntegrationTest extends IssuesTestFixtureSupport {
                 post("/api/issues/" + sourceIssueId + "/comments"),
                 ownerToken,
                 ws,
-                Map.of("content", "Let's split out the caching bug into a sub-issue"),
+                Map.of("content", "Let's split out the caching bug into a sub-issue " + storedUrl),
                 201);
         String commentId = anchorComment.path("id").asText();
 
@@ -306,9 +308,19 @@ class CommentsAndSubIssuesIntegrationTest extends IssuesTestFixtureSupport {
                 Map.of(
                         "mode", "agent",
                         "capture_token", captureToken,
-                        "agent", Map.of("prompt", "Extract caching sub-issue", "agent_id", agent.toString())),
+                        "quick_create", Map.of("prompt", "Extract caching sub-issue", "agent_id", agent.toString())),
                 202);
         UUID firstTaskId = UUID.fromString(agentSub.path("task_id").asText());
+        JsonNode snapshot = json.readTree(jdbc.queryForObject(
+                "SELECT snapshot::text FROM issue_source_context WHERE origin_task_id = ?", String.class, firstTaskId));
+        JsonNode copy = snapshot.path("source_issue").path("attachments").get(0);
+        assertThat(copy.path("source_attachment_id").asText()).isEqualTo(issueAtt.toString());
+        String copyDownload = "/api/attachments/" + UUID.fromString(copy.path("id").asText()) + "/download";
+        assertThat(copyDownload).isNotEqualTo(originalDownload);
+        assertThat(snapshot.path("source_issue").path("description").asText())
+                .isEqualTo("Detailed reproduction notes " + copyDownload);
+        assertThat(snapshot.path("comment_thread").get(0).path("content").asText())
+                .isEqualTo("Let's split out the caching bug into a sub-issue " + copyDownload);
 
         // Mark first task failed so retry-source-context is permitted
         jdbc.update(
@@ -321,7 +333,20 @@ class CommentsAndSubIssuesIntegrationTest extends IssuesTestFixtureSupport {
                 ws,
                 null,
                 202);
-        assertThat(retried.path("task_id").asText()).isNotBlank().isNotEqualTo(firstTaskId.toString());
+        UUID child = UUID.fromString(retried.path("id").asText());
+        assertThat(child).isNotEqualTo(firstTaskId);
+        assertThat(retried.path("status").asText()).isEqualTo("queued");
+        assertThat(retried.path("agent_id").asText()).isEqualTo(agent.toString());
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM agent_task_queue q
+                JOIN issue_source_context c ON c.origin_task_id = q.id
+                WHERE q.id = ? AND q.rerun_of_task_id = ? AND q.force_fresh_session
+                  AND q.retry_of_task_id IS NULL AND q.context->>'source_context_id' = c.id::text
+                  AND q.context->>'requester_id' = ? AND q.originator_user_id = ? AND q.accountable_user_id = ?
+                """, Integer.class, child, firstTaskId, owner.toString(), owner, owner)).isEqualTo(1);
+        var denied = exchangeJson(post("/api/tasks/" + firstTaskId + "/retry-source-context"),
+                ownerToken, ws, null, 409);
+        assertThat(denied.path("code").asText()).isEqualTo("source_context_retry_unavailable");
     }
 
     @Test

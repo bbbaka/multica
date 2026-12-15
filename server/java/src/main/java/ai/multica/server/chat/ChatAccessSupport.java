@@ -1,5 +1,6 @@
 package ai.multica.server.chat;
 
+import ai.multica.server.tasks.AgentRuntimeReadiness;
 import static java.util.stream.Collectors.groupingBy;
 
 import ai.multica.server.GoDuration;
@@ -58,12 +59,6 @@ public class ChatAccessSupport {
         }
     }
 
-    public record AgentReadiness(boolean ready, String code, String message) {
-        public static AgentReadiness ok() {
-            return new AgentReadiness(true, null, null);
-        }
-    }
-
     public record TurnTaskContext(
             UUID taskId,
             UUID chatSessionId,
@@ -75,6 +70,7 @@ public class ChatAccessSupport {
             SessionRow session) {}
 
     private final JdbcClient jdbc;
+    private final AgentRuntimeReadiness readiness;
     private final CloudFrontCookies signer;
     private final boolean localStorage;
     private final boolean cdnConfigured;
@@ -82,8 +78,10 @@ public class ChatAccessSupport {
     private final String publicBaseUrl;
     private final Duration downloadTtl;
 
-    public ChatAccessSupport(JdbcClient jdbc, CloudFrontCookies signer, Environment env) {
+    public ChatAccessSupport(JdbcClient jdbc, CloudFrontCookies signer, Environment env,
+            AgentRuntimeReadiness readiness) {
         this.jdbc = jdbc;
+        this.readiness = readiness;
         this.signer = signer;
         this.localStorage = env.getProperty("S3_BUCKET", "").isEmpty();
         this.cdnConfigured = !env.getProperty("CLOUDFRONT_DOMAIN", "").isEmpty();
@@ -371,25 +369,18 @@ public class ChatAccessSupport {
                 .orElse(null);
     }
 
-    public AgentReadiness checkAgentReadiness(AgentRow agent) {
-        if (agent.archivedAt() != null) {
-            return new AgentReadiness(false, "agent_archived", "chat agent is archived");
+    public void requireChatRuntime(AgentRow agent) {
+        var verdict = readiness.evaluate(agent.workspaceId(), agent.ownerId(), agent.runtimeId());
+        if (verdict.blocked()) {
+            String message = switch (verdict.reasonCode()) {
+                case "agent_runtime_required" -> "the target needs a runtime";
+                case "runtime_access_denied" -> "the target cannot run on this runtime";
+                case "runtime_profile_missing" -> "the target's agent CLI is missing a runtime profile on its machine";
+                case "runtime_unusable" -> "the target's agent CLI cannot run on its machine";
+                default -> "the target is unavailable";
+            };
+            throw ChatApiException.dispatchBlocked(409, verdict.reasonCode(), message);
         }
-        if (agent.runtimeId() == null) {
-            return new AgentReadiness(false, "no_runtime", "agent has no runtime configured");
-        }
-        String rtStatus = jdbc.sql("SELECT status FROM agent_runtime WHERE id = ?")
-                .param(agent.runtimeId())
-                .query(String.class)
-                .optional()
-                .orElse(null);
-        if (rtStatus == null) {
-            return new AgentReadiness(false, "no_runtime", "agent runtime not found");
-        }
-        if ("offline".equalsIgnoreCase(rtStatus)) {
-            return new AgentReadiness(false, "runtime_offline", "agent runtime is offline");
-        }
-        return AgentReadiness.ok();
     }
 
     public void requireChatProjectVisible(

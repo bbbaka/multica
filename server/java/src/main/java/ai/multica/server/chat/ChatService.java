@@ -1023,10 +1023,7 @@ public class ChatService {
         if (agent.archivedAt() != null) {
             throw ChatApiException.of(409, "chat agent is archived");
         }
-        var readiness = access.checkAgentReadiness(agent);
-        if (!readiness.ready()) {
-            throw ChatApiException.dispatchBlocked(409, readiness.code(), readiness.message());
-        }
+        access.requireChatRuntime(agent);
         if (!access.canInvokeAgent(request, ctx, agent)) {
             throw ChatApiException.dispatchBlocked(
                     403, "invocation_not_allowed", "you do not have permission to invoke this agent");

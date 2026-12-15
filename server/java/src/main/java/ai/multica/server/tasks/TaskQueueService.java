@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -80,6 +81,15 @@ public class TaskQueueService {
     private static final String CREATE_DEFERRED_CHANNEL_ISSUE_TASK =
             AGENT_SQL.statement("CreateDeferredChannelIssueTask");
     private static final String CANCEL_AGENT_TASK = AGENT_SQL.statement("CancelAgentTask", "id");
+    private static final SqlcQueries SOURCE_SQL = SqlcQueries.load("source_context.sql");
+    private static final String GET_PENDING_BY_TASK =
+            SOURCE_SQL.statement("GetPendingIssueSourceContextByOriginTask");
+    private static final String TRANSFER_PENDING_TASK =
+            SOURCE_SQL.statement("TransferPendingIssueSourceContextTask");
+    private static final String LOCK_AGENT_FOR_TASK_ENQUEUE = AGENT_SQL.statement("LockAgentForTaskEnqueue", "id");
+    private static final String CREATE_MANUAL_QUICK_CREATE_RETRY =
+            AGENT_SQL.statement("CreateManualQuickCreateRetryTask");
+    private static final String CREATE_QUICK_CREATE_TASK = AGENT_SQL.statement("CreateQuickCreateTask");
     private static final String CANCEL_AGENT_TASK_BY_USER = AGENT_SQL.statement("CancelAgentTaskByUser", "id");
     private static final String CANCEL_AGENT_TASK_WITH_REASON = AGENT_SQL.statement("CancelAgentTaskWithReason");
     private static final String CANCEL_QUEUED_AGENT_TASK = AGENT_SQL.statement("CancelQueuedAgentTask");
@@ -565,6 +575,74 @@ public class TaskQueueService {
             publishQueuedTaskPostCommit(req.workspaceId(), created);
         }
         return created;
+    }
+
+    public TaskRecord enqueueQuickCreateTask(QuickCreateTaskEnqueueRequest req) {
+        UUID workspaceId = req.workspaceId();
+        AgentRow agent = loadAvailableAgentInWorkspace(workspaceId, req.agentId());
+        TaskAttribution attribution = attributionResolver.applyAttributionFallback(
+                workspaceId, TaskAttribution.directHuman(req.requesterId(), null, null), agent);
+        attributionResolver.guardRunProjectAccess(workspaceId, req.projectId(), attribution, agent.ownerId());
+        if (req.parentIssueId() != null) {
+            IssueRow parent = loadIssueInWorkspace(workspaceId, req.parentIssueId());
+            attributionResolver.guardRunProjectAccess(workspaceId, parent.projectId(), attribution, agent.ownerId());
+        }
+        SealedOverlay overlay = sealRuntimeOverlay(workspaceId, attribution, agent);
+        // Queue priority is independent of the requested issue priority stored in context.
+        TaskRecord created = jdbc.sql(CREATE_QUICK_CREATE_TASK)
+                .param("id", UuidV7.next())
+                .param("agent_id", agent.id())
+                .param("runtime_id", agent.runtimeId())
+                .param("priority", priorityToInt("high"))
+                .param("context", req.contextJson(json), Types.OTHER)
+                .param("usage_squad_id", req.squadId(), Types.OTHER)
+                .param("originator_user_id", req.requesterId())
+                .param("accountable_user_id", attribution.accountableUserId(), Types.OTHER)
+                .param("runtime_mcp_overlay", overlay.sealedOverlayJson(), Types.OTHER)
+                .param("runtime_connected_apps", overlay.connectedAppsJson(), Types.OTHER)
+                .param("originator_source", attribution.source(), Types.VARCHAR)
+                .param("trigger_evidence_kind", attribution.evidenceKind(), Types.VARCHAR)
+                .param("trigger_evidence_ref_id", attribution.evidenceRefId(), Types.OTHER)
+                .query((rs, i) -> TaskRecord.fromResultSet(rs))
+                .optional().orElseThrow(() -> new TaskNotFoundException("agent or workspace is gone"));
+        recordHumanDelegation(attribution);
+        publishQueuedTaskPostCommit(workspaceId, created);
+        return created;
+    }
+
+    public Optional<TaskRecord> retrySourceContextTask(
+            UUID workspaceId, UUID requesterId, UUID agentId, UUID previousId, UUID captureId) {
+        AgentRow agent = loadAvailableAgentInWorkspace(workspaceId, agentId);
+        SealedOverlay overlay = sealRuntimeOverlay(workspaceId, TaskAttribution.directHuman(requesterId, null, null), agent);
+        TaskRecord child = transactions.execute(tx -> {
+            // Only one retry can own this capture. Lock it before resolving the agent's current route.
+            UUID pending = jdbc.sql(GET_PENDING_BY_TASK)
+                    .param("workspace_id", workspaceId)
+                    .param("origin_task_id", previousId)
+                    .query((rs, i) -> rs.getObject("id", UUID.class))
+                    .optional().orElse(null);
+            if (!captureId.equals(pending)) return null;
+            jdbc.sql(LOCK_AGENT_FOR_TASK_ENQUEUE).param("id", agentId).query(UUID.class).single();
+            TaskRecord created = jdbc.sql(CREATE_MANUAL_QUICK_CREATE_RETRY)
+                    .param("actor_user_id", requesterId)
+                    .param("runtime_mcp_overlay", overlay.sealedOverlayJson(), Types.OTHER)
+                    .param("runtime_connected_apps", overlay.connectedAppsJson(), Types.OTHER)
+                    .param("new_task_id", UuidV7.next())
+                    .param("source_task_id", previousId)
+                    .query((rs, i) -> TaskRecord.fromResultSet(rs))
+                    .optional().orElse(null);
+            if (created == null) return null;
+            jdbc.sql(TRANSFER_PENDING_TASK)
+                    .param("workspace_id", workspaceId)
+                    .param("id", captureId)
+                    .param("old_task_id", previousId)
+                    .param("new_task_id", created.id())
+                    .query((rs, i) -> rs.getObject("id", UUID.class))
+                    .single();
+            return created;
+        });
+        if (child != null) publishQueuedTaskPostCommit(workspaceId, child);
+        return Optional.ofNullable(child);
     }
 
     public TaskRecord enqueueChatTask(ChatTaskEnqueueRequest req) {

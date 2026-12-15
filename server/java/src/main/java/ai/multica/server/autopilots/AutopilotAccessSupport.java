@@ -5,6 +5,7 @@ import ai.multica.server.auth.TaskActor;
 import ai.multica.server.autopilots.AutopilotModels.AutopilotRow;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
+import ai.multica.server.tasks.AgentRuntimeReadiness;
 import jakarta.servlet.http.HttpServletRequest;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -58,10 +59,13 @@ public class AutopilotAccessSupport {
     public static final String CODE_TRIGGER_FORBIDDEN = "autopilot_trigger_forbidden";
 
     private final JdbcClient jdbc;
+    private final AgentRuntimeReadiness readiness;
     private final TaskAccess taskAccess;
 
-    public AutopilotAccessSupport(JdbcClient jdbc, TaskAccess taskAccess) {
+    public AutopilotAccessSupport(JdbcClient jdbc, TaskAccess taskAccess,
+            AgentRuntimeReadiness readiness) {
         this.jdbc = jdbc;
+        this.readiness = readiness;
         this.taskAccess = taskAccess;
     }
 
@@ -506,37 +510,14 @@ public class AutopilotAccessSupport {
         if (agent.archivedAt() != null) {
             return new ReadinessVerdict(Availability.BLOCKED, "target_unavailable", prefix + "agent is archived");
         }
-        if (agent.runtimeId() == null) {
-            return new ReadinessVerdict(
-                    Availability.BLOCKED, "agent_runtime_required", prefix + "agent has no runtime bound");
-        }
-        record RuntimeState(String status, String visibility, UUID ownerId) {}
-        Optional<RuntimeState> rtOpt = jdbc.sql(
-                        "SELECT status, visibility, owner_id FROM agent_runtime WHERE id = :id")
-                .param("id", agent.runtimeId())
-                .query((rs, i) -> new RuntimeState(
-                        rs.getString("status"),
-                        rs.getString("visibility"),
-                        rs.getObject("owner_id", UUID.class)))
-                .optional();
-        if (rtOpt.isEmpty()) {
-            return new ReadinessVerdict(
-                    Availability.BLOCKED, "agent_runtime_required", prefix + "agent has no runtime bound");
-        }
-        RuntimeState rt = rtOpt.get();
-        if ("private".equals(rt.visibility()) && rt.ownerId() != null && !rt.ownerId().equals(agent.ownerId())) {
-            return new ReadinessVerdict(
-                    Availability.BLOCKED,
-                    "runtime_access_denied",
-                    "agent owner does not have access to the private runtime");
-        }
-        if ("online".equals(rt.status())) {
+        var verdict = readiness.evaluate(ap.workspaceId(), agent.ownerId(), agent.runtimeId());
+        if (verdict.availability() == AgentRuntimeReadiness.Availability.READY) {
             return new ReadinessVerdict(Availability.READY, "", "");
         }
-        return new ReadinessVerdict(
-                Availability.WAITABLE_OFFLINE,
-                "runtime_offline",
-                "agent runtime is " + rt.status() + " at dispatch time");
+        String detail = "agent_runtime_required".equals(verdict.reasonCode())
+                ? prefix + verdict.detail() : verdict.detail() + " at dispatch time";
+        return new ReadinessVerdict(verdict.blocked() ? Availability.BLOCKED : Availability.WAITABLE_OFFLINE,
+                verdict.reasonCode(), detail);
     }
 
     public boolean canMemberInvokeAgent(AgentInfo agent, UUID memberUserId, UUID workspaceId) {
