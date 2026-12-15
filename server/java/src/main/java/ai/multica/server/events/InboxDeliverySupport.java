@@ -196,6 +196,13 @@ public final class InboxDeliverySupport {
                 title, null, "system", null, Map.of()), facts);
     }
 
+    public boolean deliverQuickCreate(UUID workspace, UUID recipient, UUID agent, String type,
+            UUID issue, String title, String body, Map<String, ?> facts) {
+        return deliver(new DeliverParams(workspace, "member", recipient, type,
+                issue == null ? SEVERITY_ACTION_REQUIRED : SEVERITY_INFO, issue, title, body,
+                "agent", agent, Map.of()), facts);
+    }
+
     public boolean deliverAutopilotPause(UUID workspace, UUID recipient, String title, String body, Map<String, ?> facts) {
         return deliver(new DeliverParams(workspace, "member", recipient, "autopilot_paused", "attention", null,
                 title, body, "system", null, Map.of()), facts);

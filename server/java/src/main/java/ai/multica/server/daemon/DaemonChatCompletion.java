@@ -160,7 +160,7 @@ final class DaemonChatCompletion {
         return start < 0 ? "" : prefix.substring(0, start).stripTrailing();
     }
 
-    private static String decodeParagraphs(String value) {
+    static String decodeParagraphs(String value) {
         if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0 || !value.contains("\\n\\n")) return value;
         StringBuilder result = new StringBuilder(value.length());
         boolean paragraph = false;

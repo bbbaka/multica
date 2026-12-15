@@ -86,8 +86,9 @@ func compareRuntimeAdmission(t *testing.T, original, direct http.Handler) {
 					}
 					if code == 201 {
 						if fx.Count(t, `SELECT count(*) FROM agent_task_queue WHERE id=$1 AND agent_id=$2
-                            AND chat_session_id=$3 AND status='queued'`, id, agent, session) != 1 {
-							t.Fatal("accepted chat did not leave a queued task")
+                            AND chat_session_id=$3 AND status='queued'
+                        AND trigger_evidence_kind='chat' AND trigger_evidence_ref_id=$3`, id, agent, session) != 1 {
+							t.Fatal("accepted chat did not leave a queued task with chat evidence")
 						}
 					} else if code == 202 {
 						var row map[string]any

@@ -307,6 +307,22 @@ public class DaemonTaskPayloadHydrator {
         UUID project = ReadContext.parseId(context.path("project_id").asText());
         if (project != null) hydrateProject(out, workspace, project);
         String source = context.path("source_context_id").asText("");
+        UUID parentId = ReadContext.parseId(context.path("parent_issue_id").textValue());
+        if (parentId != null) {
+            String identifier = jdbc.sql("""
+                    SELECT w.issue_prefix || '-' || i.number FROM issue i JOIN workspace w ON w.id=i.workspace_id
+                    WHERE i.id=? AND i.workspace_id=?
+                    """).params(parentId, workspace).query(String.class).optional().orElse(null);
+            // A captured thread survives deletion of its source issue. Do not recreate the stale parent link.
+            if (identifier != null || source.isEmpty()) out.put("parent_issue_id", parentId.toString());
+            if (identifier != null) out.put("parent_issue_identifier", identifier);
+        }
+        UUID squadId = ReadContext.parseId(context.path("squad_id").textValue());
+        if (squadId != null) {
+            jdbc.sql("SELECT name FROM squad WHERE id=? AND workspace_id=? AND leader_id=?")
+                    .params(squadId, workspace, task.agentId()).query(String.class).optional()
+                    .ifPresent(name -> out.put("squad_id", squadId.toString()).put("squad_name", name));
+        }
         if (source.isEmpty()) return null;
         UUID capture = ReadContext.parseId(source);
         if (capture == null) return "Captured source context is invalid. Start again from the branch point.";

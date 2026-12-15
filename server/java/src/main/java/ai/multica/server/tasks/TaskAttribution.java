@@ -34,7 +34,7 @@ public record TaskAttribution(
     public static final String EVIDENCE_ISSUE_ASSIGNMENT = "issue_assignment";
     public static final String EVIDENCE_COMMENT = "comment";
     public static final String EVIDENCE_DOC_COMMENT = "doc_comment";
-    public static final String EVIDENCE_CHAT_SESSION = "chat_session";
+    public static final String EVIDENCE_CHAT_SESSION = "chat";
     public static final String EVIDENCE_QUICK_CREATE = "quick_create";
     public static final String EVIDENCE_AUTOPILOT_RUN = "autopilot_run";
     public static final String EVIDENCE_DELEGATED_FAILURE = "delegated_failure";

@@ -191,6 +191,8 @@ class IssueWriteService {
 
     record CreateIssueRequest(
             String title,
+            String originType,
+            String originId,
             String description,
             String status,
             String priority,
@@ -366,7 +368,8 @@ class IssueWriteService {
         if (!labelIds.isEmpty()) {
             verifyLabelsExistInWorkspace(ctx.workspaceId(), labelIds);
         }
-        List<UUID> attachmentIds = parseUuidList(body.attachmentIds(), "attachment_ids");
+        List<UUID> attachmentIds = quickCreate.visibleAttachments(ctx, body.attachmentIds());
+        var origin = IssueCreationOrigin.resolve(actor, body.originType(), body.originId());
         List<UUID> blockerIds = parseUuidList(
                 body.blockedBy() != null ? body.blockedBy() : body.blockedByIds(), "blocked_by");
         if (!blockerIds.isEmpty()) {
@@ -386,7 +389,6 @@ class IssueWriteService {
 
         String finalAssigneeType = assigneeType;
         UUID finalAssigneeId = assigneeId;
-        UUID requesterUserId = "member".equals(actor.type()) ? actor.userId() : null;
 
         IssueRow created = transactions.execute(tx -> {
             WakeupWrite.bind(jdbc, actor.type(), actor.id(), actor.sourceTaskId());
@@ -394,16 +396,17 @@ class IssueWriteService {
 
             int number = sourceContexts.allocateNextIssueNumberInTx(ctx.workspaceId());
             UUID issueId = UuidV7.next();
+            UUID requesterUserId = origin.requester(jdbc, actor);
 
             IssueRow inserted = jdbc.sql("""
                     INSERT INTO issue (
                         id, workspace_id, number, title, description, status, priority,
-                        assignee_type, assignee_id, creator_type, creator_id, requester_user_id,
+                        assignee_type, assignee_id, creator_type, creator_id, requester_user_id, origin_type, origin_id,
                         parent_issue_id, project_id, position, stage, start_date, due_date,
                         metadata, properties
                     ) VALUES (
                         :id, :workspace_id, :number, :title, :description, :status, :priority,
-                        :assignee_type, :assignee_id, :creator_type, :creator_id, :requester_user_id,
+                        :assignee_type, :assignee_id, :creator_type, :creator_id, :requester_user_id, :origin_type, :origin_id,
                         :parent_issue_id, :project_id, :position, :stage, :start_date, :due_date,
                         :metadata::jsonb, :properties::jsonb
                     )
@@ -421,6 +424,8 @@ class IssueWriteService {
                     .param("creator_type", actor.type())
                     .param("creator_id", actor.id())
                     .param("requester_user_id", requesterUserId, Types.OTHER)
+                    .param("origin_type", origin.type(), Types.VARCHAR)
+                    .param("origin_id", origin.id(), Types.OTHER)
                     .param("parent_issue_id", parentIssueId, Types.OTHER)
                     .param("project_id", projectId, Types.OTHER)
                     .param("position", position)
@@ -432,6 +437,7 @@ class IssueWriteService {
                     .query(projection::readIssueRow)
                     .single();
 
+            origin.attach(jdbc, actor, inserted.id(), attachmentIds);
             if (description != null && !description.isEmpty()) {
                 recordDescriptionRevisionInTx(
                         inserted.id(),
@@ -2176,7 +2182,7 @@ class IssueWriteService {
                   AND id = ANY(:ids::uuid[])
                   AND issue_id IS NULL
                   AND comment_id IS NULL
-                  AND chat_message_id IS NULL
+                  AND chat_message_id IS NULL AND source_context_id IS NULL
                   AND uploader_type = :utype
                   AND uploader_id = :uid
                 """)

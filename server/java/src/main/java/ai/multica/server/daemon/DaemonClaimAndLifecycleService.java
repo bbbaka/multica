@@ -233,6 +233,7 @@ public class DaemonClaimAndLifecycleService {
     private final RuntimeRedisStores stores;
     private final RuntimeChatRecovery chatRecovery;
     private final DaemonChatCompletion chatCompletion;
+    private final QuickCreateOutcome quickCreate;
     private final CommentReconciliation commentReconciliation;
     private final RuntimeTaskRecovery taskRecovery;
     private final PluginActionService pluginActions;
@@ -254,6 +255,7 @@ public class DaemonClaimAndLifecycleService {
             RuntimeRedisStores stores,
             RuntimeChatRecovery chatRecovery,
             DaemonChatCompletion chatCompletion,
+            QuickCreateOutcome quickCreate,
             CommentReconciliation commentReconciliation,
             RuntimeTaskRecovery taskRecovery,
             PluginActionService pluginActions,
@@ -276,6 +278,7 @@ public class DaemonClaimAndLifecycleService {
         this.stores = stores;
         this.chatRecovery = chatRecovery;
         this.chatCompletion = chatCompletion;
+        this.quickCreate = quickCreate;
         this.commentReconciliation = commentReconciliation;
         this.taskRecovery = taskRecovery;
         this.pluginActions = pluginActions;
@@ -2098,6 +2101,7 @@ public class DaemonClaimAndLifecycleService {
         if (completed.issueId() != null && !outputText.isBlank()) {
             maybeSynthesizeFallbackAgentComment(auth.workspaceId(), completed, outputText);
         }
+        RuntimeWorkers.stage("quick-create completion", () -> quickCreate.report(auth.workspaceId(), completed, outputText));
         reconcileAgentStatusAndPublish(auth.workspaceId(), completed.agentId());
         publishTaskLifecycleEvent(auth.workspaceId(), "task:completed", completed, Map.of());
         RuntimeWorkers.stage("reconcile completed comments",
@@ -2304,6 +2308,7 @@ public class DaemonClaimAndLifecycleService {
         if (retryPending) {
             taskRecovery.publishQueued(outcome.retry());
         } else {
+            RuntimeWorkers.stage("quick-create failure", () -> quickCreate.report(auth.workspaceId(), failed, ""));
             taskRecovery.recoverDelegation(failed);
             wakeupBroadcaster.notifyRuntimeMayHaveWork(auth.runtime().id());
         }

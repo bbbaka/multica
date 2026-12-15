@@ -2,6 +2,7 @@ package ai.multica.server.daemon;
 
 import ai.multica.server.UuidV7;
 import ai.multica.server.reads.SqlcQueries;
+import ai.multica.server.tasks.TaskAttribution;
 import ai.multica.server.tasks.TaskRecord;
 import java.sql.Types;
 import java.time.Duration;
@@ -138,7 +139,7 @@ final class RuntimeChatRecovery {
                     .param("accountable_user_id", item.author()).param("force_fresh_session", false)
                     .param("runtime_mcp_overlay", task.runtimeMcpOverlay(), Types.OTHER)
                     .param("runtime_connected_apps", task.runtimeConnectedApps(), Types.OTHER)
-                    .param("originator_source", "direct_human").param("trigger_evidence_kind", "chat_session")
+                    .param("originator_source", "direct_human").param("trigger_evidence_kind", TaskAttribution.EVIDENCE_CHAT_SESSION)
                     .param("trigger_evidence_ref_id", task.chatSessionId())
                     .param("fire_at", null, Types.TIMESTAMP_WITH_TIMEZONE)
                     .param("channel_context_revision", null, Types.BIGINT)

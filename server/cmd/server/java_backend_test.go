@@ -417,6 +417,9 @@ func TestJavaBackendParity(t *testing.T) {
 	t.Run("source-capture", func(t *testing.T) {
 		compareSourceCapture(t, original, direct)
 	})
+	t.Run("quick-create-outcome", func(t *testing.T) {
+		compareQuickCreateOutcome(t, original, direct)
+	})
 	t.Run("quick-create", func(t *testing.T) {
 		compareQuickCreate(t, original, direct)
 	})
