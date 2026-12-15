@@ -6,11 +6,12 @@ import ai.multica.server.channels.ChannelCryptoSupport.SecretBox;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
+import ai.multica.server.workers.ReplicaJob;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.net.URI;
-import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -24,8 +25,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -33,18 +34,19 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Bean;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.util.UriComponentsBuilder;
 
 /**
  * Implements the 5 account-scoped channel binding redeem routes and the 25 workspace-scoped
@@ -84,17 +86,19 @@ public class ChannelBindingAndPlatformService {
     private final Environment env;
     private final ApplicationEventPublisher events;
     private final HttpClient httpClient;
-    private final Map<UUID, LarkInstallSession> larkSessions = new ConcurrentHashMap<>();
+    private final LarkInstallSessions larkSessions;
 
     public ChannelBindingAndPlatformService(
             JdbcClient jdbc,
             TransactionTemplate txTemplate,
             Environment env,
-            ApplicationEventPublisher events) {
+            ApplicationEventPublisher events,
+            LarkInstallSessions larkSessions) {
         this.jdbc = jdbc;
         this.txTemplate = txTemplate;
         this.env = env;
         this.events = events;
+        this.larkSessions = larkSessions;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .followRedirects(HttpClient.Redirect.NEVER)
@@ -103,7 +107,7 @@ public class ChannelBindingAndPlatformService {
 
     // ── Shared DB row records ────────────────────────────────────────────────
 
-    private record ChannelInstallationRow(
+    record ChannelInstallationRow(
             UUID id,
             UUID workspaceId,
             UUID agentId,
@@ -111,7 +115,6 @@ public class ChannelBindingAndPlatformService {
             String configJson,
             UUID installerUserId,
             String status,
-            Timestamp firstMessageReceivedAt,
             Timestamp installedAt,
             Timestamp createdAt,
             Timestamp updatedAt) {}
@@ -147,35 +150,6 @@ public class ChannelBindingAndPlatformService {
         }
     }
 
-    private static final class LarkInstallSession {
-        final UUID sessionId;
-        final UUID workspaceId;
-        final UUID agentId;
-        final UUID initiatorUserId;
-        volatile String region;
-        volatile String status; // pending | success | error
-        volatile UUID installationId;
-        volatile String errorReason;
-        volatile String errorMessage;
-        final Instant expiresAt;
-
-        LarkInstallSession(
-                UUID sessionId,
-                UUID workspaceId,
-                UUID agentId,
-                UUID initiatorUserId,
-                String region,
-                Instant expiresAt) {
-            this.sessionId = sessionId;
-            this.workspaceId = workspaceId;
-            this.agentId = agentId;
-            this.initiatorUserId = initiatorUserId;
-            this.region = region;
-            this.status = "pending";
-            this.expiresAt = expiresAt;
-        }
-    }
-
     private ChannelInstallationRow mapInstallation(ResultSet rs, int rowNum) throws SQLException {
         return new ChannelInstallationRow(
                 rs.getObject("id", UUID.class),
@@ -185,7 +159,6 @@ public class ChannelBindingAndPlatformService {
                 rs.getString("config"),
                 rs.getObject("installer_user_id", UUID.class),
                 rs.getString("status"),
-                rs.getTimestamp("first_message_received_at"),
                 rs.getTimestamp("installed_at"),
                 rs.getTimestamp("created_at"),
                 rs.getTimestamp("updated_at"));
@@ -271,7 +244,8 @@ public class ChannelBindingAndPlatformService {
 
     private void reclaimDeadSlot(String channelType, String appId, UUID workspaceId, UUID agentId) {
         jdbc.sql(RECLAIM_DEAD_SLOT_SQL)
-                .params(channelType, appId, workspaceId, agentId)
+                .param("channel_type", channelType).param("app_id", appId)
+                .param("workspace_id", workspaceId).param("agent_id", agentId)
                 .query((rs, row) -> rs.getObject(1, UUID.class))
                 .list();
     }
@@ -449,59 +423,46 @@ public class ChannelBindingAndPlatformService {
             return Map.of("installations", List.of(), "configured", false, "install_supported", false);
         }
         boolean isAdmin = "owner".equals(ctx.role()) || "admin".equals(ctx.role());
-        List<AgentSummary> agents = jdbc.sql("""
-                SELECT id, workspace_id, name, owner_id, visibility, archived_at
-                FROM agent WHERE workspace_id = ?
-                """)
-                .param(ctx.workspaceId())
-                .query((rs, row) -> new AgentSummary(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("workspace_id", UUID.class),
-                        rs.getString("name"),
-                        rs.getObject("owner_id", UUID.class),
-                        rs.getString("visibility"),
-                        rs.getTimestamp("archived_at")))
-                .list();
-        Set<UUID> availableAgents = new LinkedHashSet<>();
-        Set<UUID> visibleAgents = new LinkedHashSet<>();
-        for (AgentSummary a : agents) {
-            availableAgents.add(a.id());
-            if (isAdmin
-                    || !"private".equals(a.visibility())
-                    || (a.ownerId() != null && a.ownerId().equals(ctx.userId()))) {
-                visibleAgents.add(a.id());
-            }
-        }
-
+        Map<UUID, Boolean> agents = dingTalkAgents(ctx);
         Map<UUID, List<String>> boundIdsByInstallation = new LinkedHashMap<>();
-        jdbc.sql("""
-                SELECT installation_id, channel_user_id
-                FROM channel_user_binding
-                WHERE workspace_id = ? AND multica_user_id = ? AND channel_type = 'dingtalk'
-                ORDER BY bound_at DESC, id ASC
-                """)
-                .params(ctx.workspaceId(), ctx.userId())
-                .query((rs, row) -> {
-                    UUID instId = rs.getObject("installation_id", UUID.class);
-                    boundIdsByInstallation
-                            .computeIfAbsent(instId, k -> new ArrayList<>())
-                            .add(rs.getString("channel_user_id"));
-                    return 1;
-                })
-                .list();
+        if (isAdmin) {
+            jdbc.sql(DINGTALK_SQL.statement("ListDingTalkUserBindingsForMember"))
+                    .param("workspace_id", ctx.workspaceId()).param("multica_user_id", ctx.userId())
+                    .query((rs, row) -> {
+                        UUID instId = rs.getObject("installation_id", UUID.class);
+                        boundIdsByInstallation
+                                .computeIfAbsent(instId, k -> new ArrayList<>())
+                                .add(rs.getString("channel_user_id"));
+                        return 1;
+                    })
+                    .list();
+        }
 
         List<ChannelInstallationRow> rows = listChannelInstallations(ctx.workspaceId(), "dingtalk");
         List<Map<String, Object>> out = new ArrayList<>();
         for (ChannelInstallationRow row : rows) {
-            if (!isAdmin && !visibleAgents.contains(row.agentId())) {
+            if (!isAdmin && !agents.getOrDefault(row.agentId(), false)) {
                 continue;
             }
             out.add(toDingTalkInstallationResponse(
                     row,
-                    availableAgents.contains(row.agentId()),
+                    agents.containsKey(row.agentId()),
                     boundIdsByInstallation.get(row.id())));
         }
         return Map.of("installations", out, "configured", true, "install_supported", true);
+    }
+
+    private Map<UUID, Boolean> dingTalkAgents(ReadContext ctx) {
+        Map<UUID, Boolean> agents = new LinkedHashMap<>();
+        jdbc.sql("""
+                SELECT a.id, a.owner_id = :user OR (a.permission_mode = 'public_to' AND EXISTS (
+                    SELECT 1 FROM agent_invocation_target t WHERE t.agent_id = a.id AND
+                      (t.target_type = 'workspace' OR (t.target_type = 'member' AND t.target_id = :user))
+                )) AS visible FROM agent a WHERE a.workspace_id = :workspace AND a.kind = 'user'
+                """)
+                .param("user", ctx.userId()).param("workspace", ctx.workspaceId())
+                .query((rs, row) -> agents.put(rs.getObject("id", UUID.class), rs.getBoolean("visible"))).list();
+        return agents;
     }
 
     private Map<String, Object> toDingTalkInstallationResponse(
@@ -528,80 +489,46 @@ public class ChannelBindingAndPlatformService {
         if (box == null) {
             Map<String, Object> unconf = new LinkedHashMap<>();
             unconf.put("groups", List.of());
-            unconf.put("group_discovery_supported", false);
+            unconf.put("group_discovery_supported", true);
             unconf.put("inactive_group_counts", Map.of());
             unconf.put("bot_identities", Map.of());
             return unconf;
         }
 
         String activity = request.getParameter("activity");
-        boolean includeInactive = "inactive".equals(activity);
-        if (activity != null && !activity.isEmpty() && !includeInactive && !"active".equals(activity)) {
-            throw new ChannelApiException(400, "invalid activity");
+        boolean includeInactive = activity != null && "inactive".equals(activity.strip());
+        if (activity != null && !activity.isBlank() && !includeInactive) {
+            throw new ChannelApiException(400, "activity must be inactive when provided");
         }
-        String instParam = request.getParameter("installation_id");
-        UUID filterInstallationId = null;
-        if (instParam != null && !instParam.isBlank()) {
-            filterInstallationId = ChannelCryptoSupport.parseUuidOrBadRequest(instParam, "installation_id");
-            ChannelInstallationRow inst =
-                    getInstallationInWorkspace(filterInstallationId, ctx.workspaceId(), "dingtalk");
-            if (inst == null) {
-                throw new ChannelApiException(404, "dingtalk installation not found");
+        boolean isAdmin = "owner".equals(ctx.role()) || "admin".equals(ctx.role());
+        Map<UUID, Boolean> agents = isAdmin ? Map.of() : dingTalkAgents(ctx);
+        int limit = 0;
+        int offset = 0;
+        UUID filter = new UUID(0, 0);
+        boolean mayList = true;
+        if (includeInactive) {
+            String raw = request.getParameter("installation_id");
+            if (raw == null || raw.isBlank()) {
+                throw new ChannelApiException(400, "installation_id is required for inactive groups");
             }
-        } else if (includeInactive) {
-            throw new ChannelApiException(400, "installation_id is required for inactive groups");
+            filter = ChannelCryptoSupport.parseUuidOrBadRequest(raw, "installation_id");
+            limit = parseBoundedIntParam(request.getParameter("limit"), 20, 1, 100, "limit");
+            offset = parseBoundedIntParam(request.getParameter("offset"), 0, 0, Integer.MAX_VALUE, "offset");
+            var inst = getInstallationInWorkspace(filter, ctx.workspaceId(), "dingtalk");
+            mayList = inst != null && "active".equals(inst.status()) && (isAdmin || agents.getOrDefault(inst.agentId(), false));
         }
-
-        int limit = parseBoundedIntParam(request.getParameter("limit"), includeInactive ? 20 : 0, 0, 100, "limit");
-        if (includeInactive && limit == 0) {
-            limit = 20;
-        }
-        int offset = parseBoundedIntParam(request.getParameter("offset"), 0, 0, 1_000_000, "offset");
-
         Timestamp activeSince = Timestamp.from(Instant.now().minus(Duration.ofDays(90)));
-        UUID filterInstParam = filterInstallationId == null ? new UUID(0, 0) : filterInstallationId;
-        boolean filterByInst = filterInstallationId != null;
-
+        Map<String, Object> scope = Map.of("workspace_id", ctx.workspaceId(), "filter_by_agent", false,
+                "agent_id", new UUID(0, 0));
         Map<String, List<Map<String, Object>>> botsByConv = new LinkedHashMap<>();
         Map<String, String> titleByConv = new LinkedHashMap<>();
 
         int queryLimit = limit > 0 ? limit + 1 : 0;
-        List<Map<String, Object>> presences = jdbc.sql("""
-                SELECT
-                    presence.conversation_id,
-                    presence.conversation_title,
-                    presence.installation_id,
-                    installation.agent_id,
-                    COALESCE(identity.bot_name, presence.bot_name)::text AS bot_name,
-                    COALESCE(identity.bot_identity_issue, presence.bot_identity_issue)::text AS bot_identity_issue,
-                    presence.last_active_at,
-                    presence.mention_count
-                FROM dingtalk_group_presence presence
-                JOIN channel_installation installation ON installation.id = presence.installation_id
-                LEFT JOIN dingtalk_bot_identity identity ON identity.installation_id = presence.installation_id
-                WHERE installation.workspace_id = ?
-                  AND installation.channel_type = 'dingtalk'
-                  AND installation.status = 'active'
-                  AND (NOT ?::boolean OR installation.id = ?)
-                  AND (
-                      (NOT ?::boolean AND presence.last_active_at >= ?)
-                      OR (?::boolean AND (presence.last_active_at < ? OR presence.last_active_at IS NULL))
-                  )
-                ORDER BY presence.last_active_at DESC NULLS LAST, presence.conversation_title ASC,
-                         presence.conversation_id ASC, installation.installed_at ASC, installation.id ASC
-                LIMIT NULLIF(?::integer, 0)
-                OFFSET ?::integer
-                """)
-                .params(
-                        ctx.workspaceId(),
-                        filterByInst,
-                        filterInstParam,
-                        includeInactive,
-                        activeSince,
-                        includeInactive,
-                        activeSince,
-                        queryLimit,
-                        offset)
+        List<Map<String, Object>> presences = !mayList ? List.of()
+                : jdbc.sql(DINGTALK_SQL.statement("ListDingTalkGroupPresencesByWorkspace"))
+                .params(scope).param("filter_by_installation", includeInactive).param("filter_installation_id", filter)
+                .param("include_inactive", includeInactive).param("active_since", activeSince)
+                .param("page_limit", queryLimit).param("page_offset", offset)
                 .query((rs, row) -> {
                     Map<String, Object> m = new LinkedHashMap<>();
                     m.put("conversation_id", rs.getString("conversation_id"));
@@ -624,6 +551,7 @@ public class ChannelBindingAndPlatformService {
         }
 
         for (Map<String, Object> p : presences) {
+            if (!isAdmin && !agents.getOrDefault(UUID.fromString((String) p.get("agent_id")), false)) continue;
             String convId = (String) p.get("conversation_id");
             titleByConv.putIfAbsent(convId, (String) p.get("conversation_title"));
             Map<String, Object> bot = new LinkedHashMap<>();
@@ -641,23 +569,18 @@ public class ChannelBindingAndPlatformService {
             Map<String, Object> g = new LinkedHashMap<>();
             g.put("conversation_id", e.getKey());
             g.put("conversation_title", titleByConv.getOrDefault(e.getKey(), ""));
+            e.getValue().sort(Comparator.comparing(bot -> (String) bot.get("installation_id")));
             g.put("bots", e.getValue());
             groups.add(g);
         }
 
+        groups.sort(Comparator.<Map<String, Object>, Boolean>comparing(g -> g.get("conversation_title").equals(""))
+                .thenComparing(g -> (String) g.get("conversation_title")).thenComparing(g -> (String) g.get("conversation_id")));
         Map<String, Long> inactiveCounts = new LinkedHashMap<>();
-        jdbc.sql("""
-                SELECT presence.installation_id, count(*)::bigint AS group_count
-                FROM dingtalk_group_presence presence
-                JOIN channel_installation installation ON installation.id = presence.installation_id
-                WHERE installation.workspace_id = ?
-                  AND installation.channel_type = 'dingtalk'
-                  AND installation.status = 'active'
-                  AND (presence.last_active_at < ? OR presence.last_active_at IS NULL)
-                GROUP BY presence.installation_id
-                """)
-                .params(ctx.workspaceId(), activeSince)
+        jdbc.sql(DINGTALK_SQL.statement("CountInactiveDingTalkGroupPresencesByWorkspace"))
+                .params(scope).param("active_since", activeSince)
                 .query((rs, row) -> {
+                    if (!isAdmin && !agents.getOrDefault(rs.getObject("agent_id", UUID.class), false)) return 0;
                     inactiveCounts.put(
                             rs.getObject("installation_id", UUID.class).toString(), rs.getLong("group_count"));
                     return 1;
@@ -665,17 +588,10 @@ public class ChannelBindingAndPlatformService {
                 .list();
 
         Map<String, Map<String, Object>> botIdentities = new LinkedHashMap<>();
-        jdbc.sql("""
-                SELECT installation.id AS installation_id, installation.agent_id,
-                       identity.bot_name, identity.bot_identity_issue
-                FROM channel_installation installation
-                JOIN dingtalk_bot_identity identity ON identity.installation_id = installation.id
-                WHERE installation.workspace_id = ?
-                  AND installation.channel_type = 'dingtalk'
-                  AND installation.status = 'active'
-                """)
-                .param(ctx.workspaceId())
+        jdbc.sql(DINGTALK_SQL.statement("ListDingTalkBotIdentitiesByWorkspace"))
+                .params(scope)
                 .query((rs, row) -> {
+                    if (!isAdmin && !agents.getOrDefault(rs.getObject("agent_id", UUID.class), false)) return 0;
                     String instId = rs.getObject("installation_id", UUID.class).toString();
                     Map<String, Object> b = new LinkedHashMap<>();
                     b.put("installation_id", instId);
@@ -707,13 +623,8 @@ public class ChannelBindingAndPlatformService {
         requireSecretBox("MULTICA_DINGTALK_SECRET_KEY", "dingtalk_not_configured", "dingtalk");
 
         UUID installationId = ChannelCryptoSupport.parseUuidOrBadRequest(installationIdRaw, "installation id");
-        String conversationId;
-        try {
-            conversationId = URLDecoder.decode(conversationIdRaw == null ? "" : conversationIdRaw, StandardCharsets.UTF_8)
-                    .strip();
-        } catch (IllegalArgumentException e) {
-            throw new ChannelApiException(400, "invalid conversation id");
-        }
+        // Spring already URL-decodes path variables. Literal "+" is legal in a conversation id.
+        String conversationId = conversationIdRaw == null ? "" : conversationIdRaw.strip();
         if (conversationId.isEmpty()) {
             throw new ChannelApiException(400, "conversation id is required");
         }
@@ -787,7 +698,8 @@ public class ChannelBindingAndPlatformService {
                 UUID oldInstId = (UUID) currentForAgent.get(0).get("id");
                 if (!clientId.equals(oldAppId)) {
                     jdbc.sql(DELETE_DINGTALK_FOR_REPLACEMENT_SQL)
-                            .params(oldInstId, ctx.workspaceId(), agentId)
+                            .param("installation_id", oldInstId).param("workspace_id", ctx.workspaceId())
+                            .param("agent_id", agentId)
                             .query((rs, row) -> rs.getObject(1, UUID.class))
                             .list();
                 }
@@ -884,8 +796,10 @@ public class ChannelBindingAndPlatformService {
             m.put("bot_open_id", cfg.path("bot_open_id").asText(""));
             m.put("installer_user_id", row.installerUserId().toString());
             m.put("status", row.status());
-            if (row.firstMessageReceivedAt() != null) {
-                m.put("first_message_received_at", ChannelCryptoSupport.formatTimestamp(row.firstMessageReceivedAt()));
+            Timestamp firstMessage = ChannelCryptoSupport.parseOptionalIsoTimestamp(
+                    cfg.path("first_message_received_at").asText(null));
+            if (firstMessage != null) {
+                m.put("first_message_received_at", ChannelCryptoSupport.formatTimestamp(firstMessage));
             }
             m.put("region", cfg.path("region").asText("feishu"));
             m.put("installed_at", ChannelCryptoSupport.formatTimestamp(row.installedAt()));
@@ -930,7 +844,7 @@ public class ChannelBindingAndPlatformService {
 
         JsonNode json;
         try {
-            HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = httpClient.send(req, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                 throw new ChannelApiException(502, "failed to start Lark app registration");
             }
@@ -944,183 +858,176 @@ public class ChannelBindingAndPlatformService {
             throw new ChannelApiException(502, "failed to start Lark app registration");
         }
 
+        if (json == null || !json.path("error").asText("").isEmpty()) {
+            throw new ChannelApiException(502, "failed to start Lark app registration");
+        }
         String deviceCode = json.path("device_code").asText("").strip();
         String verificationUri = json.path("verification_uri_complete")
-                .asText(json.path("verification_uri").asText(""))
+                .asText("")
                 .strip();
         if (deviceCode.isEmpty() || verificationUri.isEmpty()) {
             throw new ChannelApiException(502, "Lark registration response missing device_code");
         }
-        int expiresIn = Math.max(60, json.path("expires_in").asInt(600));
-        int pollInterval = Math.max(1, json.path("interval").asInt(3));
-
-        String sep = verificationUri.contains("?") ? "&" : "?";
-        String qrUrl = verificationUri
-                + sep
-                + "from=sdk&tp=sdk&source=go-sdk/multica&name="
-                + URLEncoder.encode(agent.name() + " - Multica", StandardCharsets.UTF_8);
-
-        UUID sessionId = UuidV7.generate();
-        LarkInstallSession session = new LarkInstallSession(
-                sessionId,
-                ctx.workspaceId(),
-                agentId,
-                ctx.userId(),
-                region,
-                Instant.now().plusSeconds(expiresIn));
-        larkSessions.put(sessionId, session);
-
-        long pollMillis = Long.parseLong(
-                ChannelCryptoSupport.propOrDefault(env, "MULTICA_LARK_POLL_INTERVAL_MS", String.valueOf(pollInterval * 1000L)));
-        Thread.ofVirtual()
-                .name("lark-install-poller-" + sessionId)
-                .start(() -> runLarkInstallPoller(session, deviceCode, box, Math.max(50L, pollMillis)));
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("session_id", sessionId.toString());
-        out.put("qr_code_url", qrUrl);
-        out.put("expires_in_seconds", expiresIn);
-        out.put("poll_interval_seconds", pollInterval);
-        return out;
+        int expiresIn = json.path("expires_in").asInt();
+        if (expiresIn <= 0) expiresIn = json.path("expire_in").asInt();
+        if (expiresIn <= 0) expiresIn = 600;
+        int pollInterval = json.path("interval").asInt();
+        if (pollInterval <= 0) pollInterval = 5;
+        String name = agent.name().strip();
+        String qrUrl;
+        try {
+            var link = UriComponentsBuilder.fromUri(URI.create(verificationUri));
+            qrUrl = link.replaceQueryParam("from", "sdk").replaceQueryParam("tp", "sdk")
+                    .replaceQueryParam("source", "go-sdk%2Fmultica")
+                    .replaceQueryParam("name", URLEncoder.encode(name.isEmpty() ? "Multica" : name + " - Multica",
+                            StandardCharsets.UTF_8)).build(true).toUriString();
+        } catch (IllegalArgumentException invalid) {
+            throw new ChannelApiException(502, "Lark registration response contained an invalid URL");
+        }
+        long pollMillis = env.getProperty("MULTICA_LARK_POLL_INTERVAL_MS", Long.class, pollInterval * 1000L);
+        String sessionId = larkSessions.begin(ctx, agentId, region, deviceCode, expiresIn, Math.max(50, pollMillis), box);
+        return Map.of("session_id", sessionId, "qr_code_url", qrUrl,
+                "expires_in_seconds", expiresIn, "poll_interval_seconds", pollInterval);
     }
 
-    private void runLarkInstallPoller(
-            LarkInstallSession session, String deviceCode, SecretBox box, long pollMillis) {
-        while (Instant.now().isBefore(session.expiresAt)) {
-            try {
-                Thread.sleep(pollMillis);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+    @Bean
+    ReplicaJob larkInstallPoll() {
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        return new ReplicaJob("lark_install_poll", Duration.ZERO, Duration.ofMillis(500), Duration.ofMinutes(2), () -> {
+            SecretBox box = SecretBox.fromEnv(env, "MULTICA_LARK_SECRET_KEY");
+            if (box == null) return;
+            if (first.compareAndSet(true, false)) backfillLarkReceipts();
+            for (String id : larkSessions.due()) {
+                if (Thread.currentThread().isInterrupted()) return;
+                processLarkInstall(id, box);
+            }
+        });
+    }
+
+    void backfillLarkReceipts() {
+        String sql = SqlcQueries.load("feishu_verification.sql").statement("BackfillLegacyFeishuInboundReceipts");
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        for (int i = 0; i < 100 && System.nanoTime() < deadline && !Thread.currentThread().isInterrupted(); i++) {
+            if (jdbc.sql(sql).param("batch_size", 100).update() < 100) return;
+        }
+    }
+
+    void processLarkInstall(String id, SecretBox box) throws InterruptedException {
+        var claim = larkSessions.claim(id, box);
+        if (claim == null) return;
+        var job = claim.job();
+        try {
+            if (System.currentTimeMillis() >= job.expires()) {
+                larkSessions.finish(id, claim.lease(), null, "expired", "QR code expired");
                 return;
             }
-            try {
-                String accountsBase = larkAccountsBaseUrl(session.region);
-                String form = "action=poll&device_code=" + URLEncoder.encode(deviceCode, StandardCharsets.UTF_8);
-                HttpRequest req = HttpRequest.newBuilder(URI.create(accountsBase + "/oauth/v1/app/registration"))
-                        .timeout(Duration.ofSeconds(10))
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .POST(HttpRequest.BodyPublishers.ofString(form))
-                        .build();
-                HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
-                JsonNode json = ChannelCryptoSupport.JSON.readTree(resp.body());
-
-                String tenantBrand = json.path("user_info").path("tenant_brand").asText("").strip();
-                if ("lark".equalsIgnoreCase(tenantBrand) && !"lark".equals(session.region)) {
-                    session.region = "lark";
-                } else if ("feishu".equalsIgnoreCase(tenantBrand) && !"feishu".equals(session.region)) {
-                    session.region = "feishu";
+            if (job.clientId().isEmpty()) {
+                JsonNode reply = pollLark(job);
+                String brand = reply.at("/user_info/tenant_brand").asText("").strip().toLowerCase(Locale.ROOT);
+                if (("lark".equals(brand) || "feishu".equals(brand)) && !brand.equals(job.region())) {
+                    // A region hint is sent only once. Persist it before immediately retrying on the other host.
+                    job = job.retry(brand, job.interval());
+                    if (!larkSessions.save(claim, job, box, false)) return;
+                    reply = pollLark(job);
                 }
-
-                String errCode = json.path("error").asText("").strip();
-                if ("authorization_pending".equals(errCode) || "slow_down".equals(errCode)) {
-                    continue;
-                }
-                if ("expired_token".equals(errCode)) {
-                    session.status = "error";
-                    session.errorReason = "expired";
-                    session.errorMessage = "QR code expired";
-                    return;
-                }
-                if ("access_denied".equals(errCode)) {
-                    session.status = "error";
-                    session.errorReason = "access_denied";
-                    session.errorMessage = "Authorization denied";
-                    return;
-                }
-                String clientId = json.path("client_id").asText("").strip();
-                String clientSecret = json.path("client_secret").asText("").strip();
+                String clientId = reply.path("client_id").asText("").strip();
+                String clientSecret = reply.path("client_secret").asText("").strip();
                 if (clientId.isEmpty() || clientSecret.isEmpty()) {
-                    if (!errCode.isEmpty()) {
-                        session.status = "error";
-                        session.errorReason = "lark_protocol_error";
-                        session.errorMessage = json.path("error_description").asText(errCode);
-                        return;
+                    switch (reply.path("error").asText("").strip()) {
+                        case "", "authorization_pending" -> larkSessions.save(claim, job, box, true);
+                        case "slow_down" -> larkSessions.save(claim, job.retry(job.region(), job.interval() + 5000), box, true);
+                        case "expired_token" -> larkSessions.finish(id, claim.lease(), null, "expired", "QR code expired");
+                        case "access_denied" -> larkSessions.finish(id, claim.lease(), null, "access_denied", "Authorization denied");
+                        default -> larkSessions.finish(id, claim.lease(), null, "lark_protocol_error", "Registration failed");
                     }
-                    continue;
-                }
-
-                String installerOpenId = json.path("user_info").path("open_id").asText("").strip();
-                LarkBotInfo botInfo = fetchLarkBotInfo(session.region, clientId, clientSecret);
-                if (botInfo == null || botInfo.botOpenId().isEmpty()) {
-                    session.status = "error";
-                    session.errorReason = "bot_info_failed";
-                    session.errorMessage = "failed to load Lark bot info";
                     return;
                 }
-
-                String sealedSecret = box.sealToBase64(clientSecret);
-                ChannelInstallationRow installed = txTemplate.execute(txStatus -> {
-                    SlotOwnerRow existing = lockAndInspectSlot("feishu", clientId);
-                    if (existing != null && existing.isLiveConflict(session.workspaceId, session.agentId)) {
-                        txStatus.setRollbackOnly();
-                        throw new ChannelApiException(409, "installation_conflict", "Lark app already connected");
-                    }
-                    reclaimDeadSlot("feishu", clientId, session.workspaceId, session.agentId);
-                    Map<String, Object> cfg = new LinkedHashMap<>();
-                    cfg.put("binding_generation", UUID.randomUUID().toString());
-                    cfg.put("app_id", clientId);
-                    cfg.put("app_secret_encrypted", sealedSecret);
-                    if (!botInfo.tenantKey().isEmpty()) {
-                        cfg.put("tenant_key", botInfo.tenantKey());
-                    }
-                    cfg.put("bot_open_id", botInfo.botOpenId());
-                    cfg.put("region", session.region);
-                    ChannelInstallationRow row = upsertChannelInstallation(
-                            session.workspaceId, session.agentId, "feishu", cfg, session.initiatorUserId);
-                    if (!installerOpenId.isEmpty()) {
-                        jdbc.sql("""
-                                INSERT INTO channel_user_binding (
-                                    workspace_id, multica_user_id, installation_id,
-                                    channel_type, channel_user_id, config
-                                ) VALUES (?, ?, ?, 'feishu', ?, '{}'::jsonb)
-                                ON CONFLICT (installation_id, channel_user_id) DO UPDATE SET
-                                    bound_at = now()
-                                WHERE channel_user_binding.multica_user_id = EXCLUDED.multica_user_id
-                                """)
-                                .params(session.workspaceId, session.initiatorUserId, row.id(), installerOpenId)
-                                .update();
-                    }
-                    WorkspaceEvent.publish(
-                            events,
-                            new WorkspaceEvent(
-                                    "lark_installation:created",
-                                    session.workspaceId,
-                                    "member",
-                                    session.initiatorUserId,
-                                    Map.of("installation_id", row.id().toString()),
-                                    null));
-                    return row;
-                });
-
-                session.installationId = installed.id();
-                session.status = "success";
-                return;
-            } catch (ChannelApiException e) {
-                session.status = "error";
-                session.errorReason = e.code() != null ? e.code() : "installation_conflict";
-                session.errorMessage = e.getMessage();
-                return;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (Exception e) {
-                LOG.warn("lark install poller failed", e);
-                session.status = "error";
-                session.errorReason = "internal_error";
-                session.errorMessage = "failed to complete Lark installation";
+                String installer = reply.at("/user_info/open_id").asText("").strip();
+                if (installer.isEmpty()) {
+                    larkSessions.finish(id, claim.lease(), null, "lark_protocol_error", "Missing installer id");
+                    return;
+                }
+                // A device grant is consumed once. Preserve the encrypted credentials across a crash during bot lookup.
+                job = job.authorized(clientId, clientSecret, installer);
+                if (!larkSessions.save(claim, job, box, false)) return;
+            }
+            var info = fetchLarkBotInfo(job.region(), job.clientId(), job.secret());
+            if (info == null || info.botOpenId().isEmpty()) {
+                larkSessions.finish(id, claim.lease(), null, "bot_info_failed", "Failed to load Lark bot info");
                 return;
             }
+            if (!larkSessions.save(claim, job, box, false)) return;
+            UUID installed = completeLark(job, box, info);
+            larkSessions.finish(id, claim.lease(), installed, "", "");
+        } catch (IOException ignored) {
+            larkSessions.save(claim, job, box, true);
+        } catch (ChannelApiException failure) {
+            larkSessions.finish(id, claim.lease(), null, failure.code() == null ? "internal_error" : failure.code(),
+                    failure.getMessage());
         }
-        if ("pending".equals(session.status)) {
-            session.status = "error";
-            session.errorReason = "expired";
-            session.errorMessage = "QR code expired";
-        }
+    }
+
+    private JsonNode pollLark(LarkInstallSessions.Job job) throws IOException, InterruptedException {
+        var req = HttpRequest.newBuilder(URI.create(larkAccountsBaseUrl(job.region()) + "/oauth/v1/app/registration"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(
+                        "action=poll&device_code=" + URLEncoder.encode(job.device(), StandardCharsets.UTF_8)))
+                .build();
+        var resp = httpClient.send(req, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
+        if (resp.statusCode() >= 500) throw new IOException("Lark unavailable");
+        JsonNode reply = ChannelCryptoSupport.JSON.readTree(resp.body());
+        if (reply == null || !reply.isObject()) throw new IOException("Invalid registration response");
+        return reply;
+    }
+
+    private UUID completeLark(LarkInstallSessions.Job job, SecretBox box, LarkBotInfo info) {
+        String generation = UUID.nameUUIDFromBytes(job.id().getBytes(StandardCharsets.UTF_8)).toString();
+        String sealed = box.sealToBase64(job.secret());
+        return txTemplate.execute(tx -> {
+            SlotOwnerRow existing = lockAndInspectSlot("feishu", job.clientId());
+            if (existing != null && existing.isLiveConflict(job.workspace(), job.agent())) {
+                throw new ChannelApiException(409, "installation_conflict", "Lark app already connected");
+            }
+            // Replay after commit but before publishing terminal state must not rotate the binding again.
+            UUID prior = jdbc.sql("""
+                    SELECT id FROM channel_installation WHERE workspace_id=? AND agent_id=? AND channel_type='feishu'
+                    AND config->>'binding_generation'=? AND config->>'app_id'=?
+                    """).params(job.workspace(), job.agent(), generation, job.clientId()).query(UUID.class).optional().orElse(null);
+            if (prior != null) return prior;
+            boolean authorized = jdbc.sql("""
+                    SELECT EXISTS (
+                      SELECT 1 FROM agent a JOIN member m ON m.workspace_id=a.workspace_id
+                      WHERE a.workspace_id=? AND a.id=? AND a.archived_at IS NULL AND m.user_id=?
+                      AND (m.role IN ('owner','admin') OR (m.role='member' AND a.owner_id=m.user_id)))
+                    """).params(job.workspace(), job.agent(), job.user()).query(Boolean.class).single();
+            if (!authorized) throw new ChannelApiException(403, "installer_bind_failed", "Agent access changed");
+            reclaimDeadSlot("feishu", job.clientId(), job.workspace(), job.agent());
+            Map<String, Object> cfg = new LinkedHashMap<>();
+            cfg.put("binding_generation", generation);
+            cfg.put("app_id", job.clientId());
+            cfg.put("app_secret_encrypted", sealed);
+            if (!info.tenantKey().isEmpty()) cfg.put("tenant_key", info.tenantKey());
+            cfg.put("bot_open_id", info.botOpenId());
+            cfg.put("region", job.region());
+            var row = upsertChannelInstallation(job.workspace(), job.agent(), "feishu", cfg, job.user());
+            int bound = jdbc.sql("""
+                    INSERT INTO channel_user_binding (
+                        workspace_id, multica_user_id, installation_id, channel_type, channel_user_id, config
+                    ) VALUES (?, ?, ?, 'feishu', ?, '{}'::jsonb)
+                    ON CONFLICT (installation_id, channel_user_id) DO UPDATE SET bound_at = now()
+                    WHERE channel_user_binding.multica_user_id = EXCLUDED.multica_user_id
+                    """).params(job.workspace(), job.user(), row.id(), job.openId()).update();
+            if (bound != 1) throw new ChannelApiException(409, "installer_bind_failed", "Lark account already bound");
+            WorkspaceEvent.publish(events, new WorkspaceEvent("lark_installation:created", job.workspace(), "member",
+                    job.user(), Map.of("installation_id", row.id().toString()), null));
+            return row.id();
+        });
     }
 
     private record LarkBotInfo(String botOpenId, String tenantKey) {}
 
-    private LarkBotInfo fetchLarkBotInfo(String region, String appId, String appSecret) throws Exception {
+    private LarkBotInfo fetchLarkBotInfo(String region, String appId, String appSecret) throws IOException, InterruptedException {
         String openBase = larkOpenApiBaseUrl(region);
         byte[] tokenReqBody = ChannelCryptoSupport.JSON.writeValueAsBytes(
                 Map.of("app_id", appId, "app_secret", appSecret));
@@ -1130,7 +1037,7 @@ public class ChannelBindingAndPlatformService {
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(tokenReqBody))
                 .build();
-        HttpResponse<byte[]> tokenResp = httpClient.send(tokenReq, HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> tokenResp = httpClient.send(tokenReq, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
         if (tokenResp.statusCode() != 200) {
             return null;
         }
@@ -1144,7 +1051,7 @@ public class ChannelBindingAndPlatformService {
                 .header("Authorization", "Bearer " + tenantToken)
                 .GET()
                 .build();
-        HttpResponse<byte[]> botResp = httpClient.send(botReq, HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> botResp = httpClient.send(botReq, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
         if (botResp.statusCode() != 200) {
             return null;
         }
@@ -1174,32 +1081,7 @@ public class ChannelBindingAndPlatformService {
     public Map<String, Object> getLarkInstallStatus(HttpServletRequest request, ReadContext ctx, String sessionIdRaw) {
         ChannelCryptoSupport.requireHumanActor(request);
         requireSecretBox("MULTICA_LARK_SECRET_KEY", "lark_not_configured", "lark");
-        UUID sessionId = ChannelCryptoSupport.parseUuidOrBadRequest(sessionIdRaw, "session id");
-        LarkInstallSession session = larkSessions.get(sessionId);
-        if (session == null || !session.workspaceId.equals(ctx.workspaceId())) {
-            throw new ChannelApiException(404, "install session not found");
-        }
-        boolean isAdmin = "owner".equals(ctx.role()) || "admin".equals(ctx.role());
-        if (!isAdmin && !session.initiatorUserId.equals(ctx.userId())) {
-            throw new ChannelApiException(404, "install session not found");
-        }
-        if ("pending".equals(session.status) && !Instant.now().isBefore(session.expiresAt)) {
-            session.status = "error";
-            session.errorReason = "expired";
-            session.errorMessage = "QR code expired";
-        }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("status", session.status);
-        if (session.installationId != null) {
-            out.put("installation_id", session.installationId.toString());
-        }
-        if (session.errorReason != null) {
-            out.put("error_reason", session.errorReason);
-        }
-        if (session.errorMessage != null) {
-            out.put("error_message", session.errorMessage);
-        }
-        return out;
+        return larkSessions.status(ctx, sessionIdRaw);
     }
 
     public void revokeLarkInstallation(HttpServletRequest request, ReadContext ctx, String installationIdRaw) {
@@ -1274,6 +1156,8 @@ public class ChannelBindingAndPlatformService {
         String sealedApp = box.sealToBase64(appToken);
 
         ChannelInstallationRow installed = txTemplate.execute(status -> {
+            jdbc.sql("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))")
+                    .param(ctx.workspaceId() + ":" + agentId + ":slack").query((rs, i) -> true).single();
             SlotOwnerRow existing = lockAndInspectSlot("slack", parsedAppId);
             if (existing != null && existing.isLiveConflict(ctx.workspaceId(), agentId)) {
                 status.setRollbackOnly();
@@ -1281,6 +1165,15 @@ public class ChannelBindingAndPlatformService {
                         409, "this Slack app is already connected to another agent or workspace");
             }
             reclaimDeadSlot("slack", parsedAppId, ctx.workspaceId(), agentId);
+            UUID previous = jdbc.sql("""
+                    SELECT id FROM channel_installation WHERE workspace_id=? AND agent_id=? AND channel_type='slack'
+                      AND (config->>'app_id' IS DISTINCT FROM ? OR config->>'team_id' IS DISTINCT FROM ?)
+                    FOR UPDATE
+                    """).params(ctx.workspaceId(), agentId, parsedAppId, verified.teamId()).query(UUID.class)
+                    .optional().orElse(null);
+            if (previous != null) {
+                jdbc.sql(CLEAR_BOT_SCOPED_ROWS_SQL).param("installation_id", previous).query((rs, i) -> true).single();
+            }
             Map<String, Object> cfg = new LinkedHashMap<>();
             cfg.put("app_id", parsedAppId);
             cfg.put("team_id", verified.teamId());
@@ -1454,7 +1347,8 @@ public class ChannelBindingAndPlatformService {
             }
             reclaimDeadSlot("telegram", numericBotId, ctx.workspaceId(), agentId);
             jdbc.sql(CLEAR_PREV_BOT_MSG_STATE_SQL)
-                    .params(ctx.workspaceId(), agentId, "telegram", numericBotId)
+                    .param("workspace_id", ctx.workspaceId()).param("agent_id", agentId)
+                    .param("channel_type", "telegram").param("new_app_id", numericBotId)
                     .update();
 
             Map<String, Object> cfg = new LinkedHashMap<>();
@@ -1538,7 +1432,7 @@ public class ChannelBindingAndPlatformService {
 
     // ── 2.2.5 WeCom (5 routes) ───────────────────────────────────────────────
 
-    private boolean isWecomScanSupported() {
+    boolean isWecomScanSupported() {
         String flag = ChannelCryptoSupport.prop(env, "MULTICA_WECOM_SCAN_INSTALL_ENABLED");
         return !"false".equalsIgnoreCase(flag) && !"0".equals(flag);
     }
@@ -1609,62 +1503,68 @@ public class ChannelBindingAndPlatformService {
             throw new ChannelApiException(400, "bot_id and secret are required");
         }
 
-        // Pre-probe slot conflict check so we never probe someone else's live WeCom bot.
-        txTemplate.executeWithoutResult(status -> {
-            SlotOwnerRow existing = lockAndInspectSlot("wecom", botId);
-            if (existing != null && existing.isLiveConflict(ctx.workspaceId(), agentId)) {
-                status.setRollbackOnly();
-                throw classifyWecomSlotConflict(existing, ctx.workspaceId());
-            }
-        });
-
-        probeWecomCredentials(botId, secret);
-        String sealedSecret = box.sealToBase64(secret);
-
+        String sealedSecret = verifyWecomBot(ctx.workspaceId(), agentId, botId, secret, box);
         ChannelInstallationRow installed = txTemplate.execute(status -> {
-            SlotOwnerRow existing = lockAndInspectSlot("wecom", botId);
-            if (existing != null && existing.isLiveConflict(ctx.workspaceId(), agentId)) {
-                status.setRollbackOnly();
-                throw classifyWecomSlotConflict(existing, ctx.workspaceId());
-            }
-            reclaimDeadSlot("wecom", botId, ctx.workspaceId(), agentId);
-
-            List<Map<String, Object>> prevRows = jdbc.sql("""
-                    SELECT id, COALESCE(config ->> 'app_id', '')::text AS app_id
-                    FROM channel_installation
-                    WHERE workspace_id = ? AND agent_id = ? AND channel_type = 'wecom'
-                    FOR UPDATE
-                    """)
-                    .params(ctx.workspaceId(), agentId)
-                    .query((rs, row) -> Map.<String, Object>of(
-                            "id", rs.getObject("id", UUID.class), "app_id", rs.getString("app_id")))
-                    .list();
-            if (!prevRows.isEmpty()) {
-                String oldBotId = (String) prevRows.get(0).get("app_id");
-                UUID oldId = (UUID) prevRows.get(0).get("id");
-                if (!botId.equals(oldBotId)) {
-                    jdbc.sql(CLEAR_BOT_SCOPED_ROWS_SQL)
-                            .param(oldId)
-                            .query((rs, row) -> 1)
-                            .list();
-                }
-            }
-
-            Map<String, Object> cfg = new LinkedHashMap<>();
-            cfg.put("app_id", botId);
-            cfg.put("bot_id", botId);
-            cfg.put("secret_encrypted", sealedSecret);
-            if (!botName.isEmpty()) {
-                cfg.put("bot_display_name", botName);
-            }
-            ChannelInstallationRow row =
-                    upsertChannelInstallation(ctx.workspaceId(), agentId, "wecom", cfg, ctx.userId());
+            ChannelInstallationRow row = saveWecomBot(ctx.workspaceId(), agentId, ctx.userId(), botId, sealedSecret, botName);
             WorkspaceEvent.publish(
                     events, ctx, "wecom_installation:created", Map.of("id", row.id().toString()), null);
             return row;
         });
 
         return toWecomInstallationResponse(installed);
+    }
+
+    String verifyWecomBot(UUID workspace, UUID agentId, String botId, String secret, SecretBox box) {
+        // Pre-probe slot conflict check so we never probe someone else's live WeCom bot.
+        txTemplate.executeWithoutResult(status -> {
+            SlotOwnerRow existing = lockAndInspectSlot("wecom", botId);
+            if (existing != null && existing.isLiveConflict(workspace, agentId)) {
+                status.setRollbackOnly();
+                throw classifyWecomSlotConflict(existing, workspace);
+            }
+        });
+
+        probeWecomCredentials(botId, secret);
+        return box.sealToBase64(secret);
+    }
+
+    ChannelInstallationRow saveWecomBot(UUID workspace, UUID agentId, UUID installer,
+            String botId, String sealedSecret, String botName) {
+        SlotOwnerRow existing = lockAndInspectSlot("wecom", botId);
+        if (existing != null && existing.isLiveConflict(workspace, agentId)) {
+            throw classifyWecomSlotConflict(existing, workspace);
+        }
+        reclaimDeadSlot("wecom", botId, workspace, agentId);
+
+        List<Map<String, Object>> prevRows = jdbc.sql("""
+                SELECT id, COALESCE(config ->> 'app_id', '')::text AS app_id
+                FROM channel_installation
+                WHERE workspace_id = ? AND agent_id = ? AND channel_type = 'wecom'
+                FOR UPDATE
+                """)
+                .params(workspace, agentId)
+                .query((rs, row) -> Map.<String, Object>of(
+                        "id", rs.getObject("id", UUID.class), "app_id", rs.getString("app_id")))
+                .list();
+        if (!prevRows.isEmpty()) {
+            String oldBotId = (String) prevRows.get(0).get("app_id");
+            UUID oldId = (UUID) prevRows.get(0).get("id");
+            if (!botId.equals(oldBotId)) {
+                jdbc.sql(CLEAR_BOT_SCOPED_ROWS_SQL)
+                        .param("installation_id", oldId)
+                        .query((rs, row) -> 1)
+                        .list();
+            }
+        }
+
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        cfg.put("app_id", botId);
+        cfg.put("bot_id", botId);
+        cfg.put("secret_encrypted", sealedSecret);
+        if (!botName.isEmpty()) {
+            cfg.put("bot_display_name", botName);
+        }
+        return upsertChannelInstallation(workspace, agentId, "wecom", cfg, installer);
     }
 
     private static ChannelApiException classifyWecomSlotConflict(SlotOwnerRow owner, UUID callerWorkspaceId) {
@@ -1798,9 +1698,9 @@ public class ChannelBindingAndPlatformService {
 
         String idempotencyKey = request.getHeader("Idempotency-Key");
         idempotencyKey = idempotencyKey == null ? "" : idempotencyKey.strip();
-        if (idempotencyKey.isEmpty() || idempotencyKey.length() > 128) {
+        if (idempotencyKey.isEmpty() || idempotencyKey.getBytes(StandardCharsets.UTF_8).length > 128) {
             throw new ChannelApiException(
-                    400, null, "Idempotency-Key header is required (max 128 chars)", true);
+                    400, null, idempotencyKey.isEmpty() ? "Idempotency-Key header is required" : "Idempotency-Key is too long", true);
         }
 
         UUID agentId = ChannelCryptoSupport.parseUuidOrBadRequest(request.getParameter("agent_id"), "agent_id");
@@ -1832,7 +1732,7 @@ public class ChannelBindingAndPlatformService {
                 if (!agentId.equals(existingAgent)) {
                     status.setRollbackOnly();
                     throw new ChannelApiException(
-                            409, null, "Idempotency-Key already used for a different agent", true);
+                            409, null, "this Idempotency-Key was already used to start an install for a different agent", true);
                 }
                 String st = (String) replay.get(0).get("status");
                 return wecomBeginResponse((UUID) replay.get(0).get("id"), st);
@@ -1850,7 +1750,7 @@ public class ChannelBindingAndPlatformService {
                 throw new ChannelApiException(
                         409,
                         "wecom_agent_already_connected",
-                        "this agent already has an active WeCom connection",
+                        "this agent already has a connected WeCom bot — disconnect it first",
                         true);
             }
 
@@ -1883,7 +1783,7 @@ public class ChannelBindingAndPlatformService {
                 throw new ChannelApiException(
                         429,
                         "wecom_scan_install_rate_limited",
-                        "too many WeCom scan install attempts; try again later",
+                        "too many install attempts — wait a few minutes and try again",
                         true);
             }
 
@@ -1925,7 +1825,7 @@ public class ChannelBindingAndPlatformService {
         record WecomSessionRow(
                 UUID workspaceId,
                 String status,
-                Object qrCodeUrlEncrypted,
+                String qrCodeUrlEncrypted,
                 Timestamp expiresAt,
                 UUID installationId,
                 String errorReason) {}
@@ -1939,7 +1839,7 @@ public class ChannelBindingAndPlatformService {
                 .query((rs, row) -> new WecomSessionRow(
                         rs.getObject("workspace_id", UUID.class),
                         rs.getString("status"),
-                        rs.getObject("qr_code_url_encrypted"),
+                        rs.getString("qr_code_url_encrypted"),
                         rs.getTimestamp("expires_at"),
                         rs.getObject("installation_id", UUID.class),
                         rs.getString("error_reason")))
@@ -1951,21 +1851,18 @@ public class ChannelBindingAndPlatformService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", row.status());
         out.put("poll_interval_seconds", "creating".equals(row.status()) ? 1 : 2);
-        if ("pending".equals(row.status()) && row.qrCodeUrlEncrypted() != null) {
-            String decryptedQr = null;
-            if (row.qrCodeUrlEncrypted() instanceof byte[] b && b.length > 0) {
-                decryptedQr = new String(box.open(b), StandardCharsets.UTF_8);
-            } else if (row.qrCodeUrlEncrypted() instanceof String s && !s.isBlank()) {
-                decryptedQr = box.openBase64ToString(s);
-            }
-            if (decryptedQr != null && !decryptedQr.isEmpty()) {
-                out.put("qr_code_url", decryptedQr);
+        if ("pending".equals(row.status())) {
+            if (row.qrCodeUrlEncrypted() != null) {
+                try {
+                    String qr = box.openBase64ToString(row.qrCodeUrlEncrypted());
+                    if (!qr.isEmpty()) out.put("qr_code_url", qr);
+                } catch (ChannelApiException ignored) {
+                    // The worker will terminate unreadable sessions. Keep serving their status.
+                }
             }
             if (row.expiresAt() != null) {
-                long secs = Math.max(0L, Duration.between(Instant.now(), row.expiresAt().toInstant()).getSeconds());
-                out.put("expires_in_seconds", secs);
-            } else {
-                out.put("expires_in_seconds", 300L);
+                long seconds = Duration.between(Instant.now(), row.expiresAt().toInstant()).getSeconds();
+                if (seconds > 0) out.put("expires_in_seconds", seconds);
             }
         }
         if (row.installationId() != null) {
@@ -2065,6 +1962,7 @@ public class ChannelBindingAndPlatformService {
         String apiBase = stripTrailingSlash(
                 ChannelCryptoSupport.propOrDefault(env, "MULTICA_WEIXIN_API_BASE_URL", defaultBase));
 
+        ObjectNode state = ChannelCryptoSupport.JSON.createObjectNode().put("base_url", defaultBase);
         List<String> localTokens = new ArrayList<>();
         List<ChannelInstallationRow> existing = jdbc.sql("""
                 SELECT * FROM channel_installation
@@ -2078,9 +1976,9 @@ public class ChannelBindingAndPlatformService {
                 && ctx.userId().equals(existing.get(0).installerUserId())) {
             JsonNode cfg = parseConfig(existing.get(0).configJson());
             String encTok = cfg.path("bot_token_encrypted").asText("");
-            if (!encTok.isEmpty()) {
-                localTokens.add(box.openBase64ToString(encTok));
-            }
+            localTokens.add(box.openBase64ToString(encTok));
+            state.put("installation_id", existing.getFirst().id().toString());
+            state.put("installation_config", existing.getFirst().configJson().getBytes(StandardCharsets.UTF_8));
         }
 
         JsonNode qrJson = callWeixinIlink(
@@ -2091,13 +1989,13 @@ public class ChannelBindingAndPlatformService {
         String qrcode = qrJson.path("qrcode").asText("").strip();
         String qrContent = qrJson.path("qrcode_img_content").asText("").strip();
         if (qrcode.isEmpty() || qrContent.isEmpty()) {
-            throw new ChannelApiException(502, null, "invalid WeChat provider response", true);
+            throw weixinUnavailable();
         }
 
         byte[] sealedState;
         try {
             sealedState = box.seal(ChannelCryptoSupport.JSON.writeValueAsBytes(
-                    Map.of("qrcode", qrcode, "content", qrContent, "base_url", defaultBase)));
+                    state.put("qrcode", qrcode).put("content", qrContent)));
         } catch (IOException e) {
             throw new ChannelApiException(500, null, "failed to seal WeChat login state", true);
         }
@@ -2144,8 +2042,8 @@ public class ChannelBindingAndPlatformService {
         JsonNode body = ChannelCryptoSupport.readJsonObject(
                 request, ChannelCryptoSupport.MAX_WEIXIN_POLL_BODY_BYTES, true, true);
         String verifyCode = body.path("verify_code").asText("").strip();
-        if (verifyCode.length() > 12 || !verifyCode.chars().allMatch(c -> c >= '0' && c <= '9')) {
-            throw new ChannelApiException(400, null, "enter the numeric code shown on your phone", true);
+        if ((body.hasNonNull("verify_code") && !body.get("verify_code").isTextual()) || verifyCode.length() > 12 || !verifyCode.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            throw new ChannelApiException(400, null, "enter the numeric verification code shown in WeChat", true);
         }
 
         UUID leaseToken = UuidV7.generate();
@@ -2164,11 +2062,11 @@ public class ChannelBindingAndPlatformService {
         if (claimedList.isEmpty()) {
             WeixinSessionRow current = loadWeixinSession(loginId, ctx.workspaceId(), ctx.userId());
             if (current == null) {
-                throw new ChannelApiException(404, null, "WeChat login session not found", true);
+                throw new ChannelApiException(404, null, "WeChat login or connection not found", true);
             }
             Map<String, Object> view = toWeixinLoginView(current, box);
             if (isWeixinPendingStatus((String) view.get("status"))) {
-                throw new ChannelApiException(409, null, "login is already being checked", true);
+                throw new ChannelApiException(409, null, "this login is being checked; try again shortly", true);
             }
             return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(view);
         }
@@ -2177,7 +2075,8 @@ public class ChannelBindingAndPlatformService {
         try {
             JsonNode stateJson = ChannelCryptoSupport.JSON.readTree(box.open(claimed.stateEncrypted()));
             String qrcode = stateJson.path("qrcode").asText("").strip();
-            String stateBase = stateJson.path("base_url").asText("https://ilinkai.weixin.qq.com");
+            if (qrcode.isEmpty() || !stateJson.isObject()) throw weixinUnavailable();
+            String stateBase = weixinBase(stateJson.path("base_url").asText(""));
             String apiBase = stripTrailingSlash(
                     ChannelCryptoSupport.propOrDefault(env, "MULTICA_WEIXIN_API_BASE_URL", stateBase));
 
@@ -2189,45 +2088,52 @@ public class ChannelBindingAndPlatformService {
             JsonNode statusJson = callWeixinIlink(apiBase, "GET", path.toString(), null);
             String newStatus = statusJson.path("status").asText("").strip();
 
-            if ("confirmed".equals(newStatus)) {
+            if ("binded_redirect".equals(newStatus)) {
+                byte[] config = stateJson.path("installation_config").binaryValue();
+                String expected = stateJson.path("installation_id").asText("");
+                if (config == null || expected.isEmpty()) throw weixinUnavailable();
+                txTemplate.executeWithoutResult(txStatus -> {
+                    lockWeixinLogin(ctx, claimed, leaseToken);
+                    var previous = weixinInstallationForUpdate(ctx.workspaceId(), claimed.agentId());
+                    if (previous == null || !expected.equals(previous.id().toString())
+                            || !"active".equals(previous.status()) || !ctx.userId().equals(previous.installerUserId())
+                            || !previous.configJson().equals(new String(config, StandardCharsets.UTF_8))) {
+                        throw new ChannelApiException(403, null, "workspace or agent access changed", true);
+                    }
+                    confirmWeixinLogin(previous.id(), loginId, leaseToken);
+                });
+            } else if ("confirmed".equals(newStatus)) {
                 String botToken = statusJson.path("bot_token").asText("").strip();
                 String botId = statusJson.path("ilink_bot_id").asText("").strip();
                 String ilinkUserId = statusJson.path("ilink_user_id").asText("").strip();
-                String respBase = statusJson.path("baseurl").asText(defaultWeixinBaseUrl(stateBase)).strip();
+                String reported = statusJson.path("baseurl").asText("");
+                String respBase = reported.isEmpty() ? stateBase : weixinBase(reported);
                 if (botToken.isEmpty() || botId.isEmpty() || ilinkUserId.isEmpty()) {
-                    throw new ChannelApiException(502, null, "invalid WeChat provider response", true);
+                    throw weixinUnavailable();
                 }
                 String sealedToken = box.sealToBase64(botToken);
 
                 txTemplate.executeWithoutResult(txStatus -> {
-                    List<WeixinSessionRow> locked = jdbc.sql("""
-                            SELECT * FROM weixin_login_session
-                            WHERE id = ? AND lease_token = ? AND expires_at > now()
-                              AND (status IN ('wait', 'scaned', 'scaned_but_redirect') OR strpos(status, 'need_verifycode') > 0)
-                            FOR UPDATE
-                            """)
-                            .params(loginId, leaseToken)
-                            .query(this::mapWeixinSession)
-                            .list();
-                    if (locked.isEmpty()) {
-                        txStatus.setRollbackOnly();
-                        throw new ChannelApiException(409, null, "login session state changed", true);
-                    }
-                    AgentSummary agent = loadAgentInWorkspace(ctx.workspaceId(), claimed.agentId());
-                    if (agent == null || agent.archived() || !canManageAgent(ctx, agent)) {
-                        txStatus.setRollbackOnly();
-                        throw new ChannelApiException(403, null, "workspace or agent access changed", true);
-                    }
+                    lockWeixinLogin(ctx, claimed, leaseToken);
                     SlotOwnerRow slotOwner = lockAndInspectSlot("weixin", botId);
                     if (slotOwner != null && slotOwner.isLiveConflict(ctx.workspaceId(), claimed.agentId())) {
-                        txStatus.setRollbackOnly();
-                        throw new ChannelApiException(
-                                409,
-                                "weixin_already_connected",
-                                "this WeChat bot is already connected; disconnect it before changing its agent",
-                                true);
+                        throw weixinConflict(ctx, slotOwner.workspaceId(), slotOwner.agentId());
                     }
                     reclaimDeadSlot("weixin", botId, ctx.workspaceId(), claimed.agentId());
+                    var previous = weixinInstallationForUpdate(ctx.workspaceId(), claimed.agentId());
+                    if (previous != null) {
+                        JsonNode old = parseConfig(previous.configJson());
+                        boolean changed = !botId.equals(old.path("app_id").asText())
+                                || !ilinkUserId.equals(old.path("user_id").asText())
+                                || !ctx.userId().equals(previous.installerUserId());
+                        if (changed && "active".equals(previous.status())) {
+                            throw weixinConflict(ctx, ctx.workspaceId(), claimed.agentId());
+                        }
+                        if (changed) {
+                            jdbc.sql(CLEAR_BOT_SCOPED_ROWS_SQL).param("installation_id", previous.id())
+                                    .query((rs, row) -> 1).list();
+                        }
+                    }
 
                     Map<String, Object> cfg = new LinkedHashMap<>();
                     cfg.put("app_id", botId);
@@ -2237,7 +2143,7 @@ public class ChannelBindingAndPlatformService {
                     ChannelInstallationRow inst = upsertChannelInstallation(
                             ctx.workspaceId(), claimed.agentId(), "weixin", cfg, ctx.userId());
 
-                    jdbc.sql("""
+                    int bound = jdbc.sql("""
                             INSERT INTO channel_user_binding (
                                 workspace_id, multica_user_id, installation_id,
                                 channel_type, channel_user_id, config
@@ -2249,6 +2155,7 @@ public class ChannelBindingAndPlatformService {
                             .params(ctx.workspaceId(), ctx.userId(), inst.id(), ilinkUserId)
                             .update();
 
+                    if (bound == 0) throw weixinConflict(ctx, ctx.workspaceId(), claimed.agentId());
                     jdbc.sql("""
                             INSERT INTO weixin_account_state (installation_id, bot_id, user_id)
                             VALUES (?, ?, ?)
@@ -2263,15 +2170,7 @@ public class ChannelBindingAndPlatformService {
                             .params(inst.id(), botId, ilinkUserId)
                             .update();
 
-                    jdbc.sql("""
-                            UPDATE weixin_login_session
-                            SET status = 'confirmed', state_encrypted = ''::bytea,
-                                installation_id = ?, lease_token = NULL, lease_expires_at = NULL
-                            WHERE id = ? AND lease_token = ?
-                            """)
-                            .params(inst.id(), loginId, leaseToken)
-                            .update();
-
+                    confirmWeixinLogin(inst.id(), loginId, leaseToken);
                     WorkspaceEvent.publish(
                             events,
                             new WorkspaceEvent(
@@ -2285,7 +2184,13 @@ public class ChannelBindingAndPlatformService {
             } else {
                 byte[] nextSealed = new byte[0];
                 if (isWeixinPendingStatus(newStatus)) {
-                    nextSealed = claimed.stateEncrypted();
+                    if ("scaned_but_redirect".equals(newStatus)) {
+                        String host = statusJson.path("redirect_host").asText("");
+                        ((ObjectNode) stateJson).put("base_url", weixinBase("https://" + host));
+                    }
+                    nextSealed = box.seal(ChannelCryptoSupport.JSON.writeValueAsBytes(stateJson));
+                } else if (!Set.of("expired", "verify_code_blocked").contains(newStatus)) {
+                    throw weixinUnavailable();
                 }
                 jdbc.sql("""
                         UPDATE weixin_login_session
@@ -2298,7 +2203,7 @@ public class ChannelBindingAndPlatformService {
         } catch (ChannelApiException e) {
             throw e;
         } catch (IOException e) {
-            throw new ChannelApiException(502, null, "invalid WeChat provider response", true);
+            throw weixinUnavailable();
         } finally {
             jdbc.sql("UPDATE weixin_login_session SET lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND lease_token = ?")
                     .params(loginId, leaseToken)
@@ -2307,7 +2212,7 @@ public class ChannelBindingAndPlatformService {
 
         WeixinSessionRow updated = loadWeixinSession(loginId, ctx.workspaceId(), ctx.userId());
         if (updated == null) {
-            throw new ChannelApiException(404, null, "WeChat login session not found", true);
+            throw new ChannelApiException(404, null, "WeChat login or connection not found", true);
         }
         return ResponseEntity.ok()
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
@@ -2395,13 +2300,69 @@ public class ChannelBindingAndPlatformService {
                 || (status != null && status.contains("need_verifycode"));
     }
 
-    private static String defaultWeixinBaseUrl(String candidate) {
-        return (candidate == null || candidate.isBlank()) ? "https://ilinkai.weixin.qq.com" : candidate;
+    private static ChannelApiException weixinUnavailable() {
+        return new ChannelApiException(503, null,
+                "could not complete WeChat login; check the server connection and try again", true);
+    }
+
+    static String weixinBase(String raw) {
+        try {
+            var uri = URI.create(raw);
+            if ("https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null
+                    && uri.getUserInfo() == null && uri.getPort() == -1 && uri.getRawQuery() == null
+                    && uri.getRawFragment() == null && (uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))) {
+                String host = uri.getHost().toLowerCase(Locale.ROOT);
+                if (host.endsWith(".weixin.qq.com")) return "https://" + host;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Invalid provider responses never determine an outbound destination.
+        }
+        throw weixinUnavailable();
+    }
+
+    private ChannelApiException weixinConflict(ReadContext ctx, UUID workspace, UUID agentId) {
+        AgentSummary agent = workspace.equals(ctx.workspaceId()) ? loadAgentInWorkspace(workspace, agentId) : null;
+        Map<String, String> details = agent != null && canManageAgent(ctx, agent)
+                ? Map.of("agent_id", agentId.toString(), "agent_name", agent.name()) : Map.of();
+        return new ChannelApiException(409, "weixin_already_connected",
+                "this WeChat account is already connected; disconnect it before changing its agent", true, details);
+    }
+
+    private ChannelInstallationRow weixinInstallationForUpdate(UUID workspace, UUID agent) {
+        return jdbc.sql("""
+                SELECT * FROM channel_installation
+                WHERE workspace_id = ? AND agent_id = ? AND channel_type = 'weixin' FOR UPDATE
+                """).params(workspace, agent).query(this::mapInstallation).optional().orElse(null);
+    }
+
+    private void lockWeixinLogin(ReadContext ctx, WeixinSessionRow claimed, UUID lease) {
+        var locked = jdbc.sql("""
+                SELECT * FROM weixin_login_session
+                WHERE id = ? AND lease_token = ? AND expires_at > now()
+                  AND (status IN ('wait', 'scaned', 'scaned_but_redirect') OR strpos(status, 'need_verifycode') > 0)
+                FOR UPDATE
+                """).params(claimed.id(), lease).query(this::mapWeixinSession).optional();
+        if (locked.isEmpty()) throw new ChannelApiException(404, null, "WeChat login or connection not found", true);
+        String role = jdbc.sql("SELECT role FROM member WHERE workspace_id=? AND user_id=?")
+                .params(ctx.workspaceId(), ctx.userId()).query(String.class).optional().orElse("");
+        AgentSummary agent = loadAgentInWorkspace(ctx.workspaceId(), claimed.agentId());
+        if (agent == null || agent.archived() || !("owner".equals(role) || "admin".equals(role)
+                || ("member".equals(role) && ctx.userId().equals(agent.ownerId())))) {
+            throw new ChannelApiException(403, null, "workspace or agent access changed", true);
+        }
+    }
+
+    private void confirmWeixinLogin(UUID installation, UUID login, UUID lease) {
+        jdbc.sql("""
+                UPDATE weixin_login_session SET status = 'confirmed', state_encrypted = ''::bytea,
+                    installation_id = ?, lease_token = NULL, lease_expires_at = NULL
+                WHERE id = ? AND lease_token = ?
+                """).params(installation, login, lease).update();
     }
 
     private JsonNode callWeixinIlink(String baseUrl, String method, String pathAndQuery, Object bodyObj) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + pathAndQuery))
-                .timeout(Duration.ofSeconds(15))
+                .timeout(Duration.ofSeconds("GET".equals(method) ? 40 : 15))
                 .header("iLink-App-Id", "bot")
                 .header("iLink-App-ClientVersion", String.valueOf((2 << 16) | (4 << 8) | 10));
         try {
@@ -2412,29 +2373,31 @@ public class ChannelBindingAndPlatformService {
                         .header("AuthorizationType", "ilink_bot_token")
                         .header(
                                 "X-WECHAT-UIN",
-                                Base64.getEncoder().encodeToString("100001".getBytes(StandardCharsets.UTF_8)))
+                                Base64.getEncoder().encodeToString(Long.toString(
+                                        Long.parseLong(ChannelCryptoSupport.randomHex(4), 16))
+                                        .getBytes(StandardCharsets.UTF_8)))
                         .POST(HttpRequest.BodyPublishers.ofByteArray(payload));
             } else {
                 builder.GET();
             }
-            HttpResponse<byte[]> resp = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = httpClient.send(builder.build(), ChannelHttp.bounded(1 << 20, Duration.ofSeconds("GET".equals(method) ? 40 : 15)));
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                throw new ChannelApiException(502, null, "WeChat provider rejected request", true);
+                throw weixinUnavailable();
             }
             JsonNode json = ChannelCryptoSupport.JSON.readTree(resp.body());
             int errCode = json.path("errcode").asInt(0);
             int ret = json.path("ret").asInt(0);
             if (errCode != 0 || ret != 0) {
-                throw new ChannelApiException(502, null, "WeChat provider returned error", true);
+                throw weixinUnavailable();
             }
             return json;
         } catch (ChannelApiException e) {
             throw e;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new ChannelApiException(503, null, "WeChat provider unavailable", true);
+            throw weixinUnavailable();
         } catch (Exception e) {
-            throw new ChannelApiException(503, null, "WeChat provider unavailable", true);
+            throw weixinUnavailable();
         }
     }
 
@@ -2445,11 +2408,13 @@ public class ChannelBindingAndPlatformService {
         try {
             int val = Integer.parseInt(raw.strip());
             if (val < min || val > max) {
-                throw new ChannelApiException(400, "invalid " + name);
+                throw new ChannelApiException(400, name.equals("limit") ? "limit must be between 1 and 100"
+                    : "offset must be a non-negative integer");
             }
             return val;
         } catch (NumberFormatException e) {
-            throw new ChannelApiException(400, "invalid " + name);
+            throw new ChannelApiException(400, name.equals("limit") ? "limit must be between 1 and 100"
+                    : "offset must be a non-negative integer");
         }
     }
 
