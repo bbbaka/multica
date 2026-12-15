@@ -1,5 +1,6 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.ProviderResponses;
 import ai.multica.server.channels.GitHubSnapshotRefresh.Address;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
@@ -215,7 +216,7 @@ final class GitHubSnapshotClient {
                 .header("Accept", "application/vnd.github+json").header("Authorization", "Bearer " + bearer);
         if (mint) builder.POST(HttpRequest.BodyPublishers.noBody());
         else builder.header("X-GitHub-Api-Version", "2022-11-28").GET();
-        var response = http.send(builder.build(), ChannelHttp.bounded(mint ? 1 << 20 : 8 << 20, Duration.ofSeconds(20)));
+        var response = http.send(builder.build(), ProviderResponses.bounded(mint ? 1 << 20 : 8 << 20, Duration.ofSeconds(20)));
         int status = response.statusCode();
         byte[] body = response.body();
         var headers = response.headers();

@@ -69,6 +69,8 @@ class DaemonAndRuntimesIntegrationTest {
     @Autowired private ApplicationEventPublisher events;
     @Autowired private RuntimeManagementService runtimeManagementService;
     @Autowired private TaskQueueService taskQueue;
+    @Autowired private QoderConnections connections;
+    @Autowired private VcsSecretBox secretBox;
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -1409,6 +1411,141 @@ class DaemonAndRuntimesIntegrationTest {
                 SELECT count(*) FROM activity_log WHERE issue_id=? AND actor_type='agent' AND actor_id=?
                 AND action='status_changed' AND details->>'source'='qoder_cloud' AND details->>'task_id'=?
                 """, Integer.class, issue, agent, task.toString())).isEqualTo(reviewed ? 2 : owned ? 1 : 0);
+    }
+
+    private String saveManagedConnection() throws Exception {
+        String path = "/api/workspaces/" + workspaceId + "/qoder";
+        var result = send("PUT", path, ownerJwt, Map.of("name", "Cloud runner", "base_url", mockQoderBaseUrl,
+                "environment_id", "env_demo123", "qoder_token", "qpat_fixture"), Map.of());
+        assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
+        return path;
+    }
+
+    @Test
+    void qoderSettingsEnforceBridgeConcurrencyAndTimeLimits() throws Exception {
+        String path = saveManagedConnection();
+        var input = new java.util.HashMap<String, Object>(Map.of("name", "Cloud runner",
+                "base_url", mockQoderBaseUrl, "environment_id", "env_demo123"));
+        for (var invalid : List.of(Map.of("max_concurrency", 11), Map.of("max_concurrency", -1),
+                Map.of("run_timeout_minutes", 4), Map.of("run_timeout_minutes", 241))) {
+            var bad = new java.util.HashMap<>(input);
+            bad.putAll(invalid);
+            assertThat(send("PUT", path, ownerJwt, bad, Map.of()).statusCode()).isEqualTo(400);
+        }
+        input.put("max_concurrency", 10);
+        input.put("run_timeout_minutes", 240);
+        var saved = send("PUT", path, ownerJwt, input, Map.of());
+        assertThat(saved.statusCode()).as(saved.body()).isEqualTo(200);
+        assertThat(json.readTree(saved.body()).path("max_concurrency").asInt()).isEqualTo(10);
+        assertThat(json.readTree(saved.body()).path("run_timeout_minutes").asInt()).isEqualTo(240);
+    }
+
+    @Test
+    void managedExecutionLeaseRejectsChangesAndCannotClearASuccessor() throws Exception {
+        String path = saveManagedConnection();
+        long revision = jdbc.queryForObject("SELECT revision FROM cloud_agent_connection WHERE workspace_id=?",
+                Long.class, workspaceId);
+        assertThat(connections.acquire(workspaceId, revision + 1, true)).isNull();
+        var first = connections.acquire(workspaceId, revision, true);
+        assertThat(first).isNotNull();
+        assertThat(connections.acquire(workspaceId, revision, true)).isNull();
+        assertThat(send("POST", path + "/stop", ownerJwt, Map.of(), Map.of()).statusCode()).isEqualTo(409);
+        jdbc.update("UPDATE cloud_agent_connection SET busy_until=now()-interval '1 minute' WHERE workspace_id=?",
+                workspaceId);
+        var second = connections.acquire(workspaceId, revision, true);
+        assertThat(second).isNotNull();
+        connections.release(first);
+        assertThat(connections.acquire(workspaceId, revision, true)).isNull();
+        connections.release(second);
+        jdbc.update("UPDATE member SET role='member' WHERE workspace_id=? AND user_id=?", workspaceId, ownerUserId);
+        assertThat(connections.acquire(workspaceId, revision, true)).isNull();
+    }
+
+    @Test
+    void retirementUsesOnlyProviderCredentialsAndWaitsForRemoteCancellation() throws Exception {
+        String path = saveManagedConnection();
+        UUID runtime = registerSingleRuntime("claude");
+        UUID agent = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        jdbc.update("UPDATE agent_runtime SET provider='qoder_cloud' WHERE id=?", runtime);
+        jdbc.update("""
+                INSERT INTO agent (id, workspace_id, name, runtime_mode, runtime_id, owner_id, status)
+                VALUES (?, ?, 'Cloud runner', 'local', ?, ?, 'working')
+                """, agent, workspaceId, runtime, ownerUserId);
+        jdbc.update("""
+                INSERT INTO agent_task_queue (id, agent_id, runtime_id, status, started_at, originator_user_id, accountable_user_id)
+                VALUES (?, ?, ?, 'running', now(), ?, ?)
+                """, task, agent, runtime, ownerUserId, ownerUserId);
+        String session = "sess_" + workspaceId;
+        String journal = secretBox.sealVcsBase64(json.writeValueAsString(Map.of("run", Map.of(
+                "task_id", task.toString(), "session_id", session, "prompt", "confidential fixture"))));
+        jdbc.update("UPDATE cloud_agent_connection SET journal_encrypted=? WHERE workspace_id=?", journal, workspaceId);
+        String endpoint = "/api/v1/cloud/sessions/" + session;
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var idle = new java.util.concurrent.atomic.AtomicBoolean();
+        mockQoderServer.createContext(endpoint, exchange -> {
+            try (exchange) {
+                if (!"Bearer qpat_fixture".equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                        || exchange.getRequestHeaders().containsKey("X-Workspace-ID")) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                calls.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath());
+                byte[] response = json.writeValueAsBytes(Map.of("status", idle.get() ? "idle" : "running"));
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        try {
+            assertThat(connections.cleanup(workspaceId)).isFalse();
+            assertThat(calls).isEmpty();
+            jdbc.update("UPDATE member SET role='member' WHERE workspace_id=? AND user_id=?", workspaceId, ownerUserId);
+            assertThat(connections.cleanup(workspaceId)).isFalse();
+            assertThat(calls).containsExactly("POST " + endpoint + "/cancel", "GET " + endpoint);
+            assertThat(jdbc.queryForObject("SELECT journal_encrypted FROM cloud_agent_connection WHERE workspace_id=?",
+                    String.class, workspaceId)).isEqualTo(journal);
+            assertThat(jdbc.queryForObject("SELECT status FROM agent_task_queue WHERE id=?", String.class, task))
+                    .isEqualTo("failed");
+            assertThat(jdbc.queryForObject("SELECT failure_reason FROM agent_task_queue WHERE id=?", String.class, task))
+                    .isEqualTo("qoder_cloud_execution");
+            idle.set(true);
+            assertThat(connections.cleanup(workspaceId)).isTrue();
+            assertThat(connections.cleanup(workspaceId)).isTrue();
+            assertThat(calls).hasSize(4);
+            assertThat(jdbc.queryForObject("SELECT journal_encrypted FROM cloud_agent_connection WHERE workspace_id=?",
+                    String.class, workspaceId)).isEmpty();
+            assertThat(send("POST", path + "/stop", ownerJwt, Map.of(), Map.of()).statusCode()).isEqualTo(403);
+        } finally {
+            mockQoderServer.removeContext(endpoint);
+        }
+    }
+
+    @Test
+    void disconnectRetainsUnconfirmedJournalAndAcceptsAnAlreadyGoneSession() throws Exception {
+        String path = saveManagedConnection();
+        String session = "sess_" + workspaceId;
+        String endpoint = "/api/v1/cloud/sessions/" + session + "/cancel";
+        String journal = secretBox.sealVcsBase64(json.writeValueAsString(Map.of("cleanup", List.of(session))));
+        jdbc.update("UPDATE cloud_agent_connection SET journal_encrypted=? WHERE workspace_id=?", journal, workspaceId);
+        mockQoderServer.createContext(endpoint, exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(503, -1);
+            }
+        });
+        try {
+            var result = send("DELETE", path, ownerJwt, Map.of(), Map.of());
+            assertThat(result.statusCode()).as(result.body()).isEqualTo(409);
+            assertThat(result.body()).contains("cancelling remote sessions").doesNotContain(journal);
+            assertThat(jdbc.queryForObject("""
+                    SELECT count(*) FROM cloud_agent_connection c LEFT JOIN daemon_token d ON d.id=c.token_id
+                    WHERE c.workspace_id=? AND NOT c.enabled AND c.journal_encrypted=? AND d.id IS NULL
+                    """, Integer.class, workspaceId, journal)).isEqualTo(1);
+        } finally {
+            mockQoderServer.removeContext(endpoint);
+        }
+        assertThat(send("DELETE", path, ownerJwt, Map.of(), Map.of()).statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM cloud_agent_connection WHERE workspace_id=?",
+                Integer.class, workspaceId)).isZero();
     }
 
     private UUID registerSingleRuntime(String type) throws Exception {

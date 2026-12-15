@@ -2192,9 +2192,29 @@ public class DaemonClaimAndLifecycleService {
             boolean no_tool_calls_started) {}
 
     public ObjectNode failTask(DaemonPrincipal principal, String rawTaskId, TaskFailRequest req) {
-        AuthorizedTask auth = access.requireDaemonTaskAccess(principal, rawTaskId);
-        TaskRecord existing = auth.task();
+        return failTask(access.requireDaemonTaskAccess(principal, rawTaskId), req);
+    }
 
+    // Retirement runs after the managed token is revoked. Scope the stored task to the same workspace and provider.
+    void failRetiredQoderTask(UUID workspace, UUID id, String session) {
+        TaskRecord task;
+        try {
+            task = taskQueueService.getTask(id);
+        } catch (ai.multica.server.tasks.TaskNotFoundException gone) {
+            return;
+        }
+        if (Set.of("completed", "failed", "cancelled").contains(task.status())) return;
+        if (task.runtimeId() == null || !workspace.equals(access.resolveTaskWorkspaceChecked(task))) {
+            throw new IllegalStateException("Invalid managed task scope");
+        }
+        var runtime = access.loadRuntimeInWorkspace(workspace, task.runtimeId().toString());
+        if (!"qoder_cloud".equals(runtime.provider())) throw new IllegalStateException("Invalid managed runtime");
+        failTask(new AuthorizedTask(task, workspace, runtime), new TaskFailRequest(
+                "Qoder connection stopped", session, "", "", "qoder_cloud_execution", "", false, "", false));
+    }
+
+    private ObjectNode failTask(AuthorizedTask auth, TaskFailRequest req) {
+        TaskRecord existing = auth.task();
         if (Set.of("completed", "failed", "cancelled").contains(existing.status())) {
             return hydrator.hydrateStatusResponse(taskQueueService.getTask(existing.id()), auth.workspaceId());
         }
@@ -2205,7 +2225,7 @@ public class DaemonClaimAndLifecycleService {
         String reported = req == null ? "" : Objects.toString(req.failure_reason(), "").strip();
         String classifiedReason = switch (reported) {
             case "agent_error.provider_network", "provider_network", "network" -> "agent_error.provider_network";
-            case "skill_bundle_unavailable" -> reported;
+            case "skill_bundle_unavailable", "qoder_cloud_execution" -> reported;
             default -> DaemonRuntimeCatalog.classifyFailureReason(reported, errMsg);
         };
         String sessionId = req != null && req.session_id() != null && !req.session_id().isBlank()

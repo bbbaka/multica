@@ -1,5 +1,6 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.ProviderResponses;
 import ai.multica.server.account.Accounts;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.channels.ChannelCryptoSupport.ChannelApiException;
@@ -620,7 +621,7 @@ public class GitHubAndVcsService {
                 .POST(HttpRequest.BodyPublishers.ofByteArray(ChannelCryptoSupport.JSON.writeValueAsBytes(
                         Map.of("permissions", Map.of("metadata", "read")))))
                 .build();
-        var response = httpClient.send(request, ChannelHttp.bounded(4 << 20, timeout));
+        var response = httpClient.send(request, ProviderResponses.bounded(4 << 20, timeout));
         if (response.statusCode() != 201) throw new IOException("GitHub installation token unavailable");
         JsonNode data = ChannelCryptoSupport.JSON.readTree(response.body());
         String token = data.path("token").asText("").strip();
@@ -696,7 +697,7 @@ public class GitHubAndVcsService {
                     .header("Accept", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(payload))
                     .build();
-            var resp = httpClient.send(req, ChannelHttp.bounded(4 << 20, Duration.ofSeconds(10)));
+            var resp = httpClient.send(req, ProviderResponses.bounded(4 << 20, Duration.ofSeconds(10)));
             if (resp.statusCode() != 200) {
                 return null;
             }
@@ -724,7 +725,7 @@ public class GitHubAndVcsService {
                     .header("Authorization", "Bearer " + bearerToken)
                     .GET()
                     .build();
-            HttpResponse<byte[]> resp = httpClient.send(req, ChannelHttp.bounded(4 << 20, timeout));
+            HttpResponse<byte[]> resp = httpClient.send(req, ProviderResponses.bounded(4 << 20, timeout));
             if (resp.statusCode() != 200) {
                 return null;
             }

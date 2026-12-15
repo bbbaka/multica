@@ -17,7 +17,7 @@ import org.springframework.stereotype.Component;
  * configured so rolling or side-by-side Go replicas immediately evict cached credentials.
  */
 @Component
-class CredentialCacheInvalidator {
+public class CredentialCacheInvalidator {
     private static final Logger LOG = LoggerFactory.getLogger(CredentialCacheInvalidator.class);
     private static final Duration PAT_REVOKED_TTL = Duration.ofMinutes(10);
     private static final Duration DAEMON_REVOKED_TTL = Duration.ofMinutes(10);
@@ -60,7 +60,7 @@ class CredentialCacheInvalidator {
         }
     }
 
-    void invalidateDaemonTokenHashes(Collection<String> hashes) {
+    public void invalidateDaemonTokenHashes(Collection<String> hashes) {
         if (!enabled || hashes == null || hashes.isEmpty()) {
             return;
         }

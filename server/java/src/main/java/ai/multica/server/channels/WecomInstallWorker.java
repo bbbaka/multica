@@ -1,5 +1,6 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.ProviderResponses;
 import ai.multica.server.channels.ChannelCryptoSupport.ChannelApiException;
 import ai.multica.server.channels.ChannelCryptoSupport.SecretBox;
 import ai.multica.server.reads.SqlcQueries;
@@ -143,7 +144,7 @@ final class WecomInstallWorker {
                 + "source=" + URLEncoder.encode(source, StandardCharsets.UTF_8);
         var request = HttpRequest.newBuilder(URI.create(base.replaceAll("/+$", "") + "/ai/qc/" + operation + "?" + query))
                 .timeout(TIMEOUT).header("Accept", "application/json").GET().build();
-        var response = http.send(request, ChannelHttp.bounded(64 << 10, TIMEOUT));
+        var response = http.send(request, ProviderResponses.bounded(64 << 10, TIMEOUT));
         if (response.statusCode() / 100 != 2) throw new IOException("WeCom provider unavailable");
         var body = ChannelCryptoSupport.JSON.readTree(response.body());
         if (body == null || !body.path("data").isObject()) throw new IOException("Invalid WeCom response");

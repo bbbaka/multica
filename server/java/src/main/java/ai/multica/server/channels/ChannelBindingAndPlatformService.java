@@ -1,5 +1,6 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.ProviderResponses;
 import ai.multica.server.UuidV7;
 import ai.multica.server.channels.ChannelCryptoSupport.ChannelApiException;
 import ai.multica.server.channels.ChannelCryptoSupport.SecretBox;
@@ -844,7 +845,7 @@ public class ChannelBindingAndPlatformService {
 
         JsonNode json;
         try {
-            HttpResponse<byte[]> resp = httpClient.send(req, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
+            HttpResponse<byte[]> resp = httpClient.send(req, ProviderResponses.bounded(1 << 20, Duration.ofSeconds(10)));
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                 throw new ChannelApiException(502, "failed to start Lark app registration");
             }
@@ -974,7 +975,7 @@ public class ChannelBindingAndPlatformService {
                 .POST(HttpRequest.BodyPublishers.ofString(
                         "action=poll&device_code=" + URLEncoder.encode(job.device(), StandardCharsets.UTF_8)))
                 .build();
-        var resp = httpClient.send(req, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
+        var resp = httpClient.send(req, ProviderResponses.bounded(1 << 20, Duration.ofSeconds(10)));
         if (resp.statusCode() >= 500) throw new IOException("Lark unavailable");
         JsonNode reply = ChannelCryptoSupport.JSON.readTree(resp.body());
         if (reply == null || !reply.isObject()) throw new IOException("Invalid registration response");
@@ -1037,7 +1038,7 @@ public class ChannelBindingAndPlatformService {
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(tokenReqBody))
                 .build();
-        HttpResponse<byte[]> tokenResp = httpClient.send(tokenReq, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
+        HttpResponse<byte[]> tokenResp = httpClient.send(tokenReq, ProviderResponses.bounded(1 << 20, Duration.ofSeconds(10)));
         if (tokenResp.statusCode() != 200) {
             return null;
         }
@@ -1051,7 +1052,7 @@ public class ChannelBindingAndPlatformService {
                 .header("Authorization", "Bearer " + tenantToken)
                 .GET()
                 .build();
-        HttpResponse<byte[]> botResp = httpClient.send(botReq, ChannelHttp.bounded(1 << 20, Duration.ofSeconds(10)));
+        HttpResponse<byte[]> botResp = httpClient.send(botReq, ProviderResponses.bounded(1 << 20, Duration.ofSeconds(10)));
         if (botResp.statusCode() != 200) {
             return null;
         }
@@ -2380,7 +2381,7 @@ public class ChannelBindingAndPlatformService {
             } else {
                 builder.GET();
             }
-            HttpResponse<byte[]> resp = httpClient.send(builder.build(), ChannelHttp.bounded(1 << 20, Duration.ofSeconds("GET".equals(method) ? 40 : 15)));
+            HttpResponse<byte[]> resp = httpClient.send(builder.build(), ProviderResponses.bounded(1 << 20, Duration.ofSeconds("GET".equals(method) ? 40 : 15)));
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                 throw weixinUnavailable();
             }

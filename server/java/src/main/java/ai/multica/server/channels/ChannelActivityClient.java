@@ -1,5 +1,6 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.ProviderResponses;
 import ai.multica.server.channels.ChannelProvider.Installation;
 import ai.multica.server.channels.ChannelProvider.Target;
 import ai.multica.server.channels.ChannelTextSender.DeliveryException;
@@ -148,7 +149,7 @@ final class ChannelActivityClient {
         if (!id.matches("[a-zA-Z0-9_-]+")) return false;
         var request = HttpRequest.newBuilder(URI.create(endpoint.url() + "/" + id)).timeout(TIMEOUT)
                 .header("Authorization", "Bearer " + endpoint.token()).DELETE().build();
-        var response = client.send(request, ChannelHttp.bounded(1 << 20, TIMEOUT));
+        var response = client.send(request, ProviderResponses.bounded(1 << 20, TIMEOUT));
         if (response.statusCode() != 200) return false;
         var body = ChannelCryptoSupport.JSON.readTree(response.body());
         return body != null && body.path("code").asInt(-1) == 0;

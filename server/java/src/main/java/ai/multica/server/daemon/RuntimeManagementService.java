@@ -77,7 +77,7 @@ public class RuntimeManagementService {
     public static final Set<String> OFFICIAL_QODER_URLS = Set.of(
             "https://api.qoder.com/api/v1/cloud",
             "https://api.qoder.com.cn/api/v1/cloud");
-    public static final int QODER_MAX_CONCURRENCY_LIMIT = 20;
+    public static final int QODER_MAX_CONCURRENCY_LIMIT = 10;
     public static final int QODER_DEFAULT_CONCURRENCY = 3;
     public static final int QODER_DEFAULT_TIMEOUT_MINS = 60;
     public static final int QODER_MAX_TIMEOUT_MINS = 240;
@@ -208,8 +208,7 @@ public class RuntimeManagementService {
 
     // Per-workspace Qoder catalog rate limiter (30 requests per 60s window).
     private final Map<UUID, RateBucket> qoderRateBuckets = new ConcurrentHashMap<>();
-    // Optional test override for Qoder upstream URL validation (empty in production).
-    private volatile Set<String> extraAllowedQoderUrls = Set.of();
+    private final QoderConnections qoder;
 
     private record RateBucket(long windowStartEpochSec, int count) {}
 
@@ -225,6 +224,7 @@ public class RuntimeManagementService {
             DaemonWebSocketHub wsHub,
             EntitlementClient entitlements,
             VcsSecretBox secretBox,
+            QoderConnections qoder,
             ObjectMapper json) {
         this.jdbc = jdbc;
         TransactionTemplate tx = new TransactionTemplate(txManager);
@@ -239,6 +239,7 @@ public class RuntimeManagementService {
         this.wsHub = wsHub;
         this.entitlements = entitlements;
         this.secretBox = secretBox;
+        this.qoder = qoder;
         this.json = json;
         this.strictJsonReader = json.reader()
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -250,7 +251,7 @@ public class RuntimeManagementService {
     }
 
     public void setExtraAllowedQoderUrlsForTesting(Set<String> urls) {
-        this.extraAllowedQoderUrls = urls == null ? Set.of() : Set.copyOf(urls);
+        qoder.setTestEndpoints(urls);
     }
 
     // =========================================================================
@@ -1594,15 +1595,7 @@ public class RuntimeManagementService {
                 throw new DaemonApiException(500, "cannot encrypt Qoder Cloud Agents configuration");
             }
 
-            jdbc.sql("""
-                    DELETE FROM daemon_token
-                    WHERE id IN (
-                        SELECT token_id FROM cloud_agent_connection
-                        WHERE provider = 'qoder_cloud' AND workspace_id = :ws
-                    )
-                    """)
-                    .param("ws", ctx.workspaceId())
-                    .update();
+            qoder.revokeToken(ctx.workspaceId());
 
             jdbc.sql("""
                     INSERT INTO cloud_agent_connection (workspace_id, provider, owner_id, token_id, config_encrypted)
@@ -1639,15 +1632,7 @@ public class RuntimeManagementService {
             checkNoActiveQoderTasks(
                     ctx.workspaceId(),
                     "wait for or cancel active Qoder Cloud Agents tasks before stopping");
-            jdbc.sql("""
-                    DELETE FROM daemon_token
-                    WHERE id IN (
-                        SELECT token_id FROM cloud_agent_connection
-                        WHERE provider = 'qoder_cloud' AND workspace_id = :ws
-                    )
-                    """)
-                    .param("ws", ctx.workspaceId())
-                    .update();
+            qoder.revokeToken(ctx.workspaceId());
             jdbc.sql("""
                     UPDATE cloud_agent_connection
                     SET enabled = false, revision = revision + 1, status = 'stopped', last_error = '', updated_at = now()
@@ -1685,18 +1670,9 @@ public class RuntimeManagementService {
             if (Boolean.TRUE.equals(busy)) {
                 throw new DaemonApiException(409, "Qoder Cloud Agents is synchronizing; retry shortly");
             }
-            checkQoderJournalDrained(ctx.workspaceId());
             checkQoderDisconnectPlanInTx(ctx.workspaceId(), expectedIds);
 
-            jdbc.sql("""
-                    DELETE FROM daemon_token
-                    WHERE id IN (
-                        SELECT token_id FROM cloud_agent_connection
-                        WHERE provider = 'qoder_cloud' AND workspace_id = :ws
-                    )
-                    """)
-                    .param("ws", ctx.workspaceId())
-                    .update();
+            qoder.revokeToken(ctx.workspaceId());
             jdbc.sql("""
                     UPDATE cloud_agent_connection
                     SET enabled = false, revision = revision + 1, status = 'stopped', last_error = '', updated_at = now()
@@ -1705,6 +1681,10 @@ public class RuntimeManagementService {
                     .param("ws", ctx.workspaceId())
                     .update();
         });
+
+        if (!qoder.cleanup(ctx.workspaceId())) {
+            throw new DaemonApiException(409, "Qoder is stopped and still cancelling remote sessions; retry shortly");
+        }
 
         // Phase 2: tear down Qoder runtimes and delete cloud_agent_connection
         record DisconnectOutcome(List<UUID> runtimeIds, List<TeardownResult> teardowns) {}
@@ -2298,12 +2278,7 @@ public class RuntimeManagementService {
     }
 
     private QoderStoredSettings decryptQoderSettings(String encrypted) {
-        try {
-            String raw = secretBox.openVcsBase64(encrypted);
-            return json.readValue(raw, QoderStoredSettings.class).withDefaults();
-        } catch (Exception e) {
-            throw new DaemonApiException(500, "cannot read Qoder Cloud Agents configuration");
-        }
+        return qoder.settings(encrypted);
     }
 
     private QoderStoredSettings readOptionalQoderSettings(UUID workspaceId) {
@@ -2400,7 +2375,7 @@ public class RuntimeManagementService {
     }
 
     private boolean isAllowedQoderUrl(String base) {
-        return OFFICIAL_QODER_URLS.contains(base) || extraAllowedQoderUrls.contains(base);
+        return qoder.allowed(base);
     }
 
     private String normalizeQoderBaseUrl(String raw) {

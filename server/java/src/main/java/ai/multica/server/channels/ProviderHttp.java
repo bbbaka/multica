@@ -1,5 +1,6 @@
 package ai.multica.server.channels;
 
+import ai.multica.server.ProviderResponses;
 import ai.multica.server.channels.ChannelProvider.Installation;
 import ai.multica.server.channels.ChannelTextSender.DeliveryException;
 import ai.multica.server.channels.ChannelTextSender.Kind;
@@ -66,7 +67,7 @@ final class ProviderHttp {
             headers.forEach(builder::header);
             if (body == null) builder.GET();
             else builder.header("Content-Type", contentType).POST(HttpRequest.BodyPublishers.ofByteArray(body));
-            var response = client.send(builder.build(), ChannelHttp.bounded(8 << 20, timeout));
+            var response = client.send(builder.build(), ProviderResponses.bounded(8 << 20, timeout));
             int code = response.statusCode();
             if (code == 429) {
                 long seconds = 30;
@@ -99,7 +100,7 @@ final class ProviderHttp {
     byte[] download(String url, Map<String, String> headers, int maxBytes) throws IOException, InterruptedException {
         var request = HttpRequest.newBuilder(URI.create(url)).timeout(REQUEST);
         headers.forEach(request::header);
-        var result = client.send(request.GET().build(), ChannelHttp.bounded(maxBytes, REQUEST));
+        var result = client.send(request.GET().build(), ProviderResponses.bounded(maxBytes, REQUEST));
         if (result.statusCode() / 100 != 2) throw new IOException("Media unavailable");
         return result.body();
     }
@@ -147,7 +148,7 @@ final class ProviderHttp {
             var request = HttpRequest.newBuilder(URI.create(url)).timeout(timeout).version(HttpClient.Version.HTTP_1_1)
                     .header("Content-Type", "application/octet-stream")
                     .POST(HttpRequest.BodyPublishers.ofByteArray(ciphertext)).build();
-            var response = client.send(request, ChannelHttp.bounded(64 << 10, timeout));
+            var response = client.send(request, ProviderResponses.bounded(64 << 10, timeout));
             String param = response.headers().firstValue("x-encrypted-param").orElse("");
             if (response.statusCode() != 200 || param.isBlank()) throw new DeliveryException(Kind.REJECTED);
             return param;

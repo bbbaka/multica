@@ -1,5 +1,6 @@
 package ai.multica.server.workspaces;
 
+import ai.multica.server.daemon.QoderConnections;
 import ai.multica.server.account.AvatarUrls;
 import ai.multica.server.cloud.CloudClient;
 import ai.multica.server.cloud.CloudClientException;
@@ -177,6 +178,7 @@ public class AccountDeletionCleanupRunner {
     private final WorkspaceEntitlementService entitlements;
     private final MemberRevocationService revocation;
     private final WorkspaceTeardownService teardown;
+    private final QoderConnections qoder;
     private final TaskQueueService taskQueue;
     private final ObjectStorage objectStorage;
     private final CloudClient cloudClient;
@@ -191,6 +193,7 @@ public class AccountDeletionCleanupRunner {
             WorkspaceEntitlementService entitlements,
             MemberRevocationService revocation,
             WorkspaceTeardownService teardown,
+            QoderConnections qoder,
             TaskQueueService taskQueue,
             ObjectProvider<ObjectStorage> objectStorage,
             CloudClient cloudClient,
@@ -205,6 +208,7 @@ public class AccountDeletionCleanupRunner {
         this.entitlements = entitlements;
         this.revocation = revocation;
         this.teardown = teardown;
+        this.qoder = qoder;
         this.taskQueue = taskQueue;
         this.objectStorage = objectStorage.getIfAvailable();
         this.cloudClient = cloudClient;
@@ -565,6 +569,9 @@ public class AccountDeletionCleanupRunner {
 
         newTx.executeWithoutResult(tx -> jdbc.sql(DELETE_PERSONAL_DATA).param("user_id", userId).update());
 
+        for (UUID workspace : jdbc.sql(LIST_QODER_WORKSPACES).param("owner_id", userId).query(UUID.class).list()) {
+            qoder.cleanup(workspace);
+        }
         newTx.executeWithoutResult(tx -> jdbc.sql(DELETE_DRAINED_QODER).param("owner_id", userId).update());
         List<UUID> remainingQoder = jdbc.sql(LIST_QODER_WORKSPACES)
                 .param("owner_id", userId)

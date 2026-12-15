@@ -1,4 +1,4 @@
-package ai.multica.server.channels;
+package ai.multica.server;
 
 import java.io.IOException;
 import java.net.http.HttpResponse;
@@ -10,10 +10,10 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 
 /** Bound provider responses before decoding, including bodies streamed without a Content-Length. */
-final class ChannelHttp {
-    private ChannelHttp() {}
+public final class ProviderResponses {
+    private ProviderResponses() {}
 
-    static HttpResponse.BodyHandler<byte[]> bounded(int bytes, Duration timeout) {
+    public static HttpResponse.BodyHandler<byte[]> bounded(int bytes, Duration timeout) {
         return ignored -> new HttpResponse.BodySubscriber<>() {
             private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
             private Flow.Subscription stream;

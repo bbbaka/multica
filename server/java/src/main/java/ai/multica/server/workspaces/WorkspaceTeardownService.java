@@ -1,5 +1,6 @@
 package ai.multica.server.workspaces;
 
+import ai.multica.server.daemon.QoderConnections;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.storage.ObjectStorage;
@@ -172,6 +173,7 @@ class WorkspaceTeardownService {
     private final CredentialCacheInvalidator cacheInvalidator;
     private final ObjectStorage objectStorage;
     private final WorkspaceObjectPurger purger;
+    private final QoderConnections qoder;
     private final CollabRevalidator collab;
     private final ApplicationEventPublisher events;
 
@@ -182,6 +184,7 @@ class WorkspaceTeardownService {
             CredentialCacheInvalidator cacheInvalidator,
             ObjectStorage objectStorage,
             WorkspaceObjectPurger purger,
+            QoderConnections qoder,
             CollabRevalidator collab,
             ApplicationEventPublisher events) {
         this.jdbc = jdbc;
@@ -192,6 +195,7 @@ class WorkspaceTeardownService {
         this.cacheInvalidator = cacheInvalidator;
         this.objectStorage = objectStorage;
         this.purger = purger;
+        this.qoder = qoder;
         this.collab = collab;
         this.events = events;
     }
@@ -358,7 +362,7 @@ class WorkspaceTeardownService {
                     .optional()
                     .orElse(new QoderState(false, false, false));
         });
-        if (state != null && (state.busy() || state.journalNonEmpty())) {
+        if (state != null && (state.busy() || state.journalNonEmpty() && !qoder.cleanup(workspaceId))) {
             throw HttpFailure.error(409, "Qoder cleanup is pending; retry workspace deletion shortly");
         }
     }
