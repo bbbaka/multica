@@ -70,6 +70,12 @@ public class TaskQueueService {
     private static final String GET_AGENT = AGENT_SQL.statement("GetAgent", "id");
     private static final String GET_AGENT_FOR_CLAIM_UPDATE = AGENT_SQL.statement("GetAgentForClaimUpdate", "id");
     private static final String GET_AGENT_TASK = AGENT_SQL.statement("GetAgentTask", "id");
+    private static final String HAS_PENDING_IN_THREAD =
+            AGENT_SQL.statement("HasPendingTaskForIssueAndAgentInThread", "issue_id", "agent_id");
+    private static final String HAS_ACTIVE_IN_THREAD =
+            AGENT_SQL.statement("HasActiveTaskForIssueAndAgentInThread", "issue_id", "agent_id");
+    private static final String MERGE_COMMENT_INTO_PENDING_TASK = AGENT_SQL.statement("MergeCommentIntoPendingTask");
+    private static final String REGISTER_PLANNED_COMMENT = AGENT_SQL.statement("RegisterPlannedCommentForActiveTask");
     private static final String CREATE_AGENT_TASK = AGENT_SQL.statement("CreateAgentTask");
     private static final String CREATE_DEFERRED_CHANNEL_ISSUE_TASK =
             AGENT_SQL.statement("CreateDeferredChannelIssueTask");
@@ -356,6 +362,94 @@ public class TaskQueueService {
                 .query((rs, i) -> TaskRecord.fromResultSet(rs)).single();
         publishQueuedTaskPostCommit(workspaceId, task);
         return task;
+    }
+
+    public enum CommentDispatch { QUEUED, COALESCED, DEFERRED }
+
+    public CommentDispatch enqueueCommentTask(IssueTaskEnqueueRequest req, boolean nonLeaderAgentReply) {
+        if (req.triggerCommentId() == null) {
+            throw new TaskValidationException("comment dispatch requires a trigger comment");
+        }
+        String headSha = resolveIssueReviewHeadSha(req.issueId());
+        boolean pending = threadQuery(HAS_PENDING_IN_THREAD, req)
+                .param("head_sha", headSha, Types.VARCHAR)
+                .query(Boolean.class).single();
+        boolean lostRace = false;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            if (pending) {
+                if (mergePendingComment(req, headSha)) {
+                    return CommentDispatch.COALESCED;
+                }
+                // An insert loser can predate the claim receipt. Register the undelivered
+                // input for reconciliation without changing the running task's authority.
+                boolean deferred = lostRace || nonLeaderAgentReply
+                        ? jdbc.sql(REGISTER_PLANNED_COMMENT)
+                                .param("issue_id", req.issueId())
+                                .param("agent_id", req.agentId())
+                                .param("comment_id", req.triggerCommentId())
+                                .param("head_sha", headSha, Types.VARCHAR)
+                                .query((rs, i) -> rs.getObject("id", UUID.class)).optional().isPresent()
+                        : threadQuery(HAS_ACTIVE_IN_THREAD, req).query(Boolean.class).single();
+                if (deferred) {
+                    return CommentDispatch.DEFERRED;
+                }
+            }
+            try {
+                enqueueIssueTask(req);
+                return CommentDispatch.QUEUED;
+            } catch (DuplicatePendingTaskException conflict) {
+                pending = true;
+                lostRace = true;
+            }
+        }
+        throw new TaskQueueException(500, "internal_error", "Comment dispatch did not converge");
+    }
+
+    private JdbcClient.StatementSpec threadQuery(String sql, IssueTaskEnqueueRequest req) {
+        return jdbc.sql(sql)
+                .param("issue_id", req.issueId())
+                .param("agent_id", req.agentId())
+                .param("thread_comment_id", req.triggerCommentId(), Types.OTHER);
+    }
+
+    private boolean mergePendingComment(IssueTaskEnqueueRequest req, String headSha) {
+        IssueRow issue = loadIssueInWorkspace(req.workspaceId(), req.issueId());
+        AgentRow agent = loadAvailableAgentInWorkspace(req.workspaceId(), req.agentId());
+        TaskAttribution attribution = attributionResolver.resolveForMergedComment(
+                req.workspaceId(), req.triggerCommentId(), req.isMention(), agent);
+        attributionResolver.guardRunProjectAccess(req.workspaceId(), issue.projectId(), attribution, agent.ownerId());
+        SealedOverlay overlay = sealRuntimeOverlay(req.workspaceId(), attribution, agent);
+        TaskRecord merged = executeCommentMerge(
+                jdbc.sql(MERGE_COMMENT_INTO_PENDING_TASK)
+                        .param("issue_id", issue.id())
+                        .param("agent_id", agent.id())
+                        .param("new_trigger_comment_id", req.triggerCommentId(), Types.OTHER)
+                        .param("new_leader_squad_id", req.isLeaderTask() ? req.squadId() : null, Types.OTHER),
+                buildCommentTriggerSummary(req.workspaceId(), req.triggerCommentId()), attribution, overlay, headSha);
+        if (merged == null) {
+            return false;
+        }
+        recordHumanDelegation(attribution);
+        runPostCommit(() -> publishTaskEvent("task:coalesced", req.workspaceId(), merged, Map.of()));
+        return true;
+    }
+
+    private TaskRecord executeCommentMerge(
+            JdbcClient.StatementSpec statement, String summary, TaskAttribution attribution,
+            SealedOverlay overlay, String headSha) {
+        return statement.param("new_trigger_summary", summary, Types.VARCHAR)
+                .param("new_originator_user_id", attribution.originatorUserId(), Types.OTHER)
+                .param("new_accountable_user_id", attribution.accountableUserId(), Types.OTHER)
+                .param("new_originator_source", attribution.source(), Types.VARCHAR)
+                .param("new_delegated_from_task_id", attribution.delegatedFromTaskId(), Types.OTHER)
+                .param("new_rule_version_id", attribution.ruleVersionId(), Types.OTHER)
+                .param("new_trigger_evidence_kind", attribution.evidenceKind(), Types.VARCHAR)
+                .param("new_trigger_evidence_ref_id", attribution.evidenceRefId(), Types.OTHER)
+                .param("new_runtime_mcp_overlay", overlay.sealedOverlayJson(), Types.OTHER)
+                .param("new_runtime_connected_apps", overlay.connectedAppsJson(), Types.OTHER)
+                .param("head_sha", headSha, Types.VARCHAR)
+                .query((rs, i) -> TaskRecord.fromResultSet(rs))
+                .optional().orElse(null);
     }
 
     public TaskRecord enqueueIssueTask(IssueTaskEnqueueRequest req) {
@@ -1129,26 +1223,13 @@ public class TaskQueueService {
                         ? buildCommentTriggerSummary(workspaceId, livePlan.triggerCommentId())
                         : initialSummary;
 
-                TaskRecord merged = jdbc.sql(MERGE_REASSIGNED_COMMENTS_INTO_QUEUED_TASK)
-                        .param("issue_id", issueId)
-                        .param("agent_id", lockedTarget.id())
-                        .param("new_trigger_comment_id", livePlan.triggerCommentId(), Types.OTHER)
-                        .param("extra_comment_ids", toUuidArrayParam(livePlan.coalescedCommentIds()), Types.ARRAY)
-                        .param("new_trigger_summary", liveSummary, Types.VARCHAR)
-                        .param("new_originator_user_id", attribution.originatorUserId(), Types.OTHER)
-                        .param("new_accountable_user_id", attribution.accountableUserId(), Types.OTHER)
-                        .param("new_originator_source", attribution.source(), Types.VARCHAR)
-                        .param("new_delegated_from_task_id", attribution.delegatedFromTaskId(), Types.OTHER)
-                        .param("new_rule_version_id", attribution.ruleVersionId(), Types.OTHER)
-                        .param("new_trigger_evidence_kind", attribution.evidenceKind(), Types.VARCHAR)
-                        .param("new_trigger_evidence_ref_id", attribution.evidenceRefId(), Types.OTHER)
-                        .param("new_runtime_mcp_overlay", overlay.sealedOverlayJson(), Types.OTHER)
-                        .param("new_runtime_connected_apps", overlay.connectedAppsJson(), Types.OTHER)
-                        .param("head_sha", headSha, Types.VARCHAR)
-                        .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                        .optional()
-                        .orElse(null);
-
+                TaskRecord merged = executeCommentMerge(
+                        jdbc.sql(MERGE_REASSIGNED_COMMENTS_INTO_QUEUED_TASK)
+                                .param("issue_id", issueId)
+                                .param("agent_id", lockedTarget.id())
+                                .param("new_trigger_comment_id", livePlan.triggerCommentId(), Types.OTHER)
+                                .param("extra_comment_ids", toUuidArrayParam(livePlan.coalescedCommentIds()), Types.ARRAY),
+                        liveSummary, attribution, overlay, headSha);
                 boolean coalesced = merged != null;
                 TaskRecord replacement = merged;
                 if (replacement == null) {

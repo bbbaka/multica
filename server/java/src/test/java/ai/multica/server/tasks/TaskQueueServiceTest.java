@@ -297,6 +297,91 @@ class TaskQueueServiceTest {
     }
 
     @Test
+    void commentMergeReplacesAuthorityAtomicallyAndOnlyPublishesAfterCommit() {
+        var issue = createIssue(45, "Review", "high", privateProject, null);
+        var root = createComment(issue, null, "member", ownerUser, "Start", null);
+        var original = taskQueueService.enqueueIssueTask(
+                IssueTaskEnqueueRequest.mention(workspace, issue, agentA, "high", root));
+        jdbc.update("""
+                UPDATE agent_task_queue SET runtime_connected_apps='[{"toolkit_slug":"old"}]',
+                    runtime_mcp_overlay='{"old":true}' WHERE id=?
+                """, original.id());
+        var snapshot = taskQueueService.getTask(original.id());
+        capturedEvents.clear();
+
+        var outsider = createComment(issue, root, "member", outsiderUser, "Outside project", null);
+        assertThatThrownBy(() -> taskQueueService.enqueueCommentTask(
+                IssueTaskEnqueueRequest.mention(workspace, issue, agentA, "high", outsider), false))
+                .isInstanceOf(ProjectAccessDeniedException.class);
+        jdbc.update("UPDATE workspace SET attribution_fail_closed=true WHERE id=?", workspace);
+        var orphan = createComment(issue, root, "agent", agentB, "No source task", null);
+        assertThatThrownBy(() -> taskQueueService.enqueueCommentTask(
+                IssueTaskEnqueueRequest.mention(workspace, issue, agentA, "high", orphan), false))
+                .isInstanceOf(AttributionFailClosedException.class);
+        assertThat(taskQueueService.getTask(original.id())).isEqualTo(snapshot);
+        assertThat(delegationDays(outsiderUser)).isEmpty();
+
+        var next = createComment(issue, root, "member", memberUser, "Updated\nrequest", null);
+        jdbc.update("UPDATE comment SET created_at='2025-02-02 23:00:00-02' WHERE id=?", next);
+        var request = IssueTaskEnqueueRequest.mention(workspace, issue, agentA, "high", next);
+        transactions.executeWithoutResult(tx -> {
+            assertThat(taskQueueService.enqueueCommentTask(request, false))
+                    .isEqualTo(TaskQueueService.CommentDispatch.COALESCED);
+            tx.setRollbackOnly();
+        });
+        assertThat(taskQueueService.getTask(original.id())).isEqualTo(snapshot);
+        assertThat(delegationDays(memberUser)).isEmpty();
+        assertThat(capturedEvents.forWorkspaceOrRuntime(workspace, runtimeA)).isEmpty();
+
+        transactions.executeWithoutResult(tx -> {
+            assertThat(taskQueueService.enqueueCommentTask(request, false))
+                    .isEqualTo(TaskQueueService.CommentDispatch.COALESCED);
+            assertThat(capturedEvents.forWorkspaceOrRuntime(workspace, runtimeA)).isEmpty();
+        });
+        var merged = taskQueueService.getTask(original.id());
+        assertThat(merged.triggerCommentId()).isEqualTo(next);
+        assertThat(merged.triggerSummary()).isEqualTo("Updated request");
+        assertThat(merged.coalescedCommentIds()).containsExactly(root);
+        assertThat(merged.originatorUserId()).isEqualTo(memberUser);
+        assertThat(merged.accountableUserId()).isEqualTo(memberUser);
+        assertThat(merged.triggerEvidenceRefId()).isEqualTo(next);
+        assertThat(merged.runtimeMcpOverlay()).isNull();
+        assertThat(merged.runtimeConnectedApps()).isNull();
+        assertThat(delegationDays(memberUser)).containsExactly(LocalDate.of(2025, 2, 3));
+        assertThat(capturedEvents.forWorkspaceOrRuntime(workspace, runtimeA)).singleElement()
+                .isInstanceOfSatisfying(WorkspaceEvent.class, event -> {
+                    assertThat(event.type()).isEqualTo("task:coalesced");
+                    assertThat(event.payload()).containsEntry("task_id", original.id().toString());
+                });
+    }
+
+    @Test
+    void activeLeaderRegistersAnUndeliveredReplyExactlyOnceWithoutRestampingTheClaim() {
+        var issue = createIssue(46, "Report back", "medium", publicProject, null);
+        var root = createComment(issue, null, "member", ownerUser, "Start", null);
+        var task = taskQueueService.enqueueIssueTask(
+                IssueTaskEnqueueRequest.mention(workspace, issue, agentA, "medium", root));
+        jdbc.update("""
+                UPDATE agent_task_queue SET status='dispatched', dispatched_at=now(),
+                    delivered_comment_ids=ARRAY[?::uuid] WHERE id=?
+                """, root, task.id());
+        var reply = createComment(issue, root, "agent", agentB, "Finished", null);
+        var request = IssueTaskEnqueueRequest.mention(workspace, issue, agentA, "medium", reply);
+        capturedEvents.clear();
+        for (int i = 0; i < 2; i++) {
+            assertThat(taskQueueService.enqueueCommentTask(request, true))
+                    .isEqualTo(TaskQueueService.CommentDispatch.DEFERRED);
+        }
+        var claimed = taskQueueService.getTask(task.id());
+        assertThat(claimed.triggerCommentId()).isEqualTo(root);
+        assertThat(claimed.triggerEvidenceRefId()).isEqualTo(root);
+        assertThat(claimed.originatorUserId()).isEqualTo(ownerUser);
+        assertThat(claimed.deliveredCommentIds()).containsExactly(root);
+        assertThat(claimed.coalescedCommentIds()).containsExactly(reply);
+        assertThat(capturedEvents.forWorkspaceOrRuntime(workspace, runtimeA)).isEmpty();
+    }
+
+    @Test
     void enqueueIssueTaskMapsPrioritiesMintsUuidV7OrdersEventsAndRejectsDuplicatePendingSlot() {
         assertThat(TaskQueueService.priorityToInt("urgent")).isEqualTo(4);
         assertThat(TaskQueueService.priorityToInt("high")).isEqualTo(3);

@@ -1,6 +1,7 @@
 package ai.multica.server.issues;
 
 import ai.multica.server.account.AvatarUrls;
+import ai.multica.server.crypto.DataKeyException;
 import ai.multica.server.events.MentionParser;
 import ai.multica.server.events.MentionParser.Mention;
 import ai.multica.server.issues.IssueActorSupport.Actor;
@@ -10,27 +11,22 @@ import ai.multica.server.issues.IssueDomainProjection.CommentTriggerOutcome;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
-import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.tasks.AttributionFailClosedException;
-import ai.multica.server.tasks.DuplicatePendingTaskException;
-import ai.multica.server.tasks.IssueHasBlockersException;
-import ai.multica.server.tasks.IssueInTriageException;
 import ai.multica.server.tasks.IssueTaskEnqueueRequest;
 import ai.multica.server.tasks.ProjectAccessDeniedException;
 import ai.multica.server.tasks.RunOrigin;
 import ai.multica.server.tasks.TaskQueueException;
 import ai.multica.server.tasks.TaskQueueService;
-import ai.multica.server.tasks.TaskRecord;
 import ai.multica.server.tasks.TaskWakeupBroadcaster;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.servlet.http.HttpServletRequest;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -371,19 +367,21 @@ class CommentTriggerService {
 
     private DispatchResult enqueueOrCoalesceCommentTask(
             IssueRow issue, CommentRow comment, TriggerCandidate candidate) {
-        RunOrigin origin = candidate.explicitMention() ? RunOrigin.NAMED : RunOrigin.DERIVED;
+        boolean named = !"issue_assignee".equals(candidate.source());
         boolean isLeader = candidate.squadId() != null;
+        boolean nonLeaderReply = isLeader && !candidate.explicitMention()
+                && "agent".equals(comment.authorType()) && !candidate.agent().id().equals(comment.authorId());
         try {
-            taskQueue.enqueueIssueTask(new IssueTaskEnqueueRequest(
+            var dispatch = taskQueue.enqueueCommentTask(new IssueTaskEnqueueRequest(
                     issue.workspaceId(),
                     issue.id(),
                     candidate.agent().id(),
                     issue.priority(),
-                    origin,
+                    named ? RunOrigin.NAMED : RunOrigin.DERIVED,
                     null,
                     comment.id(),
                     List.of(),
-                    candidate.explicitMention(),
+                    named,
                     isLeader,
                     candidate.squadId(),
                     null,
@@ -393,98 +391,16 @@ class CommentTriggerService {
                     false,
                     null,
                     null,
-                    false));
-            return new DispatchResult("queued", "ok");
-        } catch (DuplicatePendingTaskException dup) {
-            return coalesceOrDeferDuplicateComment(issue, comment, candidate);
-        } catch (IssueInTriageException e) {
-            return new DispatchResult("blocked", "issue_in_triage");
-        } catch (IssueHasBlockersException e) {
-            return new DispatchResult("blocked", "issue_blocked");
+                    false), nonLeaderReply);
+            String code = dispatch.name().toLowerCase(Locale.ROOT);
+            return new DispatchResult(code, code);
         } catch (AttributionFailClosedException e) {
             return new DispatchResult("blocked", "attribution_blocked");
         } catch (ProjectAccessDeniedException e) {
             return new DispatchResult("blocked", "project_access_blocked");
-        } catch (TaskQueueException e) {
-            return new DispatchResult("blocked", "target_unavailable");
+        } catch (TaskQueueException | DataAccessException | DataKeyException e) {
+            return new DispatchResult("blocked", "internal_error");
         }
-    }
-
-    private DispatchResult coalesceOrDeferDuplicateComment(
-            IssueRow issue, CommentRow comment, TriggerCandidate candidate) {
-        UUID threadRoot = resolveThreadRootId(issue.workspaceId(), issue.id(), comment);
-        record MergedTask(UUID id) {}
-        MergedTask merged = jdbc.sql("""
-                UPDATE agent_task_queue
-                SET coalesced_comment_ids = CASE
-                        WHEN :comment_id::uuid = ANY(coalesced_comment_ids)
-                          OR trigger_comment_id = :comment_id::uuid
-                        THEN coalesced_comment_ids
-                        ELSE array_append(coalesced_comment_ids, :comment_id::uuid)
-                    END,
-                    trigger_comment_id = COALESCE(trigger_comment_id, :comment_id::uuid)
-                WHERE id = (
-                    SELECT t.id
-                    FROM agent_task_queue t
-                    WHERE t.issue_id = :issue_id
-                      AND t.agent_id = :agent_id
-                      AND t.status = 'queued'
-                      AND (t.comment_thread_id IS NULL OR t.comment_thread_id = :thread_id::uuid)
-                    ORDER BY t.created_at ASC
-                    LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                )
-                RETURNING id
-                """)
-                .param("comment_id", comment.id())
-                .param("issue_id", issue.id())
-                .param("agent_id", candidate.agent().id())
-                .param("thread_id", threadRoot, Types.OTHER)
-                .query((rs, i) -> new MergedTask(rs.getObject("id", UUID.class)))
-                .optional()
-                .orElse(null);
-        if (merged != null) {
-            if ("member".equals(comment.authorType())) {
-                taskQueue.recordHumanDelegation(comment.authorId(), comment.createdAtRaw().toInstant());
-            }
-            IssueActorSupport.runPostCommit(() -> actors.publishRealtimeOnly(new WorkspaceEvent(
-                    "task:coalesced",
-                    issue.workspaceId(),
-                    "system",
-                    null,
-                    Map.of(
-                            "task_id", merged.id().toString(),
-                            "agent_id", candidate.agent().id().toString(),
-                            "issue_id", issue.id().toString(),
-                            "status", "queued"),
-                    null)));
-            return new DispatchResult("coalesced", "ok");
-        }
-        return new DispatchResult("deferred", "already_active");
-    }
-
-    private UUID resolveThreadRootId(UUID workspaceId, UUID issueId, CommentRow comment) {
-        if (comment.parentId() == null) {
-            return comment.id();
-        }
-        UUID cur = comment.parentId();
-        Set<UUID> visited = new HashSet<>();
-        visited.add(comment.id());
-        while (cur != null && visited.add(cur)) {
-            UUID nextParent = jdbc.sql("""
-                    SELECT parent_id FROM comment
-                    WHERE id = ? AND issue_id = ? AND workspace_id = ?
-                    """)
-                    .params(cur, issueId, workspaceId)
-                    .query((rs, i) -> rs.getObject("parent_id", UUID.class))
-                    .optional()
-                    .orElse(null);
-            if (nextParent == null) {
-                return cur;
-            }
-            cur = nextParent;
-        }
-        return comment.id();
     }
 
     private ComputedPlan computeTriggers(
