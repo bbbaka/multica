@@ -210,6 +210,34 @@ class IssueActorSupport {
         return new InvokeOriginator(true, null);
     }
 
+    // Completion rechecks current permissions for a persisted comment. Its source task
+    // may already be terminal, so a live task credential is neither needed nor reused.
+    InvokeOriginator replayOriginator(IssueDomainProjection.CommentRow comment) {
+        UUID user;
+        if ("member".equals(comment.authorType())) {
+            user = comment.authorId();
+            return new InvokeOriginator(isActiveNonGuestMember(comment.workspaceId(), user), user);
+        }
+        if (!"agent".equals(comment.authorType())) {
+            return new InvokeOriginator(false, null);
+        }
+        if (comment.sourceTaskId() == null) {
+            return new InvokeOriginator(true, null);
+        }
+        record Source(UUID agent, UUID user) {}
+        Source source = jdbc.sql(CALLER_TASK)
+                .param("task", comment.sourceTaskId())
+                .param("workspace", comment.workspaceId())
+                .query((rs, i) -> new Source(rs.getObject("agent_id", UUID.class),
+                        rs.getObject("originator_user_id", UUID.class)))
+                .optional().orElse(null);
+        if (source == null || !comment.authorId().equals(source.agent())) {
+            return new InvokeOriginator(false, null);
+        }
+        user = source.user();
+        return new InvokeOriginator(user == null || isActiveNonGuestMember(comment.workspaceId(), user), user);
+    }
+
     boolean isActiveNonGuestMember(UUID workspaceId, UUID userId) {
         if (workspaceId == null || userId == null) {
             return false;

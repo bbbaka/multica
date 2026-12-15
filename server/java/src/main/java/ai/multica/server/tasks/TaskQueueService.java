@@ -383,12 +383,7 @@ public class TaskQueueService {
                 // An insert loser can predate the claim receipt. Register the undelivered
                 // input for reconciliation without changing the running task's authority.
                 boolean deferred = lostRace || nonLeaderAgentReply
-                        ? jdbc.sql(REGISTER_PLANNED_COMMENT)
-                                .param("issue_id", req.issueId())
-                                .param("agent_id", req.agentId())
-                                .param("comment_id", req.triggerCommentId())
-                                .param("head_sha", headSha, Types.VARCHAR)
-                                .query((rs, i) -> rs.getObject("id", UUID.class)).optional().isPresent()
+                        ? registerPlannedComment(req, headSha)
                         : threadQuery(HAS_ACTIVE_IN_THREAD, req).query(Boolean.class).single();
                 if (deferred) {
                     return CommentDispatch.DEFERRED;
@@ -403,6 +398,33 @@ public class TaskQueueService {
             }
         }
         throw new TaskQueueException(500, "internal_error", "Comment dispatch did not converge");
+    }
+
+    private boolean registerPlannedComment(IssueTaskEnqueueRequest req, String headSha) {
+        return jdbc.sql(REGISTER_PLANNED_COMMENT)
+                .param("issue_id", req.issueId())
+                .param("agent_id", req.agentId())
+                .param("comment_id", req.triggerCommentId())
+                .param("head_sha", headSha, Types.VARCHAR)
+                .query((rs, i) -> rs.getObject("id", UUID.class)).optional().isPresent();
+    }
+
+    // An active task can carry an obligation across a head change without claiming
+    // it was delivered. Queued work still has to match the current review head.
+    public boolean propagateUncoveredComment(IssueTaskEnqueueRequest req) {
+        String headSha = resolveIssueReviewHeadSha(req.issueId());
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (registerPlannedComment(req, null) || mergePendingComment(req, headSha)) {
+                return true;
+            }
+            try {
+                enqueueIssueTask(req);
+                return true;
+            } catch (DuplicatePendingTaskException conflict) {
+                // A new task acquired the slot. Try its planned-input list.
+            }
+        }
+        return false;
     }
 
     private JdbcClient.StatementSpec threadQuery(String sql, IssueTaskEnqueueRequest req) {

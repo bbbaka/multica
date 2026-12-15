@@ -402,6 +402,9 @@ func TestJavaBackendParity(t *testing.T) {
 	t.Run("comment-merge", func(t *testing.T) {
 		compareJavaCommentMerge(t, original, direct)
 	})
+	t.Run("comment-replay", func(t *testing.T) {
+		compareJavaCommentReplay(t, original, direct)
+	})
 	t.Run("membership", func(t *testing.T) {
 		compareJavaMembership(t, original, direct)
 	})

@@ -3,6 +3,7 @@ package ai.multica.server.daemon;
 import ai.multica.server.DatabaseReads;
 import ai.multica.server.DatabaseReads.Business;
 import ai.multica.server.UuidV7;
+import ai.multica.server.issues.CommentReconciliation;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.tasks.IssueTaskEnqueueRequest;
@@ -27,7 +28,7 @@ import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
-final class DelegatedFailureRecovery {
+final class DelegatedFailureRecovery implements CommentReconciliation.DelegatedRecovery {
     private static final SqlcQueries AGENT = SqlcQueries.load("agent.sql");
     private static final SqlcQueries COMMENT = SqlcQueries.load("comment.sql");
     private static final SqlcQueries ACTIVITY = SqlcQueries.load("activity.sql");
@@ -221,7 +222,16 @@ final class DelegatedFailureRecovery {
                 "delegated_failure", t.failed().id(), t.failed().id(), rule);
     }
 
+    @Override
+    public void replay(UUID commentId, UUID failedTaskId, UUID completedTaskId) {
+        dispatch(new Pending(commentId, failedTaskId), completedTaskId);
+    }
+
     private void dispatch(Pending candidate) {
+        dispatch(candidate, null);
+    }
+
+    private void dispatch(Pending candidate, UUID completedTaskId) {
         tx.executeWithoutResult(status -> {
             Target t = target(candidate.failed());
             if (t == null || !t.issue().runnable()) return;
@@ -232,16 +242,16 @@ final class DelegatedFailureRecovery {
                     """).params(candidate.id(), t.issue().id(), t.issue().workspace(), candidate.failed())
                     .query((rs, i) -> new Comment(candidate.id(), rs.getString("content"))).optional().orElse(null);
             if (comment == null) return;
-            submit(status, t, comment);
+            submit(status, t, comment, completedTaskId);
         });
     }
 
-    private void submit(TransactionStatus status, Target t, Comment comment) {
+    private void submit(TransactionStatus status, Target t, Comment comment, UUID completedTaskId) {
         Map<String, Object> params = Map.of("issue_id", t.issue().id(), "agent_id", t.coordinator(), "comment_id", comment.id());
         String summary = TaskQueueService.truncateForSummary(comment.content(), 200);
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
             if (jdbc.sql(AGENT.statement("HasTaskCoveringDelegatedFailureComment")).params(params)
-                    .param("exclude_task_id", null, Types.OTHER).query(Boolean.class).single()) return;
+                    .param("exclude_task_id", completedTaskId, Types.OTHER).query(Boolean.class).single()) return;
             if (jdbc.sql(AGENT.statement("CountDelegatedFailureRecoveryTasks")).param("failed_task_id", t.failed().id())
                     .query(Integer.class).single() >= MAX_ATTEMPTS) {
                 exhaust(t, comment.id());

@@ -11,6 +11,7 @@ import ai.multica.server.daemon.DaemonModels.DaemonApiException;
 import ai.multica.server.daemon.DaemonModels.RuntimeRow;
 import ai.multica.server.daemon.DaemonTaskPayloadHydrator.HydratedClaim;
 import ai.multica.server.events.DomainEventListeners;
+import ai.multica.server.issues.CommentReconciliation;
 import ai.multica.server.issues.IssueWakeupDispatcher;
 import ai.multica.server.issues.QoderIssueLifecycle;
 import ai.multica.server.issues.TaskSupplementChanged;
@@ -232,6 +233,7 @@ public class DaemonClaimAndLifecycleService {
     private final RuntimeRedisStores stores;
     private final RuntimeChatRecovery chatRecovery;
     private final DaemonChatCompletion chatCompletion;
+    private final CommentReconciliation commentReconciliation;
     private final RuntimeTaskRecovery taskRecovery;
     private final PluginActionService pluginActions;
     private final PluginManagementService plugins;
@@ -252,6 +254,7 @@ public class DaemonClaimAndLifecycleService {
             RuntimeRedisStores stores,
             RuntimeChatRecovery chatRecovery,
             DaemonChatCompletion chatCompletion,
+            CommentReconciliation commentReconciliation,
             RuntimeTaskRecovery taskRecovery,
             PluginActionService pluginActions,
             PluginManagementService plugins,
@@ -273,6 +276,7 @@ public class DaemonClaimAndLifecycleService {
         this.stores = stores;
         this.chatRecovery = chatRecovery;
         this.chatCompletion = chatCompletion;
+        this.commentReconciliation = commentReconciliation;
         this.taskRecovery = taskRecovery;
         this.pluginActions = pluginActions;
         this.plugins = plugins;
@@ -2096,6 +2100,8 @@ public class DaemonClaimAndLifecycleService {
         }
         reconcileAgentStatusAndPublish(auth.workspaceId(), completed.agentId());
         publishTaskLifecycleEvent(auth.workspaceId(), "task:completed", completed, Map.of());
+        RuntimeWorkers.stage("reconcile completed comments",
+                () -> commentReconciliation.reconcile(auth.workspaceId(), completed));
         wakeupBroadcaster.notifyTaskTerminal(auth.runtime().id(), completed.agentId(), completed.id());
         wakeupBroadcaster.notifyRuntimeMayHaveWork(auth.runtime().id());
 
