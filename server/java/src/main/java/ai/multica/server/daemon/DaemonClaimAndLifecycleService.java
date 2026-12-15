@@ -1,6 +1,7 @@
 package ai.multica.server.daemon;
 
 import ai.multica.server.UuidV7;
+import ai.multica.server.chat.ChatWakeupDispatcher;
 import ai.multica.server.daemon.DaemonAccessService.AuthorizedTask;
 import ai.multica.server.daemon.DaemonAccessService.DaemonPrincipal;
 import ai.multica.server.daemon.DaemonModels.DaemonApiException;
@@ -8,9 +9,14 @@ import ai.multica.server.daemon.DaemonModels.RuntimeRow;
 import ai.multica.server.daemon.DaemonTaskPayloadHydrator.HydratedClaim;
 import ai.multica.server.daemon.RuntimeRedisStores.SupplementIdleMarker;
 import ai.multica.server.events.DomainEventListeners;
+import ai.multica.server.issues.IssueWakeupDispatcher;
+import ai.multica.server.plugins.PluginActionService;
+import ai.multica.server.plugins.PluginException;
+import ai.multica.server.plugins.PluginManagementService;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
+import ai.multica.server.redact.Redact;
 import ai.multica.server.tasks.TaskQueueService;
 import ai.multica.server.tasks.TaskRecord;
 import ai.multica.server.tasks.TaskWakeupBroadcaster;
@@ -18,17 +24,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,8 +39,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
@@ -122,8 +121,6 @@ public class DaemonClaimAndLifecycleService {
             AGENT_SQL.statement("ListPendingTasksByRuntime", "runtime_id");
     private static final String EXTEND_PREPARE_LEASE =
             AGENT_SQL.statement("ExtendAgentTaskPrepareLease", "id", "runtime_id");
-    private static final String RECOVER_ORPHANED_TASKS =
-            AGENT_SQL.statement("RecoverOrphanedTasksForRuntime", "runtime_id");
     private static final String LOCK_TASK_START_CLAIM =
             AGENT_SQL.statement("LockAgentTaskStartClaim", "id", "runtime_id", "dispatched_at");
     private static final String MARK_WAITING_LOCAL_DIR =
@@ -134,12 +131,8 @@ public class DaemonClaimAndLifecycleService {
             AGENT_SQL.statement("CompleteAgentTask", "id", "result", "session_id", "work_dir");
     private static final String FAIL_AGENT_TASK =
             AGENT_SQL.statement("FailAgentTask", "id", "error");
-    private static final String CREATE_RETRY_TASK =
-            AGENT_SQL.statement("CreateRetryTask", "parent_id");
     private static final String GET_TASK_STATUS =
             AGENT_SQL.statement("GetAgentTaskStatus", "id");
-    private static final String GET_TOOL_DETAILS_READERS =
-            AGENT_SQL.statement("GetAgentToolDetailsReaders", "id");
     private static final String SET_BRANCH_IF_CANCELLED =
             AGENT_SQL.statement("SetAgentTaskBranchName");
     private static final String SET_DURABLE_WORKDIR_IF_CANCELLED =
@@ -148,8 +141,6 @@ public class DaemonClaimAndLifecycleService {
             AGENT_SQL.statement("SetAgentTaskRetiredSessionIDIfCancelled");
     private static final String SET_ERROR_IF_EMPTY_CANCELLED =
             AGENT_SQL.statement("SetAgentTaskErrorIfEmpty");
-    private static final String CLAIM_CHAT_FINALIZE_DEFERRED =
-            AGENT_SQL.statement("ClaimChatFinalizeDeferred", "id");
     private static final String SETTLE_DELEGATED_FAILURES =
             AGENT_SQL.statement("SettleDelegatedFailureRecoveriesForTask");
 
@@ -188,8 +179,6 @@ public class DaemonClaimAndLifecycleService {
             CLEANUP_SQL.statement("FailCancelledTaskProcessCleanup");
     private static final String CLEAR_PROCESS_CLEANUP_PENDING =
             CLEANUP_SQL.statement("ClearTaskProcessCleanupPending");
-    private static final String MARK_MUSE_RECOVERY_UNCONFIRMED =
-            CLEANUP_SQL.statement("MarkMuseAppRecoveryCleanupUnconfirmed");
 
     private static final String START_TASK_WITH_SUPPLEMENT =
             SUPPLEMENT_SQL.statement("StartAgentTaskWithSupplement");
@@ -236,10 +225,15 @@ public class DaemonClaimAndLifecycleService {
     private final DaemonAccessService access;
     private final DaemonTaskPayloadHydrator hydrator;
     private final RuntimeRedisStores stores;
-    private final VcsSecretBox secretBox;
+    private final RuntimeChatRecovery chatRecovery;
+    private final DaemonChatCompletion chatCompletion;
+    private final RuntimeTaskRecovery taskRecovery;
+    private final PluginActionService pluginActions;
+    private final PluginManagementService plugins;
     private final ObjectMapper json;
+    private final ChatWakeupDispatcher chatWakeups;
+    private final IssueWakeupDispatcher issueWakeups;
     private final ObjectProvider<DomainEventListeners> domainListeners;
-    private final HttpClient pluginHttpClient;
 
     public DaemonClaimAndLifecycleService(
             JdbcClient jdbc,
@@ -250,8 +244,14 @@ public class DaemonClaimAndLifecycleService {
             DaemonAccessService access,
             DaemonTaskPayloadHydrator hydrator,
             RuntimeRedisStores stores,
-            VcsSecretBox secretBox,
+            RuntimeChatRecovery chatRecovery,
+            DaemonChatCompletion chatCompletion,
+            RuntimeTaskRecovery taskRecovery,
+            PluginActionService pluginActions,
+            PluginManagementService plugins,
             ObjectMapper json,
+            ChatWakeupDispatcher chatWakeups,
+            IssueWakeupDispatcher issueWakeups,
             ObjectProvider<DomainEventListeners> domainListeners) {
         this.jdbc = jdbc;
         TransactionTemplate tx = new TransactionTemplate(txManager);
@@ -263,13 +263,15 @@ public class DaemonClaimAndLifecycleService {
         this.access = access;
         this.hydrator = hydrator;
         this.stores = stores;
-        this.secretBox = secretBox;
+        this.chatRecovery = chatRecovery;
+        this.chatCompletion = chatCompletion;
+        this.taskRecovery = taskRecovery;
+        this.pluginActions = pluginActions;
+        this.plugins = plugins;
         this.json = json;
+        this.chatWakeups = chatWakeups;
+        this.issueWakeups = issueWakeups;
         this.domainListeners = domainListeners;
-        this.pluginHttpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(5))
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
     }
 
     // =========================================================================
@@ -370,7 +372,8 @@ public class DaemonClaimAndLifecycleService {
             }
             RuntimeRow rt = runtimeMap.get(candidate.runtimeId());
             if (rt != null) {
-                ObjectNode delivered = finalizeAndDeliverClaim(candidate, rt, allowSkillRefs, allowThreadConcurrency);
+                ObjectNode delivered = finalizeAndDeliverClaim(
+                        candidate, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
                 if (delivered != null) {
                     tasksArr.add(delivered);
                 }
@@ -401,7 +404,8 @@ public class DaemonClaimAndLifecycleService {
                     exhaustedAgents.add(qTask.agentId());
                     continue;
                 }
-                ObjectNode delivered = finalizeAndDeliverClaim(claimed, rt, allowSkillRefs, allowThreadConcurrency);
+                ObjectNode delivered = finalizeAndDeliverClaim(
+                        claimed, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
                 if (delivered != null) {
                     tasksArr.add(delivered);
                 }
@@ -445,7 +449,8 @@ public class DaemonClaimAndLifecycleService {
                 .optional()
                 .orElse(null);
         if (reclaimed != null) {
-            ObjectNode delivered = finalizeAndDeliverClaim(reclaimed, rt, allowSkillRefs, allowThreadConcurrency);
+            ObjectNode delivered = finalizeAndDeliverClaim(
+                        reclaimed, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
             if (delivered != null) {
                 ObjectNode out = json.createObjectNode();
                 out.set("task", delivered);
@@ -466,7 +471,8 @@ public class DaemonClaimAndLifecycleService {
             }
             TaskRecord claimed = claimSingleAgentTaskTx(cand.agentId(), rt.id(), allowThreadConcurrency);
             if (claimed != null) {
-                ObjectNode delivered = finalizeAndDeliverClaim(claimed, rt, allowSkillRefs, allowThreadConcurrency);
+                ObjectNode delivered = finalizeAndDeliverClaim(
+                        claimed, rt, allowSkillRefs, allowThreadConcurrency, principal.hasCapability("joined-wakeups-v1"));
                 if (delivered != null) {
                     ObjectNode out = json.createObjectNode();
                     out.set("task", delivered);
@@ -533,24 +539,54 @@ public class DaemonClaimAndLifecycleService {
         });
     }
 
+    private String wakeupDenial(TaskRecord task, UUID workspaceId) {
+        if (!workspaceId.equals(access.resolveTaskWorkspaceChecked(task))) return "Task workspace does not match runtime.";
+        if (!issueWakeups.checkClaim(task, workspaceId)) {
+            return "Wakeup is disabled or its authorization is no longer available.";
+        }
+        if (!chatWakeups.checkClaim(task, workspaceId)) {
+            return "The person who asked for this wakeup can no longer run this agent or see what it watched.";
+        }
+        return null;
+    }
+
+    static String joinedWakeupNotes(JsonNode context) {
+        List<String> notes = new ArrayList<>();
+        for (JsonNode item : context.path("wakeup_joined")) {
+            String note = item.path("note").asText("").strip();
+            if (!note.isEmpty()) notes.add(note);
+        }
+        return String.join("\n\n", notes);
+    }
+
     private ObjectNode finalizeAndDeliverClaim(
             TaskRecord claimedTask,
             RuntimeRow rt,
             boolean allowSkillRefs,
-            boolean allowThreadConcurrency) {
+            boolean allowThreadConcurrency,
+            boolean allowJoinedWakeups) {
         if (claimedTask.dispatchedAt() == null) {
             return null;
         }
         HydratedClaim hydrated;
+        String initialDenial;
         try {
-            hydrated = hydrator.hydrateForClaim(claimedTask, rt.workspaceId(), allowSkillRefs, allowThreadConcurrency);
+            initialDenial = wakeupDenial(claimedTask, rt.workspaceId());
+            hydrated = initialDenial == null
+                    ? hydrator.hydrateForClaim(claimedTask, rt.workspaceId(), allowSkillRefs, allowThreadConcurrency)
+                    : null;
         } catch (RuntimeException e) {
             requeueFailedClaim(claimedTask);
             return null;
         }
 
         Timestamp dispatchedTs = Timestamp.from(claimedTask.dispatchedAt());
-        record DeliveryResult(boolean delivered, boolean superseded, String authToken, String remoteMcpToken) {}
+        record DeliveryResult(boolean delivered, boolean superseded, String authToken, String remoteMcpToken,
+                TaskRecord failed) {
+            DeliveryResult(boolean delivered, boolean superseded, String authToken, String remoteMcpToken) {
+                this(delivered, superseded, authToken, remoteMcpToken, null);
+            }
+        }
 
         DeliveryResult result;
         try {
@@ -579,9 +615,9 @@ public class DaemonClaimAndLifecycleService {
                 record LockedAgent(UUID runtimeId, UUID ownerId, Timestamp archivedAt) {}
                 LockedAgent lockedAgent = jdbc.sql("""
                         SELECT runtime_id, owner_id, archived_at
-                        FROM agent WHERE id = :id FOR UPDATE
+                        FROM agent WHERE id = :id AND workspace_id=:workspace FOR UPDATE
                         """)
-                        .param("id", claimedTask.agentId())
+                        .param("id", claimedTask.agentId()).param("workspace", lockedRt.workspaceId())
                         .query((rs, i) -> new LockedAgent(
                                 rs.getObject("runtime_id", UUID.class),
                                 rs.getObject("owner_id", UUID.class),
@@ -633,6 +669,38 @@ public class DaemonClaimAndLifecycleService {
                         .orElse(null);
                 if (genLocked == null) {
                     return new DeliveryResult(false, true, null, null);
+                }
+
+                // Never deliver data for a revoked rule, even if permission changed during hydration.
+                String denial = initialDenial != null ? initialDenial : wakeupDenial(claimedTask, lockedRt.workspaceId());
+                String reason = "invalid_task_identity";
+                if (denial == null) {
+                    denial = hydrator.hydrateClaimSource(claimedTask, lockedRt.workspaceId(), hydrated.payload());
+                    if (denial != null && denial.startsWith("Captured source context")) reason = "agent_error.unknown";
+                }
+                if (denial != null) {
+                    TaskRecord failed = jdbc.sql(FAIL_AGENT_TASK)
+                            .param("id", claimedTask.id()).param("error", denial)
+                            .param("failure_reason", reason)
+                            .param("session_rollout_missing", false)
+                            .param("session_id", null, Types.VARCHAR).param("work_dir", null, Types.VARCHAR)
+                            .param("durable_work_dir", null, Types.VARCHAR).param("branch_name", null, Types.VARCHAR)
+                            .param("retired_session_id", null, Types.VARCHAR)
+                            .query((rs, i) -> TaskRecord.fromResultSet(rs)).single();
+                    return new DeliveryResult(false, true, null, null, failed);
+                }
+                if (claimedTask.chatInputTaskId() != null && !hydrated.payload().path("chat_intro").asBoolean()
+                        && hydrated.payload().path("chat_message").asText("").isBlank()) {
+                    TaskRecord cancelled = jdbc.sql(CANCEL_TASK_WITH_REASON)
+                            .param("id", claimedTask.id()).param("error", "chat task has no user input")
+                            .param("failure_reason", "invalid_task_identity")
+                            .query((rs, i) -> TaskRecord.fromResultSet(rs)).single();
+                    return new DeliveryResult(false, true, null, null, cancelled);
+                }
+                if (allowJoinedWakeups && claimedTask.issueId() != null) {
+                    JsonNode joined = issueWakeups.joinWaitingWakeups(claimedTask, lockedRt.workspaceId());
+                    String notes = joinedWakeupNotes(joined != null ? joined : hydrator.context(claimedTask));
+                    if (!notes.isEmpty()) hydrated.payload().put("wakeup_joined", notes);
                 }
 
                 // Mint mat_ task token into task_token table.
@@ -693,7 +761,16 @@ public class DaemonClaimAndLifecycleService {
         }
 
         if (result == null || !result.delivered()) {
-            if (result != null && !result.superseded()) {
+            if (result != null && result.failed() != null) {
+                var failed = result.failed();
+                deleteTaskTokensBestEffort(failed.id());
+                stores.forgetReclaimHint(rt.id(), failed.id());
+                reconcileAgentStatusAndPublish(rt.workspaceId(), failed.agentId());
+                publishTaskLifecycleEvent(rt.workspaceId(), "task:" + failed.status(), failed,
+                        Map.of("failure_reason", failed.failureReason(), "retry_pending", false));
+                wakeupBroadcaster.notifyTaskTerminal(rt.id(), failed.agentId(), failed.id());
+                wakeupBroadcaster.notifyRuntimeMayHaveWork(rt.id());
+            } else if (result != null && !result.superseded()) {
                 requeueFailedClaim(claimedTask);
             }
             return null;
@@ -716,7 +793,7 @@ public class DaemonClaimAndLifecycleService {
         if (claimedTask.chatSessionId() != null) {
             dispatchPayload.put("chat_session_id", claimedTask.chatSessionId().toString());
         }
-        publishWorkspaceEvent(rt.workspaceId(), "task:dispatch", "agent", claimedTask.agentId(), dispatchPayload, null);
+        publishAgentTaskEvent(rt.workspaceId(), "task:dispatch", claimedTask, dispatchPayload);
         return payload;
     }
 
@@ -842,7 +919,7 @@ public class DaemonClaimAndLifecycleService {
                 .list();
         List<ObjectNode> out = new ArrayList<>(tasks.size());
         for (TaskRecord t : tasks) {
-            out.add(hydrator.hydrateStatusResponse(t, rt.workspaceId()));
+            if (wakeupDenial(t, rt.workspaceId()) == null) out.add(hydrator.hydrateStatusResponse(t, rt.workspaceId()));
         }
         return out;
     }
@@ -952,72 +1029,7 @@ public class DaemonClaimAndLifecycleService {
 
     public Map<String, Object> recoverOrphanedTasks(DaemonPrincipal principal, String rawRuntimeId) {
         RuntimeRow rt = access.requireDaemonRuntimeAccess(principal, rawRuntimeId);
-        record RecoveryOutcome(List<TaskRecord> orphaned, List<TaskRecord> retried) {}
-
-        RecoveryOutcome outcome = requiresNewTx.execute(tx -> {
-            List<TaskRecord> failed = jdbc.sql(RECOVER_ORPHANED_TASKS)
-                    .param("runtime_id", rt.id())
-                    .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                    .list();
-            if (failed.isEmpty()) {
-                return new RecoveryOutcome(List.of(), List.of());
-            }
-            Object[] failedIds = failed.stream().map(TaskRecord::id).toArray();
-            List<TaskRecord> museUnconfirmed = jdbc.sql(MARK_MUSE_RECOVERY_UNCONFIRMED)
-                    .param("task_ids", new SqlArrayValue("uuid", failedIds))
-                    .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                    .list();
-            Set<UUID> unconfirmedSet = new LinkedHashSet<>();
-            museUnconfirmed.forEach(t -> unconfirmedSet.add(t.id()));
-
-            jdbc.sql(SETTLE_TERMINAL_SUPPLEMENTS)
-                    .param("task_ids", new SqlArrayValue("uuid", failedIds))
-                    .update();
-
-            List<TaskRecord> retries = new ArrayList<>();
-            for (TaskRecord f : failed) {
-                jdbc.sql(SETTLE_DELEGATED_FAILURES).param("task_id", f.id()).update();
-                String reason = unconfirmedSet.contains(f.id()) ? "cleanup_unconfirmed" : "runtime_recovery";
-                if (DaemonRuntimeCatalog.isAutoRetryable(reason, f.attempt(), f.maxAttempts())) {
-                    TaskRecord retry = jdbc.sql(CREATE_RETRY_TASK)
-                            .param("parent_id", f.id())
-                            .param("fire_at", null, Types.TIMESTAMP_WITH_TIMEZONE)
-                            .param("max_attempts", f.maxAttempts(), Types.INTEGER)
-                            .param("runtime_mcp_overlay", f.runtimeMcpOverlay(), Types.OTHER)
-                            .param("runtime_connected_apps", f.runtimeConnectedApps(), Types.OTHER)
-                            .param("new_task_id", UuidV7.next(), Types.OTHER)
-                            .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                            .optional()
-                            .orElse(null);
-                    if (retry != null) {
-                        retries.add(retry);
-                    }
-                }
-            }
-            return new RecoveryOutcome(failed, retries);
-        });
-
-        Set<UUID> affectedAgents = new LinkedHashSet<>();
-        for (TaskRecord f : outcome.orphaned()) {
-            deleteTaskTokensBestEffort(f.id());
-            stores.forgetReclaimHint(rt.id(), f.id());
-            affectedAgents.add(f.agentId());
-            publishTaskLifecycleEvent(rt.workspaceId(), "task:failed", f, Map.of(
-                    "failure_reason", Objects.toString(f.failureReason(), "runtime_recovery"),
-                    "error", Objects.toString(f.error(), "daemon restarted while task was in flight")));
-            wakeupBroadcaster.notifyTaskTerminal(rt.id(), f.agentId(), f.id());
-        }
-        for (UUID aid : affectedAgents) {
-            reconcileAgentStatusAndPublish(rt.workspaceId(), aid);
-        }
-        for (TaskRecord retry : outcome.retried()) {
-            UUID targetRt = retry.runtimeId() != null ? retry.runtimeId() : rt.id();
-            stores.bumpClaimVersion(targetRt);
-            publishTaskLifecycleEvent(rt.workspaceId(), "task:queued", retry, Map.of());
-            wakeupBroadcaster.notifyTaskAvailable(targetRt, retry.agentId(), retry.id());
-        }
-        stores.bumpClaimVersion(rt.id());
-        return Map.of("orphaned", outcome.orphaned().size(), "retried", outcome.retried().size());
+        return taskRecovery.recoverOrphans(rt.id());
     }
 
     public ObjectNode claimEnvironmentCommands(DaemonPrincipal principal, String rawRuntimeId) {
@@ -1064,7 +1076,7 @@ public class DaemonClaimAndLifecycleService {
         }
         String status = req.ok() ? "succeeded" : "failed";
         String errText = req.ok() ? "" : DaemonRuntimeCatalog.sanitizePgText(Objects.toString(req.error(), "command failed"));
-        String outText = req.output() == null ? null : DaemonRuntimeCatalog.sanitizePgText(req.output());
+        String outText = req.output() == null ? null : Redact.text(DaemonRuntimeCatalog.sanitizePgText(req.output()));
         if (outText != null && outText.length() > 256 * 1024) {
             outText = outText.substring(outText.length() - 256 * 1024);
         }
@@ -1106,6 +1118,29 @@ public class DaemonClaimAndLifecycleService {
         AuthorizedTask auth = access.requireDaemonTaskAccess(principal, rawTaskId);
         TaskRecord task = auth.task();
 
+        // A stale or partial generation must not requeue or fail a newer claim through cleanup guards.
+        boolean legacy = req == null || (Objects.toString(req.runtime_id(), "").isEmpty()
+                && Objects.toString(req.dispatched_at(), "").isEmpty());
+        final UUID expectedRt;
+        final Instant expectedDispatched;
+        if (legacy) {
+            expectedRt = null;
+            expectedDispatched = null;
+        } else {
+            expectedRt = DaemonAccessService.parseUuidOrBadRequest(req.runtime_id(), "runtime_id");
+            try {
+                expectedDispatched = DaemonRuntimeCatalog.parseRfc3339(req.dispatched_at());
+            } catch (java.time.DateTimeException e) {
+                throw new DaemonApiException(400, "dispatched_at must be a PostgreSQL claim timestamp");
+            }
+            if (expectedDispatched == null || expectedDispatched.getNano() % 1000 != 0) {
+                throw new DaemonApiException(400, "dispatched_at must be a PostgreSQL claim timestamp");
+            }
+            if (!expectedRt.equals(task.runtimeId()) || !expectedDispatched.equals(task.dispatchedAt())) {
+                throw new DaemonApiException(409, "task claim is stale");
+            }
+        }
+
         Boolean waitingCleanup = jdbc.sql(TASK_WAITING_PROCESS_CLEANUP)
                 .param("id", task.id())
                 .query(Boolean.class)
@@ -1140,23 +1175,8 @@ public class DaemonClaimAndLifecycleService {
         boolean enableSupplement = caps.contains("task-supplement-v1");
         boolean enableCleanup = caps.contains("pi-process-cleanup-v1") || caps.contains("museapp-process-cleanup-v1");
 
-        UUID claimRuntimeId = null;
-        Instant claimDispatchedAt = null;
-        if (req != null && req.runtime_id() != null && !req.runtime_id().isBlank()) {
-            claimRuntimeId = DaemonAccessService.parseUuidOrBadRequest(req.runtime_id(), "runtime_id");
-        }
-        if (req != null && req.dispatched_at() != null && !req.dispatched_at().isBlank()) {
-            try {
-                claimDispatchedAt = DaemonRuntimeCatalog.parseRfc3339(req.dispatched_at());
-            } catch (Exception e) {
-                throw new DaemonApiException(400, "invalid dispatched_at");
-            }
-        }
-
-        final UUID expectedRt = claimRuntimeId;
-        final Instant expectedDispatched = claimDispatchedAt;
-
-        TaskRecord started = requiresNewTx.execute(tx -> {
+        record Start(TaskRecord task, boolean replay) {}
+        Start result = requiresNewTx.execute(tx -> {
             if (expectedRt != null && expectedDispatched != null) {
                 TaskRecord locked = jdbc.sql(LOCK_TASK_START_CLAIM)
                         .param("id", task.id())
@@ -1169,10 +1189,8 @@ public class DaemonClaimAndLifecycleService {
                     throw new DaemonApiException(409, "task claim is stale");
                 }
                 if ("running".equals(locked.status())) {
-                    return locked; // Idempotent replay
+                    return new Start(locked, true);
                 }
-            } else if ("running".equals(task.status())) {
-                return task;
             }
 
             TaskRecord transitioned = jdbc.sql(START_TASK_WITH_SUPPLEMENT)
@@ -1188,8 +1206,10 @@ public class DaemonClaimAndLifecycleService {
                 }
                 throw new DaemonApiException(400, "task cannot be started from status " + task.status());
             }
-            return transitioned;
+            return new Start(transitioned, false);
         });
+        TaskRecord started = result.task();
+        if (result.replay()) return hydrator.hydrateStatusResponse(started, auth.workspaceId());
 
         stores.forgetReclaimHint(auth.runtime().id(), task.id());
         reconcileAgentStatusAndPublish(auth.workspaceId(), started.agentId());
@@ -1207,10 +1227,10 @@ public class DaemonClaimAndLifecycleService {
         }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("task_id", auth.task().id().toString());
-        payload.put("summary", Objects.toString(req.summary(), ""));
+        payload.put("summary", Redact.text(Objects.toString(req.summary(), "")));
         payload.put("step", req.step());
         payload.put("total", req.total());
-        publishWorkspaceEvent(auth.workspaceId(), "task:progress", "agent", auth.task().agentId(), payload, null);
+        publishAgentTaskEvent(auth.workspaceId(), "task:progress", auth.task(), payload);
         return Map.of("status", "ok");
     }
 
@@ -1248,42 +1268,53 @@ public class DaemonClaimAndLifecycleService {
         Object[] outputs = new Object[n];
         Object[] createdAts = new Object[n];
         Object[] truncations = new Object[n];
+        Instant serverNow = Instant.now();
+        boolean sameClock = true;
 
         for (int i = 0; i < n; i++) {
             TaskMessageItem m = req.messages().get(i);
             if (m == null || m.type() == null || m.type().isBlank()) {
                 throw new DaemonApiException(400, "message type is required");
             }
-            UUID msgId = (m.idempotency_key() != null && !m.idempotency_key().isBlank())
-                    ? DaemonRuntimeCatalog.deterministicMessageId(auth.task().id(), m.idempotency_key().strip())
+            if (m.idempotency_key() != null && m.idempotency_key().getBytes(StandardCharsets.UTF_8).length > 512) {
+                throw new DaemonApiException(400, "message idempotency_key exceeds 512 bytes");
+            }
+            UUID msgId = (m.idempotency_key() != null && !m.idempotency_key().isEmpty())
+                    ? DaemonRuntimeCatalog.deterministicMessageId(auth.task().id(), m.idempotency_key())
                     : UuidV7.next();
             ids[i] = msgId;
             seqs[i] = m.seq();
             types[i] = DaemonRuntimeCatalog.sanitizePgText(m.type().strip());
             tools[i] = DaemonRuntimeCatalog.sanitizePgText(Objects.toString(m.tool(), ""));
             callIds[i] = DaemonRuntimeCatalog.sanitizePgText(Objects.toString(m.call_id(), ""));
-            contents[i] = DaemonRuntimeCatalog.sanitizePgText(Objects.toString(m.content(), ""));
+            contents[i] = Redact.text(DaemonRuntimeCatalog.sanitizePgText(Objects.toString(m.content(), "")));
             String inputStr = "";
             if (m.input() != null && !m.input().isNull()) {
                 try {
-                    inputStr = DaemonRuntimeCatalog.sanitizePgText(json.writeValueAsString(m.input()));
-                } catch (Exception ignored) {
+                    inputStr = json.writeValueAsString(Redact.input(m.input()));
+                } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                    throw new DaemonApiException(500, "failed to persist task message");
                 }
             }
             inputs[i] = inputStr;
-            outputs[i] = DaemonRuntimeCatalog.sanitizePgText(Objects.toString(m.output(), ""));
+            outputs[i] = Redact.text(DaemonRuntimeCatalog.sanitizePgText(Objects.toString(m.output(), "")));
             String createdStr = "";
             if (m.created_at() != null && !m.created_at().isBlank()) {
                 try {
-                    DaemonRuntimeCatalog.parseRfc3339(m.created_at());
-                    createdStr = m.created_at().strip();
-                } catch (Exception ignored) {
+                    Instant observed = DaemonRuntimeCatalog.parseRfc3339(m.created_at());
+                    if (Duration.between(observed, serverNow).abs().compareTo(Duration.ofMinutes(2)) <= 0) {
+                        createdStr = DaemonRuntimeCatalog.formatRfc3339Nano(observed);
+                    }
+                } catch (java.time.DateTimeException e) {
+                    throw new DaemonApiException(400, "invalid request body");
                 }
             }
+            if (createdStr.isEmpty()) sameClock = false;
             createdAts[i] = createdStr;
             truncations[i] = m.output_truncated() == null ? "" : m.output_truncated().toString();
         }
 
+        if (!sameClock) java.util.Arrays.fill(createdAts, "");
         List<ObjectNode> inserted = jdbc.sql(CREATE_TASK_MESSAGES)
                 .param("task_id", auth.task().id())
                 .param("ids", new SqlArrayValue("uuid", ids))
@@ -1299,11 +1330,18 @@ public class DaemonClaimAndLifecycleService {
                 .query((rs, idx) -> mapTaskMessageRow(rs))
                 .list();
 
-        boolean restrictedToolDetails = isToolDetailsRestricted(auth.task().agentId());
-        for (ObjectNode row : inserted) {
-            if (!restrictedToolDetails) {
+        if (auth.task().issueId() == null && auth.task().chatSessionId() == null && auth.task().docId() == null) {
+            return Map.of("status", "ok");
+        }
+        TaskAudience audience = TaskAudience.resolve(jdbc, auth.task(), auth.workspaceId());
+        // The realtime layer filters tool details per reader. Suppressing a whole
+        // restricted batch would drop ordinary text and the owner's own messages.
+        if (audience.allowed()) {
+            for (ObjectNode row : inserted) {
                 Map<String, Object> evt = json.convertValue(row, Map.class);
-                publishWorkspaceEvent(auth.workspaceId(), "task:message", "agent", auth.task().agentId(), evt, null);
+                evt.remove("id");
+                if (auth.task().issueId() != null) evt.put("issue_id", auth.task().issueId().toString());
+                publishWorkspaceEvent(auth.workspaceId(), "task:message", "system", null, evt, audience.recipient());
             }
         }
         return Map.of("status", "ok");
@@ -1319,7 +1357,7 @@ public class DaemonClaimAndLifecycleService {
                 throw new DaemonApiException(400, "invalid since_seq");
             }
         }
-        if (sinceSeq > 0) {
+        if (sinceSeqParam != null && !sinceSeqParam.isBlank()) {
             return jdbc.sql(LIST_TASK_MESSAGES_SINCE)
                     .param("task_id", auth.task().id())
                     .param("seq", sinceSeq)
@@ -1403,7 +1441,7 @@ public class DaemonClaimAndLifecycleService {
         if (auth.task().docId() != null) {
             evt.put("doc_id", auth.task().docId().toString());
         }
-        publishWorkspaceEvent(auth.workspaceId(), "task:usage_updated", "agent", auth.task().agentId(), evt, null);
+        publishAgentTaskEvent(auth.workspaceId(), "task:usage_updated", auth.task(), evt);
         return Map.of("status", "ok");
     }
 
@@ -1947,40 +1985,8 @@ public class DaemonClaimAndLifecycleService {
             }
         }
 
-        // Finalize deferred cancelled chat if armed.
-        TaskRecord claimedDeferred = jdbc.sql(CLAIM_CHAT_FINALIZE_DEFERRED)
-                .param("id", task.id())
-                .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                .optional()
-                .orElse(null);
-        if (claimedDeferred != null && claimedDeferred.chatSessionId() != null) {
-            finalizeDeferredCancelledChat(auth.workspaceId(), claimedDeferred);
-        }
+        chatRecovery.finalizeTask(task.id());
         return Map.of("status", "ok", "finalized", true);
-    }
-
-    private void finalizeDeferredCancelledChat(UUID workspaceId, TaskRecord task) {
-        Boolean hasTranscript = jdbc.sql("SELECT EXISTS(SELECT 1 FROM task_message WHERE task_id = :tid)")
-                .param("tid", task.id())
-                .query(Boolean.class)
-                .single();
-        if (Boolean.TRUE.equals(hasTranscript)) {
-            jdbc.sql("""
-                    INSERT INTO chat_message (id, chat_session_id, task_id, role, content)
-                    VALUES (:id, :cs, :tid, 'assistant', 'Stopped.')
-                    """)
-                    .param("id", UuidV7.next())
-                    .param("cs", task.chatSessionId())
-                    .param("tid", task.id())
-                    .update();
-        }
-        publishWorkspaceEvent(
-                workspaceId,
-                "chat:cancel_finalized",
-                "system",
-                null,
-                Map.of("chat_session_id", task.chatSessionId().toString(), "task_id", task.id().toString()),
-                null);
     }
 
     public record TaskCompleteRequest(
@@ -2022,7 +2028,7 @@ public class DaemonClaimAndLifecycleService {
             } catch (Exception ignored) {
             }
         }
-        String outputText = req == null || req.output() == null ? "" : DaemonRuntimeCatalog.sanitizePgText(req.output());
+        String outputText = req == null || req.output() == null ? "" : Redact.text(DaemonRuntimeCatalog.sanitizePgText(req.output()));
         String prUrl = req == null || req.pr_url() == null ? "" : DaemonRuntimeCatalog.sanitizePgText(req.pr_url().strip());
         if (!outputText.isEmpty()) {
             resultJson.put("output", outputText);
@@ -2051,7 +2057,8 @@ public class DaemonClaimAndLifecycleService {
         }
         final String serializedResult = tmpResult;
 
-        TaskRecord completed = requiresNewTx.execute(tx -> {
+        record Completion(TaskRecord task, List<TaskRecord> queued) {}
+        Completion outcome = requiresNewTx.execute(tx -> {
             jdbc.sql(LOCK_CHAT_SESSION_FOR_TASK).param("task_id", existing.id()).query(UUID.class).optional();
             TaskRecord row = jdbc.sql(COMPLETE_AGENT_TASK)
                     .param("id", existing.id())
@@ -2073,17 +2080,22 @@ public class DaemonClaimAndLifecycleService {
                     .update();
             jdbc.sql(SETTLE_DELEGATED_FAILURES).param("task_id", row.id()).update();
 
+            List<TaskRecord> queued = chatRecovery.requeueSupplements(row);
             if (row.chatSessionId() != null) {
-                updateChatSessionOnCompletion(row, outputText, rolloutMissing);
+                chatCompletion.complete(row, auth.workspaceId(), outputText,
+                        req == null || req.session_id() == null || req.session_id().isBlank() ? null : sessionId,
+                        req == null || req.work_dir() == null || req.work_dir().isBlank() ? null : workDir,
+                        retiredSession);
             }
-            return row;
+            return new Completion(row, queued);
         });
 
-        if (completed == null) {
+        if (outcome == null) {
             return hydrator.hydrateStatusResponse(taskQueueService.getTask(existing.id()), auth.workspaceId());
         }
 
-        // Post-commit side effects
+        TaskRecord completed = outcome.task();
+        outcome.queued().forEach(taskRecovery::publishQueued);
         deleteTaskTokensBestEffort(completed.id());
         stores.forgetReclaimHint(auth.runtime().id(), completed.id());
         stores.bumpClaimVersion(auth.runtime().id());
@@ -2091,61 +2103,12 @@ public class DaemonClaimAndLifecycleService {
         if (completed.issueId() != null && !outputText.isBlank()) {
             maybeSynthesizeFallbackAgentComment(auth.workspaceId(), completed, outputText);
         }
-        if (completed.chatSessionId() != null) {
-            publishWorkspaceEvent(
-                    auth.workspaceId(),
-                    "chat:done",
-                    "agent",
-                    completed.agentId(),
-                    Map.of("chat_session_id", completed.chatSessionId().toString(), "task_id", completed.id().toString()),
-                    null);
-        }
         reconcileAgentStatusAndPublish(auth.workspaceId(), completed.agentId());
         publishTaskLifecycleEvent(auth.workspaceId(), "task:completed", completed, Map.of());
         wakeupBroadcaster.notifyTaskTerminal(auth.runtime().id(), completed.agentId(), completed.id());
         wakeupBroadcaster.notifyRuntimeMayHaveWork(auth.runtime().id());
 
         return hydrator.hydrateStatusResponse(completed, auth.workspaceId());
-    }
-
-    private void updateChatSessionOnCompletion(TaskRecord completed, String outputText, boolean rolloutMissing) {
-        if (rolloutMissing) {
-            jdbc.sql("UPDATE chat_session SET session_id = NULL, updated_at = now() WHERE id = :cs")
-                    .param("cs", completed.chatSessionId())
-                    .update();
-        } else if (completed.sessionId() != null && !completed.sessionId().isEmpty()) {
-            jdbc.sql("""
-                    UPDATE chat_session
-                    SET session_id = :sid,
-                        work_dir = COALESCE(:wdir, work_dir),
-                        runtime_id = :rid,
-                        updated_at = now()
-                    WHERE id = :cs
-                    """)
-                    .param("sid", completed.sessionId())
-                    .param("wdir", completed.workDir(), Types.VARCHAR)
-                    .param("rid", completed.runtimeId(), Types.OTHER)
-                    .param("cs", completed.chatSessionId())
-                    .update();
-        }
-        if (!outputText.isBlank()) {
-            Boolean hasAssistant = jdbc.sql(
-                            "SELECT EXISTS(SELECT 1 FROM chat_message WHERE task_id = :tid AND role = 'assistant')")
-                    .param("tid", completed.id())
-                    .query(Boolean.class)
-                    .single();
-            if (!Boolean.TRUE.equals(hasAssistant)) {
-                jdbc.sql("""
-                        INSERT INTO chat_message (id, chat_session_id, task_id, role, content)
-                        VALUES (:id, :cs, :tid, 'assistant', :content)
-                        """)
-                        .param("id", UuidV7.next())
-                        .param("cs", completed.chatSessionId())
-                        .param("tid", completed.id())
-                        .param("content", outputText)
-                        .update();
-            }
-        }
     }
 
     private void maybeSynthesizeFallbackAgentComment(UUID workspaceId, TaskRecord completed, String outputText) {
@@ -2237,9 +2200,13 @@ public class DaemonClaimAndLifecycleService {
 
         String errMsg = req == null || req.error() == null || req.error().isBlank()
                 ? "task failed"
-                : DaemonRuntimeCatalog.sanitizePgText(req.error().strip());
-        String classifiedReason = DaemonRuntimeCatalog.classifyFailureReason(
-                req == null ? null : req.failure_reason(), errMsg);
+                : Redact.text(DaemonRuntimeCatalog.sanitizePgText(req.error().strip()));
+        String reported = req == null ? "" : Objects.toString(req.failure_reason(), "").strip();
+        String classifiedReason = switch (reported) {
+            case "agent_error.provider_network", "provider_network", "network" -> "agent_error.provider_network";
+            case "skill_bundle_unavailable" -> reported;
+            default -> DaemonRuntimeCatalog.classifyFailureReason(reported, errMsg);
+        };
         String sessionId = req != null && req.session_id() != null && !req.session_id().isBlank()
                 ? req.session_id().strip() : null;
         String workDir = req != null && req.work_dir() != null && !req.work_dir().isBlank()
@@ -2252,7 +2219,7 @@ public class DaemonClaimAndLifecycleService {
                 ? req.retired_session_id().strip() : null;
         boolean rolloutMissing = req != null && req.session_rollout_missing();
 
-        record FailOutcome(TaskRecord failed, TaskRecord retry) {}
+        record FailOutcome(TaskRecord failed, TaskRecord retry, List<TaskRecord> requeued) {}
         FailOutcome outcome = requiresNewTx.execute(tx -> {
             jdbc.sql(LOCK_CHAT_SESSION_FOR_TASK).param("task_id", existing.id()).query(UUID.class).optional();
             TaskRecord failedRow;
@@ -2293,20 +2260,9 @@ public class DaemonClaimAndLifecycleService {
                     .update();
             jdbc.sql(SETTLE_DELEGATED_FAILURES).param("task_id", failedRow.id()).update();
 
-            TaskRecord retryRow = null;
-            if (DaemonRuntimeCatalog.isAutoRetryable(classifiedReason, failedRow.attempt(), failedRow.maxAttempts())) {
-                retryRow = jdbc.sql(CREATE_RETRY_TASK)
-                        .param("parent_id", failedRow.id())
-                        .param("fire_at", null, Types.TIMESTAMP_WITH_TIMEZONE)
-                        .param("max_attempts", failedRow.maxAttempts(), Types.INTEGER)
-                        .param("runtime_mcp_overlay", failedRow.runtimeMcpOverlay(), Types.OTHER)
-                        .param("runtime_connected_apps", failedRow.runtimeConnectedApps(), Types.OTHER)
-                        .param("new_task_id", UuidV7.next(), Types.OTHER)
-                        .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                        .optional()
-                        .orElse(null);
-            }
-            return new FailOutcome(failedRow, retryRow);
+            TaskRecord retryRow = taskRecovery.retryInTransaction(failedRow);
+            if (retryRow != null && failedRow.chatSessionId() != null) taskRecovery.retainChatForRetry(failedRow);
+            return new FailOutcome(failedRow, retryRow, chatRecovery.requeueSupplements(failedRow));
         });
 
         if (outcome == null || outcome.failed() == null) {
@@ -2319,18 +2275,16 @@ public class DaemonClaimAndLifecycleService {
         stores.bumpClaimVersion(auth.runtime().id());
         reconcileAgentStatusAndPublish(auth.workspaceId(), failed.agentId());
 
+        outcome.requeued().forEach(taskRecovery::publishQueued);
         boolean retryPending = outcome.retry() != null;
-        publishTaskLifecycleEvent(auth.workspaceId(), "task:failed", failed, Map.of(
-                "failure_reason", classifiedReason,
-                "retry_pending", retryPending,
-                "error", errMsg));
+        publishTaskLifecycleEvent(auth.workspaceId(), "task:failed", failed, retryPending
+                ? Map.of("failure_reason", classifiedReason, "retry_pending", true)
+                : Map.of("failure_reason", classifiedReason, "retry_pending", false, "error", errMsg));
         wakeupBroadcaster.notifyTaskTerminal(auth.runtime().id(), failed.agentId(), failed.id());
-
-        if (outcome.retry() != null && outcome.retry().runtimeId() != null) {
-            stores.bumpClaimVersion(outcome.retry().runtimeId());
-            publishTaskLifecycleEvent(auth.workspaceId(), "task:queued", outcome.retry(), Map.of());
-            wakeupBroadcaster.notifyTaskAvailable(outcome.retry().runtimeId(), outcome.retry().agentId(), outcome.retry().id());
+        if (retryPending) {
+            taskRecovery.publishQueued(outcome.retry());
         } else {
+            taskRecovery.recoverDelegation(failed);
             wakeupBroadcaster.notifyRuntimeMayHaveWork(auth.runtime().id());
         }
 
@@ -2391,144 +2345,12 @@ public class DaemonClaimAndLifecycleService {
                 || req.hook_key() == null || req.hook_key().isBlank()) {
             throw new DaemonApiException(400, "installation_id and hook_key are required");
         }
-        UUID instId = DaemonAccessService.parseUuidOrBadRequest(req.installation_id(), "installation_id");
-        record InstRow(UUID id, boolean enabled, String manifestJson, String scopesJson, String configJson) {}
-        InstRow inst = jdbc.sql("""
-                SELECT id, enabled, manifest, granted_scopes, config
-                FROM plugin_installation
-                WHERE workspace_id = :ws AND id = :id
-                """)
-                .param("ws", auth.workspaceId())
-                .param("id", instId)
-                .query((rs, i) -> new InstRow(
-                        rs.getObject("id", UUID.class),
-                        rs.getBoolean("enabled"),
-                        rs.getString("manifest"),
-                        rs.getString("granted_scopes"),
-                        rs.getString("config")))
-                .optional()
-                .orElse(null);
-        if (inst == null) {
-            throw new DaemonApiException(404, "plugin installation not found");
-        }
-
-        ObjectNode out = json.createObjectNode();
-        if (!inst.enabled()) {
-            out.put("status", "refused");
-            out.put("error", "this Plugin is disabled");
-            return out;
-        }
-        JsonNode hook = findManifestHook(inst.manifestJson(), req.hook_key());
-        if (hook == null) {
-            out.put("status", "refused");
-            out.put("error", "this Plugin has no hook named \"" + req.hook_key() + "\"");
-            return out;
-        }
-        if (!hookAllowsTrigger(hook, "agent")) {
-            out.put("status", "refused");
-            out.put("error", "hook \"" + req.hook_key() + "\" does not declare the agent trigger");
-            return out;
-        }
-        String transportType = hook.path("transport").path("type").asText("");
-        if (!"http".equals(transportType)) {
-            out.put("status", "refused");
-            out.put("error", "hook transport \"" + transportType + "\" is not supported yet");
-            return out;
-        }
-        if (!secretBox.isPluginConfigured()) {
-            out.put("status", "failed");
-            out.put("error", "hooks are disabled: MULTICA_PLUGIN_SECRET_KEY is not configured");
-            return out;
-        }
-
-        String endpointUrl = hook.path("transport").path("url").asText("");
-        URI uri;
         try {
-            uri = URI.create(endpointUrl);
-        } catch (Exception e) {
-            out.put("status", "failed");
-            out.put("error", "invalid hook endpoint URL");
-            return out;
+            var installation = plugins.installationForWorkspace(auth.workspaceId(), req.installation_id());
+            return pluginActions.invokeAgentHook(installation, req.hook_key(), auth.task().agentId(), req.input());
+        } catch (PluginException e) {
+            throw new DaemonApiException(e.httpStatus(), e.userMessage());
         }
-        if (!isHostAllowedByNetScopes(uri.getHost(), inst.scopesJson())) {
-            out.put("status", "refused");
-            out.put("error", "hook destination host is not covered by granted net: scopes");
-            return out;
-        }
-
-        UUID invocationId = UuidV7.next();
-        long startNs = System.nanoTime();
-        String status = "ok";
-        String errMsg = "";
-        JsonNode outputNode = null;
-        try {
-            ObjectNode wireBody = json.createObjectNode();
-            wireBody.put("version", 1);
-            wireBody.put("invocation_id", invocationId.toString());
-            wireBody.put("attempt", 1);
-            wireBody.put("occurred_at", DaemonRuntimeCatalog.formatRfc3339(Instant.now()));
-            wireBody.put("hook_key", req.hook_key());
-            wireBody.put("trigger", "agent");
-            wireBody.put("workspace_id", auth.workspaceId().toString());
-            wireBody.put("installation_id", inst.id().toString());
-            if (auth.task().issueId() != null) {
-                wireBody.put("issue_id", auth.task().issueId().toString());
-            }
-            ObjectNode actor = wireBody.putObject("actor");
-            actor.put("type", "agent");
-            actor.put("id", auth.task().agentId().toString());
-            if (req.input() != null && !req.input().isNull()) {
-                wireBody.set("input", req.input());
-            }
-            byte[] bodyBytes = json.writeValueAsBytes(wireBody);
-            String timestamp = Long.toString(Instant.now().getEpochSecond());
-            byte[] sigKey = secretBox.derivePluginHookSigningKey(inst.id());
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(sigKey, "HmacSHA256"));
-            mac.update((timestamp + ".").getBytes(StandardCharsets.UTF_8));
-            mac.update(bodyBytes);
-            String signature = "v1=" + HexFormat.of().formatHex(mac.doFinal());
-
-            int timeoutMs = hook.path("timeout_ms").asInt(10_000);
-            HttpRequest httpReq = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofMillis(Math.max(500, Math.min(timeoutMs, 30_000))))
-                    .header("Content-Type", "application/json")
-                    .header("X-Multica-Hook-Timestamp", timestamp)
-                    .header("X-Multica-Hook-Signature", signature)
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
-                    .build();
-            HttpResponse<byte[]> resp = pluginHttpClient.send(httpReq, HttpResponse.BodyHandlers.ofByteArray());
-            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                if (resp.body() != null && resp.body().length > 0) {
-                    outputNode = json.readTree(resp.body());
-                }
-            } else {
-                status = "failed";
-                errMsg = "hook call failed";
-            }
-        } catch (java.net.http.HttpTimeoutException te) {
-            status = "timeout";
-            errMsg = "hook endpoint timed out";
-        } catch (Exception e) {
-            status = "failed";
-            errMsg = "hook call failed";
-        }
-        int latencyMs = (int) Duration.ofNanos(System.nanoTime() - startNs).toMillis();
-        recordPluginInvocationBestEffort(invocationId, inst.id(), auth.workspaceId(), req.hook_key(), status, latencyMs, errMsg);
-
-        out.put("status", status);
-        out.put("hook_key", req.hook_key());
-        out.put("trigger", "agent");
-        out.put("attempts", 1);
-        out.put("latency_ms", latencyMs);
-        if ("ok".equals(status)) {
-            if (outputNode != null) {
-                out.set("output", outputNode);
-            }
-        } else {
-            out.put("error", errMsg);
-        }
-        return out;
     }
 
     public Map<String, String> resolvePluginMcpCredential(
@@ -2545,151 +2367,10 @@ public class DaemonClaimAndLifecycleService {
         }
         String rawInstId = rest.substring(0, colon);
         String hookKey = rest.substring(colon + 1);
-        UUID instId = ReadContext.parseId(rawInstId);
-        if (instId == null) {
-            throw new DaemonApiException(400, "malformed contribution id");
-        }
-
-        String manifestJson = jdbc.sql("""
-                SELECT manifest FROM plugin_installation
-                WHERE workspace_id = :ws AND id = :id
-                """)
-                .param("ws", auth.workspaceId())
-                .param("id", instId)
-                .query(String.class)
-                .optional()
-                .orElse(null);
-        if (manifestJson == null) {
-            throw new DaemonApiException(404, "plugin installation not found");
-        }
-        JsonNode hook = findManifestHook(manifestJson, hookKey);
-        if (hook == null) {
-            throw new DaemonApiException(404, "this Plugin has no hook named \"" + hookKey + "\"");
-        }
-
-        String secretKeyName = hookKey + "_credential";
-        if (!manifestDeclaresSecretField(manifestJson, secretKeyName)) {
-            return Map.of("credential_header", "", "credential", "");
-        }
-        byte[] ciphertext = jdbc.sql("""
-                SELECT ciphertext FROM plugin_secret
-                WHERE installation_id = :id AND key = :key
-                """)
-                .param("id", instId)
-                .param("key", secretKeyName)
-                .query((rs, i) -> rs.getBytes("ciphertext"))
-                .optional()
-                .orElse(null);
-        if (ciphertext == null || ciphertext.length == 0) {
-            return Map.of("credential_header", "", "credential", "");
-        }
-        if (!secretBox.isPluginConfigured()) {
-            throw new DaemonApiException(503, "plugin secrets are disabled: MULTICA_PLUGIN_SECRET_KEY is not configured");
-        }
-        String decrypted = secretBox.openPluginSecret(ciphertext);
-        if (decrypted.isEmpty()) {
-            return Map.of("credential_header", "", "credential", "");
-        }
-        return Map.of("credential_header", "Authorization", "credential", decrypted);
-    }
-
-    // =========================================================================
-    // Internal Helpers
-    // =========================================================================
-
-    private JsonNode findManifestHook(String manifestJson, String hookKey) {
         try {
-            JsonNode manifest = json.readTree(manifestJson);
-            JsonNode hooks = manifest.path("contributes").path("hooks");
-            if (hooks.isArray()) {
-                for (JsonNode h : hooks) {
-                    if (hookKey.equals(h.path("key").asText())) {
-                        return h;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
-    }
-
-    private static boolean hookAllowsTrigger(JsonNode hook, String trigger) {
-        JsonNode triggers = hook.path("triggers");
-        if (triggers.isArray()) {
-            for (JsonNode t : triggers) {
-                if (trigger.equals(t.asText())) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private boolean isHostAllowedByNetScopes(String host, String scopesJson) {
-        if (host == null || host.isBlank() || scopesJson == null) {
-            return false;
-        }
-        String normalizedHost = host.toLowerCase(Locale.ROOT);
-        if (normalizedHost.endsWith(".")) {
-            normalizedHost = normalizedHost.substring(0, normalizedHost.length() - 1);
-        }
-        try {
-            JsonNode arr = json.readTree(scopesJson);
-            if (arr.isArray()) {
-                for (JsonNode s : arr) {
-                    String scope = s.asText("");
-                    if (scope.startsWith("net:") && normalizedHost.equals(scope.substring(4).toLowerCase(Locale.ROOT))) {
-                        return true;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return false;
-    }
-
-    private boolean manifestDeclaresSecretField(String manifestJson, String fieldName) {
-        try {
-            JsonNode manifest = json.readTree(manifestJson);
-            JsonNode fields = manifest.path("config").path("fields");
-            if (fields.isArray()) {
-                for (JsonNode f : fields) {
-                    if (fieldName.equals(f.path("key").asText(f.path("name").asText()))
-                            && "secret".equals(f.path("type").asText())) {
-                        return true;
-                    }
-                }
-            } else if (fields.isObject() && fields.has(fieldName)) {
-                return "secret".equals(fields.get(fieldName).path("type").asText());
-            }
-        } catch (Exception ignored) {
-        }
-        return false;
-    }
-
-    private void recordPluginInvocationBestEffort(
-            UUID invocationId,
-            UUID installationId,
-            UUID workspaceId,
-            String hookKey,
-            String status,
-            int latencyMs,
-            String error) {
-        try {
-            jdbc.sql("""
-                    INSERT INTO plugin_invocation (
-                        id, installation_id, workspace_id, hook_key, trigger, status, attempt, latency_ms, error
-                    ) VALUES (:id, :inst, :ws, :hk, 'agent', :st, 1, :lat, :err)
-                    """)
-                    .param("id", invocationId)
-                    .param("inst", installationId)
-                    .param("ws", workspaceId)
-                    .param("hk", hookKey)
-                    .param("st", status)
-                    .param("lat", Math.max(0, latencyMs))
-                    .param("err", error == null || error.isEmpty() ? null : error, Types.VARCHAR)
-                    .update();
-        } catch (DataAccessException ignored) {
+            return plugins.mcpHookCredential(plugins.installationForWorkspace(auth.workspaceId(), rawInstId), hookKey);
+        } catch (PluginException e) {
+            throw new DaemonApiException(e.httpStatus(), e.userMessage());
         }
     }
 
@@ -2726,20 +2407,13 @@ public class DaemonClaimAndLifecycleService {
         if (trunc != null) {
             out.put("output_truncated", trunc);
         }
-        out.put("created_at", DaemonRuntimeCatalog.formatRfc3339(rs.getTimestamp("created_at")));
+        out.put("created_at", DaemonRuntimeCatalog.formatRfc3339Nano(rs.getTimestamp("created_at").toInstant()));
         return out;
     }
 
-    private boolean isToolDetailsRestricted(UUID agentId) {
-        try {
-            return jdbc.sql(GET_TOOL_DETAILS_READERS)
-                    .param("id", agentId)
-                    .query((rs, i) -> "restricted".equals(rs.getString("tool_details_visibility")))
-                    .optional()
-                    .orElse(false);
-        } catch (DataAccessException e) {
-            return false;
-        }
+    private void publishAgentTaskEvent(UUID workspace, String type, TaskRecord task, Map<String, Object> payload) {
+        TaskAudience audience = TaskAudience.resolve(jdbc, task, workspace);
+        if (audience.allowed()) publishWorkspaceEvent(workspace, type, "agent", task.agentId(), payload, audience.recipient());
     }
 
     private void deleteTaskTokensBestEffort(UUID taskId) {
@@ -2794,7 +2468,7 @@ public class DaemonClaimAndLifecycleService {
         }
         payload.put("status", task.status());
         payload.putAll(extra);
-        publishWorkspaceEvent(workspaceId, type, "agent", task.agentId(), payload, null);
+        publishAgentTaskEvent(workspaceId, type, task, payload);
     }
 
     private void publishWorkspaceEvent(

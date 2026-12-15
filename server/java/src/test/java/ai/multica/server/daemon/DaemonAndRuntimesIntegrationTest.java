@@ -170,6 +170,8 @@ class DaemonAndRuntimesIntegrationTest {
         // Clean up strictly rows belonging to our per-test workspaces and users.
         for (UUID ws : List.of(workspaceId, otherWorkspaceId)) {
             jdbc.update("DELETE FROM task_token WHERE workspace_id = ?", ws);
+            jdbc.update("DELETE FROM chat_wakeup WHERE workspace_id=?", ws);
+            jdbc.update("DELETE FROM chat_message WHERE chat_session_id IN (SELECT id FROM chat_session WHERE workspace_id=?)", ws);
             jdbc.update(
                     "DELETE FROM task_message WHERE task_id IN (SELECT q.id FROM agent_task_queue q JOIN agent a ON a.id = q.agent_id WHERE a.workspace_id = ?)",
                     ws);
@@ -191,7 +193,9 @@ class DaemonAndRuntimesIntegrationTest {
             jdbc.update(
                     "DELETE FROM skill_file WHERE skill_id IN (SELECT id FROM skill WHERE workspace_id = ?)",
                     ws);
+            jdbc.update("DELETE FROM chat_session WHERE workspace_id=?", ws);
             jdbc.update("DELETE FROM skill WHERE workspace_id = ?", ws);
+            jdbc.update("DELETE FROM agent_invocation_target WHERE agent_id IN (SELECT id FROM agent WHERE workspace_id=?)", ws);
             jdbc.update("DELETE FROM agent WHERE workspace_id = ?", ws);
             jdbc.update(
                     "DELETE FROM runtime_rate_limit WHERE runtime_id IN (SELECT id FROM agent_runtime WHERE workspace_id = ?)",
@@ -450,13 +454,16 @@ class DaemonAndRuntimesIntegrationTest {
                 .isFalse();
 
         // Deregister codex runtime
+        assertThat(send("POST", "/api/daemon/deregister", daemonToken,
+                Map.of("runtime_id", codexRuntimeId), Map.of()).statusCode()).isEqualTo(400);
         HttpResponse<String> deregRes = send(
                 "POST",
                 "/api/daemon/deregister",
                 daemonToken,
-                Map.of("runtime_id", codexRuntimeId),
+                Map.of("runtime_ids", List.of(codexRuntimeId)),
                 Map.of());
         assertThat(deregRes.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(deregRes.body()).path("status").asText()).isEqualTo("ok");
         String codexStatus = jdbc.queryForObject(
                 "SELECT status FROM agent_runtime WHERE id = ?",
                 String.class,
@@ -467,6 +474,60 @@ class DaemonAndRuntimesIntegrationTest {
     // =========================================================================
     // 3. Task Claim (MUL-9501), mat_ Token Issuance & Full Task Lifecycle
     // =========================================================================
+
+    @Test
+    void revokedChatWakeupIsHiddenAndFailsBeforeAnyTokenIsMinted() throws Exception {
+        UUID runtime = registerSingleRuntime("claude");
+        UUID agent = jdbc.queryForObject("""
+                INSERT INTO agent (workspace_id,name,runtime_mode,runtime_id,owner_id,permission_mode)
+                VALUES (?, 'Private agent', 'local', ?, ?, 'public_to') RETURNING id
+                """, UUID.class, workspaceId, runtime, ownerUserId);
+        UUID session = jdbc.queryForObject("""
+                INSERT INTO chat_session (workspace_id, agent_id, creator_id) VALUES (?, ?, ?) RETURNING id
+                """, UUID.class, workspaceId, agent, memberUserId);
+        UUID task = UUID.randomUUID();
+        UUID root = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO agent_task_queue (id, agent_id, runtime_id, chat_session_id, status, priority,
+                    originator_user_id, accountable_user_id, chat_input_task_id)
+                VALUES (?, ?, ?, ?, 'queued', 2, ?, ?, ?)
+                """, task, agent, runtime, session, memberUserId, memberUserId, root);
+        UUID wakeup = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO chat_wakeup (id, workspace_id, chat_session_id, agent_id, requester_id, title, instruction,
+                    kind, status, fire_at, next_eval_at, expires_at, last_task_id)
+                VALUES (?, ?, ?, ?, ?, 'Recheck', 'Inspect the result', 'at', 'fired', now(), now(), now(), ?)
+                """, wakeup, workspaceId, session, agent, memberUserId, root);
+        jdbc.update("""
+                INSERT INTO chat_message (chat_session_id, role, task_id, content, message_kind, wakeup_id)
+                VALUES (?, 'user', ?, 'private-wakeup-input', 'wakeup', ?)
+                """, session, root, wakeup);
+        jdbc.update("INSERT INTO agent_invocation_target(agent_id, target_type, target_id) VALUES (?, 'workspace', ?)",
+                agent, workspaceId);
+        var allowed = send("GET", "/api/daemon/runtimes/" + runtime + "/tasks/pending", ownerFullPat, null, Map.of());
+        assertThat(allowed.statusCode()).isEqualTo(200);
+        assertThat(allowed.body()).contains(task.toString());
+        jdbc.update("DELETE FROM agent_invocation_target WHERE agent_id=?", agent);
+        var pending = send("GET", "/api/daemon/runtimes/" + runtime + "/tasks/pending", ownerFullPat, null, Map.of());
+        assertThat(pending.statusCode()).isEqualTo(200);
+        assertThat(pending.body()).doesNotContain("private-wakeup-input");
+        var claim = send("POST", "/api/daemon/tasks/claim", ownerFullPat,
+                Map.of("daemon_id", daemonId, "runtime_ids", List.of(runtime.toString()), "max_tasks", 1), Map.of());
+        assertThat(claim.statusCode()).isEqualTo(200);
+        assertThat(claim.body()).doesNotContain("private-wakeup-input", "auth_token");
+        assertThat(jdbc.queryForMap("SELECT status, failure_reason FROM agent_task_queue WHERE id=?", task))
+                .containsEntry("status", "failed").containsEntry("failure_reason", "invalid_task_identity");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM task_token WHERE task_id=?", Integer.class, task)).isZero();
+    }
+
+    @Test
+    void joinedWakeupPromptOmitsEmptyNotesAndKeepsParagraphsInOrder() throws Exception {
+        var context = json.readTree("""
+                {"wakeup_joined":[{"note":" First "},{"note":"  "},{"note":"Second"}]}
+                """);
+        assertThat(DaemonClaimAndLifecycleService.joinedWakeupNotes(context)).isEqualTo("First\n\nSecond");
+        assertThat(DaemonClaimAndLifecycleService.joinedWakeupNotes(json.createObjectNode())).isEmpty();
+    }
 
     @Test
     void claimIssuesTaskTokenHydratesPayloadAndExecutesFullLifecycleAutoRetryAndCancelAck()

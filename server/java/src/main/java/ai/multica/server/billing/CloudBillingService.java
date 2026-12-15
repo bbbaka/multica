@@ -13,11 +13,13 @@ import ai.multica.server.cloud.CloudRequest;
 import ai.multica.server.cloud.CloudResponse;
 import ai.multica.server.cloud.EntitlementClient;
 import ai.multica.server.cloud.GateName;
+import ai.multica.server.config.PublicFeatureFlags;
 import ai.multica.server.reads.ReadContext;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
@@ -120,11 +122,16 @@ public class CloudBillingService {
 
     // --- 3.2 Workspace Subscriptions (12 Routes) ---
 
-    void requireSubscriptionsEnabled(ReadContext ctx) {
-        if (!BillingSupport.billingWorkspaceSubscriptionsEnabled(env, json, ctx.userId(), ctx.workspaceId())) {
-            throw new BillingApiException(
-                    403, "workspace_subscriptions_disabled", "workspace subscriptions are not enabled");
+    private void requireSubscriptionsEnabled() {
+        try {
+            if (PublicFeatureFlags.billingWorkspaceSubscriptions(env)) {
+                return;
+            }
+        } catch (IOException | IllegalArgumentException ignored) {
+            // Invalid rules must not enable billing.
         }
+        throw new BillingApiException(
+                403, "workspace_subscriptions_disabled", "workspace subscriptions are not enabled");
     }
 
     static void requireOwnerOrAdmin(ReadContext ctx) {
@@ -134,7 +141,7 @@ public class CloudBillingService {
     }
 
     ResponseEntity<?> getSummary(HttpServletRequest request, ReadContext ctx) {
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
         return proxySubscription(
                 request,
                 ctx,
@@ -145,7 +152,7 @@ public class CloudBillingService {
     }
 
     ResponseEntity<?> getPrices(HttpServletRequest request, ReadContext ctx) {
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
         return proxySubscription(
                 request,
                 ctx,
@@ -157,7 +164,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> createSubscriptionCheckout(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         CheckoutRequest in = BillingSupport.decodeCloudJsonBody(request, CheckoutRequest.class);
         if (!BillingSupport.isPaidPlan(in.plan())) {
@@ -197,12 +204,12 @@ public class CloudBillingService {
                 "POST",
                 "/api/v1/subscriptions/checkout-sessions",
                 upstreamBody,
-                headerIdempotency.isEmpty() ? idempotencyKey : headerIdempotency);
+                headerIdempotency);
     }
 
     ResponseEntity<?> previewSeatPurchase(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         SeatPurchasePreviewRequest in =
                 BillingSupport.decodeCloudJsonBody(request, SeatPurchasePreviewRequest.class);
@@ -223,7 +230,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> purchaseSeats(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         SeatPurchaseRequest in = BillingSupport.decodeCloudJsonBody(request, SeatPurchaseRequest.class);
         if (in.additionalSeats() < 1
@@ -259,7 +266,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> reconcileSeats(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
         return proxySubscription(
                 request,
                 ctx,
@@ -271,7 +278,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> previewPlanChange(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         PlanChangePreviewRequest in =
                 BillingSupport.decodeCloudJsonBody(request, PlanChangePreviewRequest.class);
@@ -290,7 +297,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> changePlan(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         PlanChangeRequest in = BillingSupport.decodeCloudJsonBody(request, PlanChangeRequest.class);
         OffsetDateTime quotedAt = BillingSupport.parseRequiredQuotedAt(in.quotedAt());
@@ -326,7 +333,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> createSubscriptionPortal(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         String key = BillingSupport.requireIdempotencyKey(
                 request,
@@ -344,7 +351,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> startTrial(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
         return proxySubscription(
                 request,
                 ctx,
@@ -356,7 +363,7 @@ public class CloudBillingService {
 
     ResponseEntity<?> createAutopilotAddonCheckout(HttpServletRequest request, ReadContext ctx) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         AutopilotAddonCheckoutRequest in =
                 BillingSupport.decodeCloudJsonBody(request, AutopilotAddonCheckoutRequest.class);
@@ -391,7 +398,7 @@ public class CloudBillingService {
     ResponseEntity<?> getAutopilotAddonCheckout(
             HttpServletRequest request, ReadContext ctx, String sessionId) {
         requireOwnerOrAdmin(ctx);
-        requireSubscriptionsEnabled(ctx);
+        requireSubscriptionsEnabled();
 
         if (!BillingSupport.isValidStripeSessionId(sessionId)) {
             throw new BillingApiException(400, "invalid session_id");

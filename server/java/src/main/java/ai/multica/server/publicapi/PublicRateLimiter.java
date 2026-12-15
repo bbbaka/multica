@@ -40,6 +40,7 @@ public class PublicRateLimiter {
         STAR_READ("api:site:star", "RATE_LIMIT_SITE_STAR_READ", 30, 60),
         STAR_SPIN("api:site:star:turns", "RATE_LIMIT_SITE_STAR_SPIN", 40, 60),
         MCP_REGISTRATION("oauth:register", "RATE_LIMIT_MCP_OAUTH_DCR", 20, 3600),
+        MCP_GATEWAY("mcp", "RATE_LIMIT_PUBLIC_MCP", 120, 60),
         CONTACT_SALES("api:contact-sales", "RATE_LIMIT_CONTACT_SALES", 5, 3600);
 
         private final String key;
@@ -111,10 +112,18 @@ public class PublicRateLimiter {
     }
 
     boolean exceeded(HttpServletRequest request, Route route) {
+        return exceeded(route, clientIp.rateLimitKey(request));
+    }
+
+    public boolean mcpExceeded(String tokenHash) {
+        return exceeded(Route.MCP_GATEWAY, tokenHash);
+    }
+
+    private boolean exceeded(Route route, String suffix) {
         if (!enabled) {
             return false;
         }
-        String key = route.key + clientIp.rateLimitKey(request);
+        String key = route.key + suffix;
         try {
             Long count = redis.execute(INCREMENT, List.of(key), route.seconds);
             return count != null && count > limits.get(route);

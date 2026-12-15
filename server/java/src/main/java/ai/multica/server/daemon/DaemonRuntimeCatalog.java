@@ -231,8 +231,16 @@ public final class DaemonRuntimeCatalog {
     }
 
     public static UUID deterministicMessageId(UUID taskId, String idempotencyKey) {
-        byte[] digest = sha256Bytes(("multica:task_message:" + taskId + ":" + idempotencyKey)
-                .getBytes(StandardCharsets.UTF_8));
+        // UUIDv5 matches uuid.NewSHA1(taskID, key) so a retry across backends shares the same row.
+        byte[] digest;
+        try {
+            MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+            sha1.update(ByteBuffer.allocate(16).putLong(taskId.getMostSignificantBits())
+                    .putLong(taskId.getLeastSignificantBits()).array());
+            digest = sha1.digest(idempotencyKey.getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-1 unavailable", e);
+        }
         digest[6] = (byte) ((digest[6] & 0x0f) | 0x50);
         digest[8] = (byte) ((digest[8] & 0x3f) | 0x80);
         ByteBuffer buf = ByteBuffer.wrap(digest, 0, 16);

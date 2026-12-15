@@ -6,10 +6,6 @@ import ai.multica.server.chat.ChatModels.ChatWakeupView;
 import ai.multica.server.chat.ChatModels.SessionRow;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
-import ai.multica.server.reads.WorkspaceEvent;
-import ai.multica.server.tasks.ChatTaskEnqueueRequest;
-import ai.multica.server.tasks.TaskQueueService;
-import ai.multica.server.tasks.TaskRecord;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -72,12 +67,8 @@ public class ChatWakeupService {
             WAKEUP_SQL.statement("CountActiveChatWakeupsForSession", "chat_session_id");
     private static final String COUNT_ACTIVE_REQUESTER =
             WAKEUP_SQL.statement("CountActiveChatWakeupsForRequester");
-    private static final String GET_WAKEUP_TASK_STATUS = WAKEUP_SQL.statement("GetChatWakeupTaskStatus");
-    private static final String RECORD_WAKEUP_RETRY = WAKEUP_SQL.statement("RecordChatWakeupRetry");
     private static final String LOCK_SESSION_FOR_ENQUEUE =
             CHAT_SQL.statement("LockChatSessionForEnqueue", "id");
-    private static final String SET_INPUT_OWNER_SELF =
-            CHAT_SQL.statement("SetChatTaskInputOwnerSelf", "id");
 
     private static final String TURN_GATE_MSG = "chat wakeups are only managed from within a chat turn";
     private static final String NON_CHAT_TURN_MSG =
@@ -91,7 +82,7 @@ public class ChatWakeupService {
             Instant nextEvalAt,
             Instant expiresAt) {}
 
-    private record WakeupRow(
+    record WakeupRow(
             UUID id,
             UUID workspaceId,
             UUID chatSessionId,
@@ -125,22 +116,19 @@ public class ChatWakeupService {
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
     private final ChatAccessSupport access;
-    private final TaskQueueService taskQueueService;
-    private final ApplicationEventPublisher events;
+    private final ChatWakeupDispatcher dispatcher;
     private final ObjectMapper json;
 
     public ChatWakeupService(
             JdbcClient jdbc,
             TransactionTemplate transactions,
             ChatAccessSupport access,
-            TaskQueueService taskQueueService,
-            ApplicationEventPublisher events,
+            ChatWakeupDispatcher dispatcher,
             ObjectMapper json) {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.access = access;
-        this.taskQueueService = taskQueueService;
-        this.events = events;
+        this.dispatcher = dispatcher;
         this.json = json;
     }
 
@@ -237,7 +225,7 @@ public class ChatWakeupService {
                     .orElseThrow(() -> ChatApiException.of(409, "this wakeup has already ended"));
         });
 
-        publishWakeupChanged(ctx.workspaceId(), target.sessionOwnerId(), updated);
+        dispatcher.changed(updated, target.sessionOwnerId(), null);
         return toView(updated);
     }
 
@@ -256,87 +244,7 @@ public class ChatWakeupService {
     public ChatWakeupView retrySessionWakeup(
             HttpServletRequest request, ReadContext ctx, String rawSessionId, String rawWakeupId) {
         AuthorizedWakeup target = authorizeSessionWakeupForUser(request, ctx, rawSessionId, rawWakeupId);
-        WakeupRow current = jdbc.sql(GET_IN_SESSION)
-                .param("id", target.wakeupId())
-                .param("chat_session_id", target.sessionId())
-                .query((rs, i) -> mapWakeupRow(rs, false, false))
-                .optional()
-                .orElseThrow(() -> ChatApiException.of(404, "chat wakeup not found"));
-
-        if ((!"fired".equals(current.status()) && !"expired".equals(current.status()))
-                || current.lastTaskId() == null) {
-            throw ChatApiException.of(400, "only a wakeup whose turn failed can be retried");
-        }
-        String taskStatus = jdbc.sql(GET_WAKEUP_TASK_STATUS)
-                .param("chat_session_id", current.chatSessionId())
-                .param("task_id", current.lastTaskId())
-                .query(String.class)
-                .optional()
-                .orElse("");
-        if (!"failed".equals(taskStatus) && !"cancelled".equals(taskStatus)) {
-            throw ChatApiException.of(400, "only a wakeup whose turn failed can be retried");
-        }
-
-        SessionRow session = jdbc.sql("SELECT * FROM chat_session WHERE id = ? AND workspace_id = ?")
-                .params(current.chatSessionId(), ctx.workspaceId())
-                .query((rs, i) -> ChatAccessSupport.mapSessionRow(rs))
-                .optional()
-                .orElseThrow(() -> ChatApiException.of(404, "chat session not found"));
-        if (!"active".equals(session.status())) {
-            throw ChatApiException.of(400, "chat session is archived");
-        }
-        ChatModels.AgentRow agent = access.loadAgentInWorkspace(ctx.workspaceId(), session.agentId());
-        var readiness = access.checkAgentReadiness(agent);
-        if (!readiness.ready()) {
-            throw ChatApiException.dispatchBlocked(409, readiness.code(), readiness.message());
-        }
-        if (!access.memberMayInvokeAgent(ctx.workspaceId(), current.requesterId(), agent)) {
-            throw ChatApiException.dispatchBlocked(
-                    403, "invocation_not_allowed", "you do not have permission to invoke this agent");
-        }
-
-        TaskRecord enqueued = taskQueueService.enqueueChatTask(
-                ChatTaskEnqueueRequest.standard(
-                        ctx.workspaceId(), session.id(), agent.id(), current.requesterId()));
-
-        UUID messageId = UuidV7.next();
-        WakeupRow retried = transactions.execute(tx -> {
-            jdbc.sql(SET_INPUT_OWNER_SELF).param("id", enqueued.id()).query((rs, i) -> true).optional();
-            jdbc.sql("""
-                    INSERT INTO chat_message (id, chat_session_id, role, content, task_id, message_kind, wakeup_id)
-                    VALUES (?, ?, 'user', ?, ?, 'wakeup', ?)
-                    """)
-                    .params(messageId, session.id(), current.instruction(), enqueued.id(), current.id())
-                    .update();
-            jdbc.sql("UPDATE chat_session SET updated_at = now() WHERE id = ?")
-                    .param(session.id())
-                    .update();
-            return jdbc.sql(RECORD_WAKEUP_RETRY)
-                    .param("id", current.id())
-                    .param("task_id", enqueued.id())
-                    .query((rs, i) -> mapWakeupRow(rs, false, false))
-                    .single();
-        });
-
-        publishWakeupChanged(ctx.workspaceId(), session.creatorId(), retried);
-        WorkspaceEvent.publish(
-                events,
-                new WorkspaceEvent(
-                        "chat:message",
-                        ctx.workspaceId(),
-                        "member",
-                        current.requesterId(),
-                        Map.of(
-                                "chat_session_id", session.id().toString(),
-                                "message_id", messageId.toString(),
-                                "role", "user",
-                                "content", "",
-                                "task_id", enqueued.id().toString(),
-                                "message_kind", "wakeup",
-                                "wakeup_id", current.id().toString(),
-                                "created_at", ChatModels.formatRfc3339(Instant.now())),
-                        session.creatorId()));
-        return toView(retried);
+        return toView(dispatcher.retry(target.sessionId(), target.wakeupId()));
     }
 
     // ── Agent-Facing Chat Turn Wakeups (/api/chat/wakeups) ──────────────────
@@ -396,15 +304,17 @@ public class ChatWakeupService {
                         "this person already has " + requesterActive + " active wakeups across their conversations");
             }
 
+            UUID owner = null;
             String conditionJson = rawPlan.conditionJson();
             if ("condition".equals(rawPlan.kind())) {
                 ChatModels.AgentRow agent = access.loadAgentInWorkspace(ctx.workspaceId(), turn.session().agentId());
+                owner = agent.ownerId();
                 conditionJson = validateAndNormalizeCondition(
                         ctx.workspaceId(), turn.chatSessionId(), requesterId, agent.ownerId(), conditionJson, now);
             }
 
             UUID sourceMsgId = resolveSourceMessageId(turn);
-            return jdbc.sql(CREATE_WAKEUP)
+            WakeupRow row = jdbc.sql(CREATE_WAKEUP)
                     .param("id", UuidV7.next())
                     .param("workspace_id", ctx.workspaceId())
                     .param("chat_session_id", turn.chatSessionId())
@@ -422,9 +332,10 @@ public class ChatWakeupService {
                     .param("expires_at", toOffsetDateTime(rawPlan.expiresAt()), Types.TIMESTAMP_WITH_TIMEZONE)
                     .query((rs, i) -> mapWakeupRow(rs, false, false))
                     .single();
+            return dispatcher.registered(row, owner);
         });
 
-        publishWakeupChanged(ctx.workspaceId(), turn.session().creatorId(), created);
+        dispatcher.changed(created, turn.session().creatorId(), null);
         return toView(created);
     }
 
@@ -455,14 +366,16 @@ public class ChatWakeupService {
                         "a wakeup cannot change between condition, time and check; cancel it and create a new one");
             }
 
+            UUID owner = null;
             String conditionJson = rawPlan.conditionJson();
             if ("condition".equals(rawPlan.kind())) {
                 ChatModels.AgentRow agent = access.loadAgentInWorkspace(ctx.workspaceId(), current.agentId());
+                owner = agent.ownerId();
                 conditionJson = validateAndNormalizeCondition(
                         ctx.workspaceId(), turn.chatSessionId(), current.requesterId(), agent.ownerId(), conditionJson, now);
             }
 
-            return jdbc.sql(UPDATE_CONFIG)
+            WakeupRow row = jdbc.sql(UPDATE_CONFIG)
                     .param("id", wakeupId)
                     .param("title", text.title())
                     .param("instruction", text.instruction())
@@ -474,9 +387,10 @@ public class ChatWakeupService {
                     .param("expires_at", toOffsetDateTime(rawPlan.expiresAt()), Types.TIMESTAMP_WITH_TIMEZONE)
                     .query((rs, i) -> mapWakeupRow(rs, false, false))
                     .single();
+            return dispatcher.registered(row, owner);
         });
 
-        publishWakeupChanged(ctx.workspaceId(), turn.session().creatorId(), updated);
+        dispatcher.changed(updated, turn.session().creatorId(), null);
         return toView(updated);
     }
 
@@ -528,7 +442,7 @@ public class ChatWakeupService {
                 .param("task_id", turn.taskId())
                 .query((rs, i) -> mapWakeupRow(rs, false, false))
                 .single();
-        publishWakeupChanged(ctx.workspaceId(), turn.session().creatorId(), updated);
+        dispatcher.changed(updated, turn.session().creatorId(), null);
         return toView(updated);
     }
 
@@ -552,7 +466,7 @@ public class ChatWakeupService {
                 .query((rs, i) -> mapWakeupRow(rs, false, false))
                 .list();
         for (WakeupRow row : ended) {
-            publishWakeupChanged(workspaceId, sessionOwnerId, row);
+            dispatcher.changed(row, sessionOwnerId, null);
         }
     }
 
@@ -612,7 +526,7 @@ public class ChatWakeupService {
                 .optional()
                 .orElse(current);
         if (!"active".equals(ended.status())) {
-            publishWakeupChanged(workspaceId, sessionOwnerId, ended);
+            dispatcher.changed(ended, sessionOwnerId, null);
         }
         return toView(ended);
     }
@@ -988,22 +902,6 @@ public class ChatWakeupService {
         return null;
     }
 
-    private void publishWakeupChanged(UUID workspaceId, UUID sessionOwnerId, WakeupRow row) {
-        Map<String, Object> payload = new LinkedHashMap<>(3);
-        payload.put("chat_session_id", row.chatSessionId().toString());
-        payload.put("wakeup_id", row.id().toString());
-        payload.put("status", row.status());
-        WorkspaceEvent.publish(
-                events,
-                new WorkspaceEvent(
-                        "chat:wakeup_changed",
-                        workspaceId,
-                        "system",
-                        null,
-                        payload,
-                        sessionOwnerId));
-    }
-
     private static Instant parseOptionalTime(JsonNode body, String field) {
         if (body == null || !body.has(field) || body.get(field).isNull()) {
             return null;
@@ -1034,7 +932,7 @@ public class ChatWakeupService {
         return instant == null ? null : OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
     }
 
-    private static WakeupRow mapWakeupRow(
+    static WakeupRow mapWakeupRow(
             ResultSet rs, boolean hasSessionTitle, boolean hasLastTaskStatus) throws SQLException {
         long intervalVal = rs.getLong("interval_seconds");
         Long intervalBoxed = rs.wasNull() ? null : intervalVal;

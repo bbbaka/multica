@@ -26,7 +26,6 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -47,7 +46,7 @@ import org.springframework.http.ResponseEntity;
  * Cryptographic, JSON body, secretbox, HMAC state, and RS256 GitHub App JWT utilities for
  * channel bindings, platform installations, VCS connections, and public webhooks.
  */
-final class ChannelCryptoSupport {
+public final class ChannelCryptoSupport {
     static final int GCM_NONCE_BYTES = 12;
     static final int GCM_TAG_BITS = 128;
     static final int AES_256_KEY_BYTES = 32;
@@ -80,6 +79,7 @@ final class ChannelCryptoSupport {
         private final int status;
         private final String code;
         private final boolean noStore;
+        private final Map<String, String> details;
 
         ChannelApiException(int status, String message) {
             this(status, null, message, false);
@@ -90,7 +90,12 @@ final class ChannelCryptoSupport {
         }
 
         ChannelApiException(int status, String code, String message, boolean noStore) {
+            this(status, code, message, noStore, Map.of());
+        }
+
+        ChannelApiException(int status, String code, String message, boolean noStore, Map<String, String> details) {
             super(message);
+            this.details = details;
             this.status = status;
             this.code = code;
             this.noStore = noStore;
@@ -105,7 +110,7 @@ final class ChannelCryptoSupport {
         }
 
         ResponseEntity<Map<String, String>> toResponse() {
-            Map<String, String> body = new LinkedHashMap<>(2);
+            Map<String, String> body = new LinkedHashMap<>(details);
             if (code != null && !code.isEmpty()) {
                 body.put("code", code);
             }
@@ -120,11 +125,11 @@ final class ChannelCryptoSupport {
     }
 
     /**
-     * Compatible with Go {@code internal/crypto/secretbox.Box}: AES-256-GCM with a random 12-byte
+     * Compatible with Go {@code internal/util/secretbox.Box}: AES-256-GCM with a random 12-byte
      * nonce prepended to {@code ciphertext || 16-byte tag}, supporting key rotation via
      * {@code <ENV_KEY>_PREVIOUS}.
      */
-    static final class SecretBox {
+    public static final class SecretBox {
         private final byte[] primaryKey;
         private final List<byte[]> decryptionKeys;
 
@@ -133,7 +138,7 @@ final class ChannelCryptoSupport {
             this.decryptionKeys = decryptionKeys;
         }
 
-        static SecretBox fromEnv(Environment env, String envVar) {
+        public static SecretBox fromEnv(Environment env, String envVar) {
             String raw = prop(env, envVar);
             if (raw.isEmpty()) {
                 return null;
@@ -142,53 +147,24 @@ final class ChannelCryptoSupport {
             if (primary == null) {
                 return null;
             }
-            List<byte[]> keys = new ArrayList<>(4);
-            keys.add(primary);
-            String prev = prop(env, envVar + "_PREVIOUS");
-            if (!prev.isEmpty()) {
-                for (String item : prev.split(",")) {
-                    String trimmed = item.strip();
-                    if (!trimmed.isEmpty()) {
-                        byte[] k = decodeKey(trimmed);
-                        if (k != null) {
-                            keys.add(k);
-                        }
-                    }
-                }
-            }
-            return new SecretBox(primary, List.copyOf(keys));
+            String previous = prop(env, envVar + "_PREVIOUS");
+            if (previous.isEmpty()) return new SecretBox(primary, List.of(primary));
+            byte[] old = decodeKey(previous);
+            return old == null ? null : new SecretBox(primary, List.of(primary, old));
         }
 
+        // Go secretbox.LoadKey requires standard base64 with padding and a 32-byte result.
         static byte[] decodeKey(String raw) {
-            String trimmed = raw == null ? "" : raw.strip();
-            if (trimmed.isEmpty()) {
+            if (raw == null || raw.length() != 44 || !raw.endsWith("=")) return null;
+            try {
+                byte[] decoded = Base64.getDecoder().decode(raw);
+                return decoded.length == AES_256_KEY_BYTES ? decoded : null;
+            } catch (IllegalArgumentException ignored) {
                 return null;
             }
-            if (trimmed.length() == 64 && isHex(trimmed)) {
-                byte[] bytes = HexFormat.of().parseHex(trimmed);
-                return bytes.length == AES_256_KEY_BYTES ? bytes : null;
-            }
-            try {
-                byte[] decoded = Base64.getDecoder().decode(trimmed);
-                if (decoded.length == AES_256_KEY_BYTES) {
-                    return decoded;
-                }
-            } catch (IllegalArgumentException ignored) {
-                // Fall through to URL-safe / raw UTF-8 check.
-            }
-            try {
-                byte[] decoded = Base64.getUrlDecoder().decode(trimmed);
-                if (decoded.length == AES_256_KEY_BYTES) {
-                    return decoded;
-                }
-            } catch (IllegalArgumentException ignored) {
-                // Fall through.
-            }
-            byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
-            return utf8.length == AES_256_KEY_BYTES ? utf8 : null;
         }
 
-        byte[] seal(byte[] plaintext) {
+        public byte[] seal(byte[] plaintext) {
             byte[] nonce = new byte[GCM_NONCE_BYTES];
             RNG.nextBytes(nonce);
             try {
@@ -211,7 +187,7 @@ final class ChannelCryptoSupport {
             return Base64.getEncoder().encodeToString(seal(plaintext.getBytes(StandardCharsets.UTF_8)));
         }
 
-        byte[] open(byte[] sealed) {
+        public byte[] open(byte[] sealed) {
             if (sealed == null || sealed.length < GCM_NONCE_BYTES + 16) {
                 throw new ChannelApiException(500, "invalid encrypted payload");
             }
@@ -251,12 +227,7 @@ final class ChannelCryptoSupport {
         if (env == null) {
             return "";
         }
-        String v = env.getProperty(key);
-        if (v != null && !v.isBlank()) {
-            return v.strip();
-        }
-        String sys = System.getenv(key);
-        return sys == null ? "" : sys.strip();
+        return env.getProperty(key, "").strip();
     }
 
     static String propOrDefault(Environment env, String key, String defaultValue) {
@@ -441,7 +412,7 @@ final class ChannelCryptoSupport {
 
     static SignedGitHubState signGitHubWorkspaceState(UUID workspaceId, boolean desktop, String webhookSecret) {
         long ts = Instant.now().getEpochSecond();
-        String nonce = randomHex(8);
+        String nonce = randomHex(12);
         String connId = (desktop ? "desktop-" : "") + ts + "-" + nonce;
         String payload = workspaceId + "." + connId;
         String sig = hmacSha256Hex(webhookSecret, payload.getBytes(StandardCharsets.UTF_8));
@@ -450,7 +421,7 @@ final class ChannelCryptoSupport {
 
     static SignedGitHubState signGitHubUserState(UUID userId, boolean desktop, String webhookSecret) {
         long ts = Instant.now().getEpochSecond();
-        String nonce = randomHex(8);
+        String nonce = randomHex(12);
         String connId = (desktop ? "desktop-" : "") + ts + "-" + nonce;
         String payload = "user:" + userId + "." + connId;
         String sig = hmacSha256Hex(webhookSecret, payload.getBytes(StandardCharsets.UTF_8));
@@ -461,15 +432,16 @@ final class ChannelCryptoSupport {
         if (state == null || state.isBlank() || webhookSecret == null || webhookSecret.isEmpty()) {
             return null;
         }
-        String[] parts = state.split("\\.");
-        if (parts.length != 3) {
+        String[] parts = state.split("\\.", -1);
+        if (parts.length != 3 && (parts.length != 4
+                || !("github".equals(parts[1]) || "repositories".equals(parts[1])))) {
             return null;
         }
         String subject = parts[0];
-        String connId = parts[1];
-        String sig = parts[2];
-        String payload = subject + "." + connId;
-        if (!verifyHmacSha256Hex(webhookSecret, payload.getBytes(StandardCharsets.UTF_8), sig)) {
+        String connId = parts[parts.length - 2];
+        String sig = parts[parts.length - 1];
+        String payload = state.substring(0, state.lastIndexOf('.'));
+        if (!constantTimeEquals(hmacSha256Hex(webhookSecret, payload.getBytes(StandardCharsets.UTF_8)), sig)) {
             return null;
         }
         boolean desktop = connId.startsWith("desktop-");
@@ -485,7 +457,7 @@ final class ChannelCryptoSupport {
             return null;
         }
         long now = Instant.now().getEpochSecond();
-        if (now - issuedAt > GITHUB_STATE_TTL_SECONDS || issuedAt > now + 60) {
+        if (issuedAt < now - GITHUB_STATE_TTL_SECONDS || issuedAt > now + 60) {
             return null;
         }
         boolean userScope = subject.startsWith("user:");

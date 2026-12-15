@@ -592,9 +592,13 @@ jobs:
       - name: Verify Spring Boot with PostgreSQL and Redis
         env:
           MULTICA_TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
+          MULTICA_TEST_RUNTIME_DATABASE_URL: postgres://multica:multica@localhost:5432/multica_runtime_workers_test?sslmode=disable
           MULTICA_TEST_REDIS_URL: redis://localhost:6379/2
         run: |
           set -o pipefail
+          # These workers scan every workspace. Keep their failure and recovery fixtures isolated.
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE multica_runtime_workers_test'
+          (cd server && DATABASE_URL="$MULTICA_TEST_RUNTIME_DATABASE_URL" go run ./cmd/migrate up)
           verify_java() {
             local log="$RUNNER_TEMP/multica-maven.log"
             local throttled='Could not transfer artifact .*repo\.maven\.apache\.org.*status code: 429'
@@ -613,7 +617,7 @@ jobs:
             done
           }
           verify_java
-          verify_java -Pee
+          MULTICA_TEST_JAVA_ROUTES="$RUNNER_TEMP/java-routes.txt" verify_java -Pee
 
       - name: Compare Go and Java handlers behind the API router
         env:
@@ -632,7 +636,9 @@ jobs:
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           curl --retry 30 --retry-all-errors --retry-delay 1 -fsS "http://127.0.0.1:$MULTICA_TEST_JAVA_PORT/readyz"
           cd server
-          go test -race -count=1 ./cmd/server -run '^TestJavaBackend'
+          MULTICA_TEST_JAVA_ROUTES="$RUNNER_TEMP/java-routes.txt" \
+            go test -race -count=1 ./cmd/server -run '^TestJava(Backend|AppsParity|DaemonLiveClient)'
+          go test -race -count=1 ./internal/daemon -run '^TestJavaServerWebSocketClient$'
 
       - name: Verify Go test wrapper
         run: bash scripts/test-go.test.sh

@@ -3,6 +3,7 @@ package ai.multica.server.chat;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import ai.multica.server.auth.SessionTokens;
+import ai.multica.server.tasks.TaskRecord;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
@@ -44,6 +45,7 @@ class ChatIntegrationTest {
 
     @LocalServerPort private int port;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private ChatWakeupDispatcher wakeups;
     @Autowired private ObjectMapper json;
     @Autowired private SessionTokens sessionTokens;
     @Autowired private RequestMappingHandlerMapping handlerMapping;
@@ -500,6 +502,234 @@ class ChatIntegrationTest {
                 ownerJwt,
                 Map.of());
         assertThat(retryResp.statusCode()).isEqualTo(200);
+        assertThat(wakeupInput(checkWakeupId)).startsWith("[WAKEUP] ").contains("This turn retries that report");
+    }
+
+    private UUID wakeup(UUID requester, String kind, Object condition) throws Exception {
+        UUID session = jdbc.queryForObject("""
+                INSERT INTO chat_session (workspace_id, agent_id, creator_id)
+                VALUES (?, ?, ?) RETURNING id
+                """, UUID.class, workspaceId, agentId, ownerUserId);
+        UUID message = jdbc.queryForObject("""
+                INSERT INTO chat_message (chat_session_id, role, content)
+                VALUES (?, 'user', ?) RETURNING id
+                """, UUID.class, session, "Please watch this.\nTell me tomorrow.");
+        UUID id = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO chat_wakeup (id, workspace_id, chat_session_id, agent_id, requester_id, source_message_id,
+                    title, instruction, kind, next_eval_at, expires_at, fire_at, interval_seconds, condition)
+                VALUES (?, ?, ?, ?, ?, ?, 'Report back', 'Check the result.', ?, now() - interval '1 minute',
+                    now() + interval '1 hour', CASE WHEN ? = 'at' THEN now() END,
+                    CASE WHEN ? = 'check' THEN 600 END, ?::jsonb)
+                """, id, workspaceId, session, agentId, requester, message, kind, kind, kind,
+                condition == null ? null : json.writeValueAsString(condition));
+        return id;
+    }
+
+    private Map<String, Object> wakeupState(UUID id) {
+        return jdbc.queryForMap("SELECT *, next_eval_at > now() AS deferred FROM chat_wakeup WHERE id = ?", id);
+    }
+
+    private String wakeupInput(UUID id) {
+        return jdbc.queryForObject("""
+                SELECT m.content FROM chat_message m
+                JOIN agent_task_queue t ON m.task_id=t.id AND t.chat_input_task_id=t.id
+                WHERE m.wakeup_id=? AND m.role='user' AND m.message_kind='wakeup'
+                """, String.class, id);
+    }
+
+    @Test
+    void concurrentTicksProduceOneQuotedTurnAndRevalidateAccessAtClaim() throws Exception {
+        UUID id = wakeup(peerUserId, "at", null);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var calls = java.util.stream.IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
+                start.await();
+                wakeups.process(id);
+                return true;
+            })).toList();
+            start.countDown();
+            for (var call : calls) assertThat(call.get()).isTrue();
+        }
+        var result = wakeupState(id);
+        assertThat(result).containsEntry("status", "fired").containsEntry("end_reason", "time");
+        assertThat(wakeupInput(id)).startsWith("[WAKEUP] ").contains("the time you set has come.",
+                "> Please watch this.\n> Tell me tomorrow.", "Your instruction for this moment:\nCheck the result.");
+        var task = jdbc.queryForObject("SELECT * FROM agent_task_queue WHERE id=?",
+                (rs, i) -> TaskRecord.fromResultSet(rs), result.get("last_task_id"));
+        assertThat(wakeups.checkClaim(task, workspaceId)).isTrue();
+        jdbc.update("DELETE FROM agent_invocation_target WHERE agent_id=?", agentId);
+        assertThat(wakeups.checkClaim(task, workspaceId)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_task_queue WHERE agent_id=?", Integer.class, agentId))
+                .isOne();
+    }
+
+    @Test
+    void failedInputWriteRollsBackEnqueueAndAllowsFreshDispatch() throws Exception {
+        UUID id = wakeup(ownerUserId, "at", null);
+        String name = "reject_wakeup_" + id.toString().replace("-", "");
+        jdbc.execute("CREATE FUNCTION " + name + "() RETURNS trigger LANGUAGE plpgsql AS "
+                + "$$ BEGIN RAISE EXCEPTION 'fixture failure'; END $$");
+        try {
+            jdbc.execute("CREATE TRIGGER " + name + " BEFORE INSERT ON chat_message FOR EACH ROW "
+                    + "WHEN (NEW.wakeup_id='" + id + "') EXECUTE FUNCTION " + name + "()");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> wakeups.process(id))
+                    .hasStackTraceContaining("fixture failure");
+            assertThat(wakeupState(id)).containsEntry("status", "active").containsEntry("last_task_id", null);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_task_queue WHERE agent_id=?", Integer.class, agentId))
+                    .isZero();
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS " + name + " ON chat_message");
+            jdbc.execute("DROP FUNCTION " + name + "()");
+        }
+        wakeups.process(id);
+        assertThat(wakeupState(id)).containsEntry("status", "fired");
+    }
+
+    @Test
+    void runningCheckDefersEvenPastExpiryThenReportsOnceAfterCompletion() throws Exception {
+        UUID id = wakeup(ownerUserId, "check", null);
+        wakeups.process(id);
+        var first = wakeupState(id);
+        assertThat(first).containsEntry("status", "active").containsEntry("check_count", 1).containsEntry("deferred", true);
+        assertThat(wakeupInput(id)).contains("Check: every 10m0s", "multica chat wakeup checkin " + id);
+        jdbc.update("UPDATE chat_wakeup SET next_eval_at=now(), expires_at=now() WHERE id=?", id);
+        wakeups.process(id);
+        assertThat(wakeupState(id)).containsEntry("status", "active").containsEntry("deferred", true)
+                .containsEntry("last_task_id", first.get("last_task_id"));
+        jdbc.update("UPDATE agent_task_queue SET status='completed' WHERE id=?", first.get("last_task_id"));
+        jdbc.update("UPDATE chat_wakeup SET next_eval_at=now() WHERE id=?", id);
+        wakeups.process(id);
+        var last = wakeupState(id);
+        assertThat(last).containsEntry("status", "expired").containsEntry("check_count", 1);
+        assertThat(jdbc.queryForObject("SELECT content FROM chat_message WHERE task_id=?", String.class,
+                last.get("last_task_id"))).contains("the deadline", "last turn").doesNotContain("wakeup checkin");
+    }
+
+    @Test
+    void revokedRequesterAndArchivedSessionDoNotEnqueue() throws Exception {
+        UUID forbidden = wakeup(guestUserId, "at", null);
+        UUID archived = wakeup(ownerUserId, "at", null);
+        jdbc.update("UPDATE chat_session SET status='archived' WHERE id=?", wakeupState(archived).get("chat_session_id"));
+        wakeups.process(forbidden);
+        wakeups.process(archived);
+        assertThat(wakeupState(forbidden)).containsEntry("status", "failed").containsEntry("end_reason", "permission_revoked");
+        assertThat(wakeupState(archived)).containsEntry("status", "cancelled").containsEntry("end_reason", "session_archived");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_task_queue WHERE agent_id=?", Integer.class, agentId))
+                .isZero();
+    }
+
+    @Test
+    void issueVisibilityIsCheckedBeforeEvaluationAndAgainBeforeDelivery() throws Exception {
+        UUID project = jdbc.queryForObject("INSERT INTO project (workspace_id,title) VALUES (?, 'Private') RETURNING id",
+                UUID.class, workspaceId);
+        UUID issue = jdbc.queryForObject("""
+                INSERT INTO issue (workspace_id, title, creator_type, creator_id, status, project_id)
+                VALUES (?, 'Watched', 'member', ?, 'done', ?) RETURNING id
+                """, UUID.class, workspaceId, ownerUserId, project);
+        try {
+            var condition = Map.of("type", "issue", "issue_id", issue, "identifier", "CHT-1", "state", "done");
+            UUID first = wakeup(peerUserId, "condition", condition);
+            UUID second = wakeup(peerUserId, "condition", condition);
+            wakeups.process(first);
+            assertThat(wakeupInput(first)).contains("CHT-1 is done", "Observed by the platform", "\"status\":\"done\"");
+            var task = jdbc.queryForObject("SELECT * FROM agent_task_queue WHERE id=?",
+                    (rs, i) -> TaskRecord.fromResultSet(rs), wakeupState(first).get("last_task_id"));
+            assertThat(wakeups.checkClaim(task, workspaceId)).isTrue();
+            jdbc.update("UPDATE project SET visibility='private' WHERE id=?", project);
+            assertThat(wakeups.checkClaim(task, workspaceId)).isFalse();
+            wakeups.process(second);
+            assertThat(wakeupState(second)).containsEntry("status", "failed").containsEntry("end_reason", "access_lost");
+        } finally {
+            jdbc.update("DELETE FROM issue WHERE id=?", issue);
+            jdbc.update("DELETE FROM project WHERE id=?", project);
+        }
+    }
+
+    @Test
+    void checksRequireANewResultForTheCurrentHead() throws Exception {
+        UUID pr = jdbc.queryForObject("""
+                INSERT INTO github_pull_request (workspace_id, installation_id, repo_owner, repo_name, pr_number,
+                        title, state, html_url, pr_created_at, pr_updated_at, head_sha, snapshot_head_sha, checks_rollup_state)
+                VALUES (?, 123, 'Widgets', 'Review', 5, 'Example', 'open', 'https://example.test/5', now(), now(),
+                        'first', 'first', 'SUCCESS') RETURNING id
+                """, UUID.class, workspaceId);
+        try {
+            UUID id = wakeup(ownerUserId, "condition", Map.of("type", "pull_request", "event", "checks_finished",
+                    "repo", "widgets/review", "number", 5));
+            var row = jdbc.queryForObject("SELECT * FROM chat_wakeup WHERE id=?",
+                    (rs, i) -> ChatWakeupService.mapWakeupRow(rs, false, false), id);
+            wakeups.registered(row, ownerUserId);
+            wakeups.process(id);
+            assertThat(wakeupState(id)).containsEntry("status", "active")
+                    .containsEntry("condition_state", "checks:first:SUCCESS:0");
+            jdbc.update("UPDATE github_pull_request SET head_sha='second' WHERE id=?", pr);
+            jdbc.update("UPDATE chat_wakeup SET next_eval_at=now() WHERE id=?", id);
+            wakeups.process(id);
+            assertThat(wakeupState(id)).containsEntry("condition_state", "").containsEntry("status", "active")
+                    .containsEntry("last_error", "Waiting for a check snapshot of the pull request's current head");
+            jdbc.update("UPDATE github_pull_request SET snapshot_head_sha=head_sha, checks_rollup_state='FAILURE' WHERE id=?", pr);
+            jdbc.update("UPDATE chat_wakeup SET next_eval_at=now() WHERE id=?", id);
+            wakeups.process(id);
+            assertThat(wakeupState(id)).containsEntry("status", "fired").containsEntry("last_error", null);
+            assertThat(wakeupInput(id)).contains("\"checks\":\"failure\"", "\"head_sha\":\"second\"");
+        } finally {
+            jdbc.update("DELETE FROM github_pull_request WHERE id=?", pr);
+        }
+    }
+
+    @Test
+    void repliesMatchTheRequestedMemberAndOnlyCompletedStagesTrigger() throws Exception {
+        UUID issue = jdbc.queryForObject("""
+                INSERT INTO issue (workspace_id, title, creator_type, creator_id)
+                VALUES (?, 'Parent', 'member', ?) RETURNING id
+                """, UUID.class, workspaceId, ownerUserId);
+        try {
+            UUID stage = wakeup(ownerUserId, "condition", Map.of("type", "children_done", "stage", 2,
+                    "issue_id", issue, "identifier", "CHT-1"));
+            UUID reply = wakeup(ownerUserId, "condition", Map.of("type", "issue_reply", "author_id", peerUserId,
+                    "issue_id", issue, "identifier", "CHT-1", "since", "2025-01-01T00:00:00Z"));
+            String child = """
+                    INSERT INTO issue (workspace_id, title, creator_type, creator_id, parent_issue_id, stage, status, number)
+                    VALUES (?, 'Child', 'member', ?, ?, ?, ?, ?)
+                    """;
+            String comment = """
+                    INSERT INTO comment (workspace_id, issue_id, author_type, author_id, content)
+                    VALUES (?, ?, 'member', ?, ?)
+                    """;
+            jdbc.update(child, workspaceId, ownerUserId, issue, 1, "done", 11);
+            jdbc.update(comment, workspaceId, issue, ownerUserId, "Wrong author");
+            wakeups.process(stage);
+            wakeups.process(reply);
+            assertThat(wakeupState(stage)).containsEntry("status", "active");
+            assertThat(wakeupState(reply)).containsEntry("status", "active");
+            jdbc.update(child, workspaceId, ownerUserId, issue, 2, "cancelled", 12);
+            jdbc.update(child, workspaceId, ownerUserId, issue, 3, "in_progress", 13);
+            jdbc.update(comment, workspaceId, issue, peerUserId, "First match");
+            jdbc.update(comment, workspaceId, issue, peerUserId, "Second match");
+            jdbc.update("UPDATE chat_wakeup SET next_eval_at=now() WHERE id IN (?,?)", stage, reply);
+            wakeups.process(stage);
+            wakeups.process(reply);
+            assertThat(wakeupInput(stage)).contains("\"finished\":2", "\"total\":2");
+            assertThat(wakeupInput(reply)).contains("First match").doesNotContain("Wrong author", "Second match");
+        } finally {
+            jdbc.update("DELETE FROM comment WHERE issue_id=?", issue);
+            jdbc.update("DELETE FROM issue WHERE parent_issue_id=? OR id=?", issue, issue);
+        }
+    }
+
+    @Test
+    void runConditionWaitsForTerminalState() throws Exception {
+        UUID first = wakeup(ownerUserId, "at", null);
+        wakeups.process(first);
+        Object task = wakeupState(first).get("last_task_id");
+        UUID watching = wakeup(ownerUserId, "condition", Map.of("type", "run", "task_id", task));
+        wakeups.process(watching);
+        assertThat(wakeupState(watching)).containsEntry("status", "active");
+        jdbc.update("UPDATE agent_task_queue SET status='cancelled' WHERE id=?", task);
+        jdbc.update("UPDATE chat_wakeup SET next_eval_at=now() WHERE id=?", watching);
+        wakeups.process(watching);
+        assertThat(wakeupInput(watching)).contains("run " + task + " ends", "\"status\":\"cancelled\"");
     }
 
     private HttpResponse<String> send(String method, String path, String jwt, Object body) throws Exception {

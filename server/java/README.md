@@ -10,20 +10,28 @@ Keep its port private. The public configuration advertises capabilities of the c
 
 Use JDK 21, Maven, the Go version selected by `server/go.mod`, a disposable PostgreSQL database and an isolated Redis database.
 Run these commands from the repository root with `DATABASE_URL` set to the test database.
+Create a second disposable database named `multica_runtime_workers_test` and point `MULTICA_TEST_RUNTIME_DATABASE_URL`
+to it. Runtime recovery and garbage collection scan all workspaces in this database.
 The Java process reads the migration versions packaged from `server/migrations`. Only the existing Go command applies migrations.
 
 ```sh
 (cd server && go run ./cmd/migrate up)
+(cd server && DATABASE_URL="${MULTICA_TEST_RUNTIME_DATABASE_URL:?}" go run ./cmd/migrate up)
 export MULTICA_TEST_DATABASE_URL="$DATABASE_URL"
 export MULTICA_TEST_REDIS_URL=redis://127.0.0.1:6379/2
 mvn -B -ntp -f server/java/pom.xml clean verify
 ```
 
-For project folders, build the separate extension with `mvn -B -ntp -f server/java/pom.xml -Pee clean verify`.
+For project folders, build the separate extension and export its route inventory.
+
+```sh
+export MULTICA_TEST_JAVA_ROUTES="$PWD/server/bin/java-routes.txt"
+mvn -B -ntp -f server/java/pom.xml -Pee clean verify
+```
 The extension jar is `server/bin/java-ee/multica-server.jar` and includes the [extension license](../ee/LICENSE).
 The default build in `server/bin/java` excludes this code and its queries.
 
-Without the two `MULTICA_TEST_*` variables, Maven skips the corresponding integration suites.
+Without the database and Redis variables, Maven skips the corresponding integration suites.
 Database tests use rollback transactions or committed, isolated fixtures with explicit cleanup for multi-connection tests.
 Redis tests remove their own keys. SMTP, Resend and OAuth tests use local fixtures.
 Reserve an additional disposable loopback Redis database for the router comparison. It leaves a bounded test stream.
@@ -47,7 +55,8 @@ The router comparison below creates fixtures in the test database. Never run it 
   trap 'kill "$pid" 2>/dev/null || true' EXIT
   curl --retry 30 --retry-all-errors --retry-delay 1 -fsS "http://127.0.0.1:$MULTICA_TEST_JAVA_PORT/readyz"
   cd server
-  go test -race -v -count=1 ./cmd/server -run '^TestJavaBackend'
+  go test -race -v -count=1 ./cmd/server -run '^TestJava(Backend|AppsParity|DaemonLiveClient)'
+  go test -race -v -count=1 ./internal/daemon -run '^TestJavaServerWebSocketClient
 )
 ```
 
@@ -133,11 +142,11 @@ A link that requires signing returns 503 if it cannot be signed safely.
 Direct task tokens (`mat_`) require an active database task and a handler marked with `@TaskPermission`.
 The server validates workspace selectors and checks the participants' roles and project access.
 Triggers can access their own preferences and pins. Inbox access also requires runtime ownership.
-Task tokens cannot delete notifications. Unmarked routes refuse them. Keep the MCP tool gateway, plugin HTTP routes and connected-app routes on Go until ported.
+Task tokens cannot delete notifications. Unmarked routes refuse them. Plugin callbacks, the MCP gateway and connected apps validate their own token classes.
 
 Keep production clients on Go during comparison. Set both `COLLAB_INTERNAL_URL` and `COLLAB_SECRET` to use
 the collaboration service for document and issue edits and flushes. Direct task reads and reads with `flush=true` request a flush.
-Go still handles collaboration callbacks on `COLLAB_CALLBACK_ADDR` and scheduled background workers.
+Configure `COLLAB_CALLBACK_ADDR` on the server that owns the collaboration callbacks. Keep the callback listener on a trusted network.
 OAuth consent requires an interactive session. The two servers share authorization codes, grants and token digests.
 The comparison exchanges codes and rotates refresh tokens in both directions on an isolated database.
 Direct inbox summaries for workspace-bound personal tokens are restricted to their bound workspace.
@@ -189,9 +198,20 @@ Go also handles first-read catalog initialization and avatar signing.
 To roll back, unset `MULTICA_JAVA_PORT` and restart Go before stopping Java.
 Remove any direct Java routes from the proxy first. No schema rollback is needed.
 
-## Remaining boundaries
+## Route inventory and process ownership
 
-The Java listener currently serves 594 of the 708 router entries. Keep plugin HTTP controllers and `/v1` plugin endpoints (39 routes),
-the MCP tool gateway (`/mcp`, `/api/mcp`, `/w/{slug}/mcp`, `/api/w/{slug}/mcp`, 40 method entries), connected apps and Composio integrations (35 routes),
-secondary listeners (`COLLAB_CALLBACK_ADDR`, `MAINTENANCE_PORT`, `METRICS_ADDR`) and scheduled background workers on Go until ported.
-External analytics and metrics delivery remain in Go.
+The router comparison checks 708 method and path registrations against Spring MVC, request filters and
+the servlet container. The standard build omits the six project-folder mappings. With the extension,
+700 entries reach application code. These include the plugin bridge, MCP gateway and connected apps.
+Tomcat rejects TRACE and CONNECT at each of the four MCP aliases. Their eight entries are transport
+restrictions. Mapping coverage alone does not demonstrate complete response or side-effect parity.
+
+Keep the Go command as the default writer during comparison. The Java scheduler and per-replica workers
+are enabled by `MULTICA_JAVA_WORKERS=true`. Domain-event consumers use `MULTICA_JAVA_DOMAIN_LISTENERS=true`.
+Use an isolated database when exercising recovery, billing, notifications, cleanup and delivery workers.
+Start the loopback maintenance listener with `MAINTENANCE_PORT` and the metrics listener with `METRICS_ADDR`.
+Neither endpoint is published on the main API socket. Keep both ports private.
+
+For a rollback, stop new requests, drain outstanding Java writes and stop its consumers before enabling
+the corresponding Go workers. Both implementations share the schema and task queues. The Go migration
+command, CLI, daemon executable and standalone tools remain the supported binaries.

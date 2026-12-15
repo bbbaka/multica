@@ -3,6 +3,8 @@ package ai.multica.server.issues;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import ai.multica.server.GoJson;
+import ai.multica.server.RequestJson;
+import ai.multica.server.collab.CollabResponseBody;
 import ai.multica.server.UuidV7;
 import ai.multica.server.config.PublicFeatureFlags;
 import ai.multica.server.issues.AttachmentProjection.AttachmentView;
@@ -686,10 +688,10 @@ class IssueWriteService {
         if (isLiveCollabActive()
                 && parsed.has("description")
                 && !parsed.isNull("description")
-                && parsed.rawFields().size() <= 3
+                && body.expectedRevision() == null
                 && onlyDescriptionKeys(parsed)) {
             IssueView liveView = tryLiveCollabDescriptionWrite(
-                    ctx, actor, initial, sanitizeNullBytes(body.description()), body.descriptionBaseRevision());
+                    ctx, actor, initial, body);
             if (liveView != null) {
                 return liveView;
             }
@@ -802,6 +804,11 @@ class IssueWriteService {
                     : locked.assigneeType();
             UUID nextAssigneeId =
                     (assigneeTouched || handoff != null) ? finalAssigneeId : locked.assigneeId();
+            if (nextAssigneeId != null && (handoff != null || !Objects.equals(nextAssigneeId, locked.assigneeId())
+                    || !Objects.equals(nextAssigneeType, locked.assigneeType()))) {
+                WakeupWrite.handedTo(jdbc,
+                        workflows.resolveAssigneeAgentId(ctx.workspaceId(), nextAssigneeType, nextAssigneeId));
+            }
             UUID nextParentId = parentTouched ? finalParentId : locked.parentIssueId();
             UUID nextProjectId = projectTouched ? finalProjectId : locked.projectId();
             Integer nextStage = stageTouched ? finalStage : locked.stage();
@@ -1013,6 +1020,9 @@ class IssueWriteService {
         boolean priorityChanged = !Objects.equals(prev.priority(), updated.priority());
         boolean projectChanged = projectTouched && !Objects.equals(prev.projectId(), updated.projectId());
         boolean descriptionChanged = !Objects.equals(prev.description(), updated.description());
+        if (descriptionChanged && isLiveCollabActive()) {
+            IssueActorSupport.runPostCommit(() -> syncLiveDescription(actor, prev, updated));
+        }
         boolean titleChanged = !Objects.equals(prev.title(), updated.title());
         boolean parentChanged = !Objects.equals(prev.parentIssueId(), updated.parentIssueId());
         boolean stageChanged = !Objects.equals(prev.stage(), updated.stage());
@@ -1945,57 +1955,53 @@ class IssueWriteService {
                 return new EditDescTx(locked, locked);
             }
 
-            IssueRow updated = jdbc.sql("""
-                    UPDATE issue
-                    SET description = :desc,
-                        revision = revision + 1,
-                        description_revision = COALESCE(description_revision, 0) + 1,
-                        last_activity_at = GREATEST(COALESCE(last_activity_at, updated_at), now()),
-                        updated_at = now()
-                    WHERE id = :id AND workspace_id = :ws
-                    RETURNING *
-                    """)
-                    .param("desc", applied.content())
-                    .param("id", locked.id())
-                    .param("ws", ctx.workspaceId())
-                    .query(projection::readIssueRow)
-                    .single();
-
-            long prevDescRev = locked.descriptionRevision() == null ? 0L : locked.descriptionRevision();
-            recordDescriptionRevisionInTx(locked.id(), locked.workspaceId(), prevDescRev, currentDesc);
-            long newDescRev = updated.descriptionRevision() == null ? 1L : updated.descriptionRevision();
-            recordDescriptionRevisionInTx(updated.id(), updated.workspaceId(), newDescRev, applied.content());
-            jdbc.sql(PRUNE_DESC_REVISIONS)
-                    .param("issue_id", updated.id())
-                    .param("keep_from", newDescRev - DESCRIPTION_REVISIONS_KEPT)
-                    .update();
-
+            IssueRow updated = saveDescriptionInTx(locked, applied.content());
             return new EditDescTx(locked, updated);
         });
 
         if (!Objects.equals(txOut.prev().description(), txOut.updated().description())) {
-            Map<String, Object> payload = buildIssueUpdatedEventPayload(
-                    ctx.workspaceId(),
-                    txOut.prev(),
-                    txOut.updated(),
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    List.of(),
-                    List.of(),
-                    null);
-            actors.publishDomainEvent(new WorkspaceEvent(
-                    "issue:updated", ctx.workspaceId(), actor.type(), actor.id(), payload, null));
+            publishDescriptionChange(txOut.prev(), txOut.updated(), actor.type(), actor.id(), Map.of());
         }
 
         return projection.projectIssue(ctx, txOut.updated(), false, null, null);
+    }
+
+    // The caller holds the issue lock and has checked the appropriate revision.
+    IssueRow saveDescriptionInTx(IssueRow locked, String content) {
+        IssueRow updated = jdbc.sql("""
+                UPDATE issue
+                SET description = :desc,
+                    revision = revision + 1,
+                    description_revision = COALESCE(description_revision, 0) + 1,
+                    last_activity_at = GREATEST(COALESCE(last_activity_at, updated_at), now()),
+                    updated_at = now()
+                WHERE id = :id AND workspace_id = :ws
+                RETURNING *
+                """)
+                .param("desc", content)
+                .param("id", locked.id())
+                .param("ws", locked.workspaceId())
+                .query(projection::readIssueRow)
+                .single();
+
+        long prevDescRev = locked.descriptionRevision() == null ? 0L : locked.descriptionRevision();
+        recordDescriptionRevisionInTx(locked.id(), locked.workspaceId(), prevDescRev, locked.description());
+        long newDescRev = updated.descriptionRevision() == null ? 1L : updated.descriptionRevision();
+        recordDescriptionRevisionInTx(updated.id(), updated.workspaceId(), newDescRev, content);
+        jdbc.sql(PRUNE_DESC_REVISIONS)
+                .param("issue_id", updated.id())
+                .param("keep_from", newDescRev - DESCRIPTION_REVISIONS_KEPT)
+                .update();
+        return updated;
+    }
+
+    void publishDescriptionChange(IssueRow previous, IssueRow updated, String type, UUID actor,
+                                  Map<String, Object> extra) {
+        var payload = buildIssueUpdatedEventPayload(updated.workspaceId(), previous, updated,
+                false, false, false, false, false, false, true, false, false, false,
+                List.of(), List.of(), null);
+        payload.putAll(extra);
+        actors.publishDomainEvent(new WorkspaceEvent("issue:updated", updated.workspaceId(), type, actor, payload, null));
     }
 
     // =========================================================================
@@ -2633,7 +2639,7 @@ class IssueWriteService {
         for (String key : parsed.rawFields().keySet()) {
             if (!"description".equals(key)
                     && !"description_base_revision".equals(key)
-                    && !"expected_revision".equals(key)) {
+                    && !"description_base".equals(key)) {
                 return false;
             }
         }
@@ -2641,21 +2647,38 @@ class IssueWriteService {
     }
 
     private IssueView tryLiveCollabDescriptionWrite(
-            ReadContext ctx, Actor actor, IssueRow issue, String content, Long baseRevision) {
-        long base = baseRevision != null
-                ? baseRevision
-                : (issue.descriptionRevision() == null ? 0L : issue.descriptionRevision());
-        String baseContent = base == (issue.descriptionRevision() == null ? 0L : issue.descriptionRevision())
-                ? (issue.description() == null ? "" : issue.description())
-                : loadDescriptionRevisionContent(issue.id(), base);
-        if (baseContent == null) {
-            return null;
+            ReadContext ctx, Actor actor, IssueRow issue, UpdateIssueRequest body) {
+        Long base = body.descriptionBaseRevision();
+        String baseContent = body.descriptionBase();
+        if (base != null) {
+            long current = Objects.requireNonNullElse(issue.descriptionRevision(), 0L);
+            baseContent = base == current ? Objects.toString(issue.description(), "")
+                    : base >= 0 && base < current ? loadDescriptionRevisionContent(issue.id(), base) : null;
+            if (baseContent == null) throw revisionConflict("issue_description", issue.id(), base, current);
         }
-        ObjectNode payload = buildCollabActorPayload(ctx.workspaceId(), actor);
-        payload.put("base_revision", base);
-        payload.put("base_content", baseContent);
-        payload.put("content", content);
+        var payload = buildCollabActorPayload(ctx.workspaceId(), actor);
+        if (baseContent != null) payload.put("base_content", sanitizeNullBytes(baseContent));
+        payload.put("content", sanitizeNullBytes(body.description()));
         return callCollabService(ctx, issue, "write", payload);
+    }
+
+    // A mixed-field or revision-pinned update must commit atomically before it
+    // can be merged into an open editor. A closed editor needs no extra write.
+    private void syncLiveDescription(Actor actor, IssueRow previous, IssueRow updated) {
+        try {
+            long deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            var flushed = sendCollab(updated.id(), "flush", json.createObjectNode(), Duration.ofSeconds(2));
+            if (flushed == null || !flushed.loaded()) return;
+            var payload = buildCollabActorPayload(updated.workspaceId(), actor);
+            payload.put("base_content", Objects.toString(previous.description(), ""));
+            payload.put("content", Objects.toString(updated.description(), ""));
+            long remaining = deadline - System.nanoTime();
+            if (remaining > 0) sendCollab(updated.id(), "write", payload, Duration.ofNanos(remaining));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Failed to synchronize live issue description {} ({})", updated.id(), e.getClass().getSimpleName());
+        }
     }
 
     private IssueView tryLiveCollabDescriptionEdits(
@@ -2688,37 +2711,72 @@ class IssueWriteService {
         return payload;
     }
 
-    private IssueView callCollabService(
-            ReadContext ctx, IssueRow issue, String op, ObjectNode payload) {
+    private record LiveResult(String status, long revision, String content, List<Map<String, String>> conflicts,
+                              IssueJsonSupport.EditFailure failure, boolean loaded) {}
+
+    private LiveResult sendCollab(UUID id, String op, ObjectNode payload, Duration timeout)
+            throws IOException, InterruptedException {
+        var request = HttpRequest.newBuilder(URI.create(collabEndpoint + id + "/" + op))
+                .timeout(timeout).header("X-Collab-Secret", collabSecret).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), UTF_8)).build();
+        var response = collabHttpClient.send(request, ignored -> new CollabResponseBody());
+        int code = response.statusCode();
+        if (code >= 500) return null;
+        if (code == 404) throw IssueApiException.notFound("issue not found");
+        if (code != 200 && code != 409 && code != 413) {
+            throw IssueApiException.internal(op.equals("edit") ? "failed to edit issue description" : "failed to update issue");
+        }
+        LiveResult result = RequestJson.reader(LiveResult.class)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .readValue(response.body());
+        if (result == null) throw IssueApiException.internal("failed to update issue");
+        return result;
+    }
+
+    private IssueView callCollabService(ReadContext ctx, IssueRow issue, String op, ObjectNode payload) {
+        LiveResult result;
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(collabEndpoint + issue.id() + "/" + op))
-                    .timeout(Duration.ofSeconds(15))
-                    .header("Authorization", "Bearer " + collabSecret)
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), UTF_8))
-                    .build();
-            HttpResponse<String> resp = collabHttpClient.send(req, HttpResponse.BodyHandlers.ofString(UTF_8));
-            if (resp.statusCode() >= 500) {
-                return null;
-            }
-            if (resp.statusCode() == 409) {
-                JsonNode errNode = json.readTree(resp.body());
-                @SuppressWarnings("unchecked")
-                Map<String, Object> errMap = json.convertValue(errNode, LinkedHashMap.class);
-                throw IssueApiException.conflict(errMap);
-            }
-            if (resp.statusCode() >= 400) {
-                return null;
-            }
-            IssueRow refreshed = projection.loadIssueById(ctx, issue.id());
-            return refreshed == null ? null : projection.projectIssue(ctx, refreshed, false, null, null);
-        } catch (IssueApiException e) {
-            throw e;
+            result = sendCollab(issue.id(), op, payload, Duration.ofSeconds(15));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw IssueApiException.internal("failed to update issue");
+        } catch (IOException e) {
             return null;
-        } catch (Exception e) {
-            return null;
+        }
+        if (result == null) return null;
+        String content = Objects.toString(result.content(), "");
+        switch (Objects.toString(result.status(), "")) {
+            case "ok" -> {
+                IssueRow refreshed = projection.loadIssueById(ctx, issue.id());
+                if (refreshed == null) throw IssueApiException.internal("failed to load issue");
+                return projection.projectIssue(ctx, refreshed, false, null, null);
+            }
+            case "gone" -> throw IssueApiException.notFound("issue not found");
+            case "too_large" -> throw new IssueApiException(413, Map.of(
+                    "error", "description must be at most " + IssueApiException.ISSUE_DESCRIPTION_MAX_CHARS
+                            + " characters; put long content in an attachment", "code", "field_too_long",
+                    "field", "description", "max_chars", IssueApiException.ISSUE_DESCRIPTION_MAX_CHARS));
+            case "conflict" -> throw IssueApiException.conflict(Map.of(
+                    "error", "the description overlaps edits made since its base revision",
+                    "code", "issue_description_merge_conflict", "actual_revision", result.revision(),
+                    "content", content, "conflicts", Objects.requireNonNullElse(result.conflicts(), List.of())));
+            case "edit_failed" -> {
+                var failure = result.failure() == null
+                        ? new IssueJsonSupport.EditFailure("not_found", 0, 0) : result.failure();
+                String reason = Objects.toString(failure.reason(), "");
+                var details = new LinkedHashMap<String, Object>();
+                details.put("reason", reason);
+                details.put("index", failure.index());
+                if (failure.matches() > 0) details.put("matches", failure.matches());
+                String message = switch (reason) {
+                    case "ambiguous" -> "old_text matches more than once; quote more context or set replace_all";
+                    case "empty" -> "old_text must not be empty";
+                    default -> "old_text was not found in the description";
+                };
+                throw IssueApiException.conflict(Map.of("error", message, "code", "issue_description_edit_failed",
+                        "failure", details, "actual_revision", result.revision(), "content", content));
+            }
+            default -> throw IssueApiException.internal("failed to update issue");
         }
     }
 

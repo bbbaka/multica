@@ -380,8 +380,9 @@ public class DaemonController {
     public ResponseEntity<?> listTaskMessages(
             HttpServletRequest request, @PathVariable("taskId") String taskId) {
         DaemonPrincipal principal = DaemonPrincipal.fromRequest(request);
-        return ResponseEntity.ok(
-                claimService.listTaskMessages(principal, taskId, request.getParameter("since_seq")));
+        String since = request.getParameter("since");
+        return ResponseEntity.ok(claimService.listTaskMessages(principal, taskId,
+                since == null ? request.getParameter("since_seq") : since));
     }
 
     @PostMapping("/api/daemon/tasks/{taskId}/usage")

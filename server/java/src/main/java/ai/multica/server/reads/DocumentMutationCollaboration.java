@@ -6,6 +6,7 @@ import static ai.multica.server.reads.DocumentMutationLocal.conflict;
 
 import ai.multica.server.RequestJson;
 import ai.multica.server.auth.TaskActor;
+import ai.multica.server.collab.CollabResponseBody;
 import ai.multica.server.reads.DocReads.Doc;
 import ai.multica.server.reads.DocumentMutationAccess.Author;
 import ai.multica.server.reads.DocumentMutationAccess.Failure;
@@ -21,14 +22,11 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Flow;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -227,47 +225,6 @@ class DocumentMutationCollaboration {
         var request = HttpRequest.newBuilder(URI.create(endpoint + id + "/" + operation)).timeout(timeout)
                 .header("Content-Type", "application/json").header("X-Collab-Secret", secret)
                 .POST(HttpRequest.BodyPublishers.ofString(payload.toString())).build();
-        return client.send(request, response -> new LimitedBody());
-    }
-
-    // Apply the collaboration protocol's 16 MiB response limit before accumulating the body.
-    private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
-        private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
-        private Flow.Subscription subscription;
-        private long remaining = 16L << 20;
-
-        @Override
-        public CompletionStage<byte[]> getBody() {
-            return delegate.getBody();
-        }
-
-        @Override
-        public void onSubscribe(Flow.Subscription subscription) {
-            this.subscription = subscription;
-            delegate.onSubscribe(subscription);
-        }
-
-        @Override
-        public void onNext(List<ByteBuffer> data) {
-            for (var buffer : data) {
-                remaining -= buffer.remaining();
-                if (remaining < 0) {
-                    subscription.cancel();
-                    delegate.onError(new IOException("collaboration response too large"));
-                    return;
-                }
-            }
-            delegate.onNext(data);
-        }
-
-        @Override
-        public void onError(Throwable throwable) {
-            delegate.onError(throwable);
-        }
-
-        @Override
-        public void onComplete() {
-            delegate.onComplete();
-        }
+        return client.send(request, response -> new CollabResponseBody());
     }
 }

@@ -1,10 +1,13 @@
 package ai.multica.server.daemon;
 
 import ai.multica.server.account.AvatarUrls;
+import ai.multica.server.apps.AppOverlay;
 import ai.multica.server.crypto.AgentSecretCodec;
 import ai.multica.server.daemon.DaemonModels.RuntimeProfileRow;
+import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.tasks.TaskRecord;
+import ai.multica.server.workspaces.WorkspaceRepoValidator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -23,16 +26,17 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Component;
 
 /**
- * Hydrates the full {@code AgentTaskResponse} JSON payload returned to daemons on task claim,
- * pending list, prepare-lease, start, wait-local-directory, complete, and fail routes.
+ * Separates claim payloads from the status returned to daemons on pending and lifecycle routes.
  *
- * <p>Decrypts {@code agent.custom_env_sealed}, {@code agent.custom_args_sealed},
+ * <p>Only claims decrypt {@code agent.custom_env_sealed}, {@code agent.custom_args_sealed},
  * {@code agent.mcp_config_sealed}, {@code workspace_mcp_server.config_sealed}, and
  * {@code agent_task_queue.runtime_mcp_overlay} using {@link AgentSecretCodec}.
  */
@@ -40,11 +44,18 @@ import org.springframework.stereotype.Component;
 public class DaemonTaskPayloadHydrator {
     private static final SqlcQueries AGENT_SQL = SqlcQueries.load("agent.sql");
     private static final SqlcQueries SUPPLEMENT_SQL = SqlcQueries.load("supplement.sql");
+    private static final SqlcQueries CHAT = SqlcQueries.load("chat.sql");
+    private static final SqlcQueries ATTACHMENTS = SqlcQueries.load("attachment.sql");
+    private static final SqlcQueries CHAT_SUPPLEMENTS = SqlcQueries.load("chat_supplement.sql");
+    private static final SqlcQueries CHANNEL = SqlcQueries.load("channel.sql");
 
+    private static final SqlcQueries PROJECT = SqlcQueries.load("project.sql");
+    private static final SqlcQueries PROJECT_RESOURCES = SqlcQueries.load("project_resource.sql");
+    private static final String GET_LAST_CHAT_SESSION = sessionSql(CHAT.statement("GetLastChatTaskSession"));
     private static final String LIST_ACTIVE_ISSUE_SIBLINGS =
             AGENT_SQL.statement("ListActiveIssueSiblingTasks");
     private static final String GET_LAST_TASK_SESSION =
-            AGENT_SQL.statement("GetLastTaskSession", "agent_id", "issue_id");
+            sessionSql(AGENT_SQL.statement("GetLastTaskSession", "agent_id", "issue_id"));
     private static final String GET_LATEST_TASK_ROLLOUT_MISSING =
             AGENT_SQL.statement("GetLatestTaskRolloutMissing", "agent_id", "issue_id");
     private static final String LIST_SUPPLEMENT_METADATA =
@@ -55,18 +66,21 @@ public class DaemonTaskPayloadHydrator {
     private final AgentSecretCodec secrets;
     private final AvatarUrls avatars;
     private final DaemonAccessService access;
+    private final AppOverlay apps;
 
     public DaemonTaskPayloadHydrator(
             JdbcClient jdbc,
             ObjectMapper json,
             AgentSecretCodec secrets,
             AvatarUrls avatars,
-            DaemonAccessService access) {
+            DaemonAccessService access,
+            AppOverlay apps) {
         this.jdbc = jdbc;
         this.json = json;
         this.secrets = secrets;
         this.avatars = avatars;
         this.access = access;
+        this.apps = apps;
     }
 
     public record HydratedClaim(
@@ -76,18 +90,24 @@ public class DaemonTaskPayloadHydrator {
             boolean hasRemoteMcpConnections) {}
 
     public ObjectNode hydrateStatusResponse(TaskRecord task, UUID workspaceId) {
-        return hydrateInternal(task, workspaceId, false, false).payload();
+        return hydrateInternal(task, workspaceId, false, false, false).payload();
     }
 
     public HydratedClaim hydrateForClaim(TaskRecord task, UUID workspaceId, boolean allowSkillRefs, boolean allowThreadConcurrency) {
-        return hydrateInternal(task, workspaceId, allowSkillRefs, allowThreadConcurrency);
+        HydratedClaim claim = hydrateInternal(task, workspaceId, allowSkillRefs, allowThreadConcurrency, true);
+        ObjectNode out = claim.payload();
+        if (task.dispatchedAt() != null) out.put("start_claim_supported", true);
+        out.put("leader_role_resolved", true);
+        out.put("docs_enabled", true);
+        return claim;
     }
 
     private HydratedClaim hydrateInternal(
             TaskRecord task,
             UUID workspaceId,
             boolean allowSkillRefs,
-            boolean allowThreadConcurrency) {
+            boolean allowThreadConcurrency,
+            boolean claim) {
         ObjectNode out = json.createObjectNode();
         UUID wsId = workspaceId != null ? workspaceId : access.resolveTaskWorkspaceChecked(task);
         String wsStr = wsId == null ? "" : wsId.toString();
@@ -100,28 +120,24 @@ public class DaemonTaskPayloadHydrator {
         if (task.docThreadId() != null) {
             out.put("doc_comment_thread_id", task.docThreadId().toString());
         }
-        if (task.docId() != null) {
-            String docTitle = querySingleString("SELECT title FROM document WHERE id = :id", Map.of("id", task.docId()));
+        if (claim && task.docId() != null) {
+            String docTitle = querySingleString("SELECT title FROM doc WHERE id=:id AND workspace_id=:workspace",
+                    Map.of("id", task.docId(), "workspace", wsId));
             if (docTitle != null && !docTitle.isEmpty()) {
                 out.put("doc_title", docTitle);
             }
         }
 
-        JsonNode contextNode = parseJson(task.contextJson(), json.createObjectNode());
+        JsonNode contextNode = context(task);
         JsonNode resultNode = parseJson(task.resultJson(), json.createObjectNode());
 
         out.put("task_kind", computeTaskKind(task, contextNode));
-
-        // Chat task fields
-        if (task.chatSessionId() != null) {
-            hydrateChatFields(out, task);
-        }
 
         out.put("agent_id", task.agentId().toString());
         out.put("runtime_id", task.runtimeId() == null ? "" : task.runtimeId().toString());
 
         // Custom runtime profile fields if runtime has profile_id
-        if (task.runtimeId() != null) {
+        if (claim && task.runtimeId() != null) {
             hydrateRuntimeProfileFields(out, task.runtimeId(), wsId);
         }
 
@@ -137,7 +153,6 @@ public class DaemonTaskPayloadHydrator {
         hydrateSupplementMetadata(out, task, wsId, resultNode);
 
         out.put("priority", task.priority());
-        out.set("context", contextNode.isObject() ? contextNode : json.createObjectNode());
         out.set("result", resultNode.isObject() ? resultNode : json.createObjectNode());
         if (task.error() != null) {
             out.put("error", task.error());
@@ -158,7 +173,11 @@ public class DaemonTaskPayloadHydrator {
         out.put("fresh_session", task.forceFreshSession() || freshRerun);
 
         // Prior session & workdir resolution
-        hydratePriorSession(out, task, allowThreadConcurrency, freshRerun);
+        Timestamp resumedAt = null;
+        if (claim) {
+            resumedAt = hydratePriorSession(out, task, wsId, allowThreadConcurrency, freshRerun);
+            if (task.chatSessionId() != null) hydrateChatFields(out, task, wsId, contextNode);
+        }
 
         if (task.branchName() != null && !task.branchName().isEmpty()) {
             out.put("branch_name", task.branchName());
@@ -184,8 +203,19 @@ public class DaemonTaskPayloadHydrator {
         String issueSnapshotJson = null;
         putUuidOrNull(out, "trigger_comment_id", task.triggerCommentId());
         putUuidOrNull(out, "comment_thread_id", task.commentThreadId());
+        putUuidOrNull(out, "parent_task_id", task.parentTaskId());
+        putUuidOrNull(out, "squad_id", task.squadId());
+        out.put("is_leader_task", task.isLeaderTask());
+        out.put("kind", computeTaskKind(task, contextNode));
+        // Pending lists and lifecycle acknowledgements do not authorize a second delivery.
+        // They never materialize chat input, claim credentials, captured prompts or sealed settings.
+        if (!claim) {
+            ArrayNode delivered = out.putArray("delivered_comment_ids");
+            task.deliveredCommentIds().forEach(id -> delivered.add(id.toString()));
+            return new HydratedClaim(out, List.of(), null, false);
+        }
         if (task.issueId() != null && wsId != null) {
-            issueSnapshotJson = hydrateIssueAndCommentContext(out, task, wsId, embeddedComments);
+            issueSnapshotJson = hydrateIssueAndCommentContext(out, task, wsId, embeddedComments, resumedAt);
         } else {
             ArrayNode delivered = out.putArray("delivered_comment_ids");
             for (UUID cid : task.deliveredCommentIds()) {
@@ -208,18 +238,17 @@ public class DaemonTaskPayloadHydrator {
         // Attribution
         hydrateAttribution(out, task);
 
-        putUuidOrNull(out, "squad_id", task.squadId());
-        out.put("is_leader_task", task.isLeaderTask());
-
-        if (contextNode.has("wakeup_joined") && contextNode.get("wakeup_joined").isArray()) {
-            out.set("wakeup_joined", contextNode.get("wakeup_joined"));
+        if (contextNode.hasNonNull("wakeup_id")) out.put("wakeup_id", contextNode.path("wakeup_id").asText());
+        if (contextNode.hasNonNull("wakeup_system")) {
+            out.put("wakeup_system_rule", contextNode.path("wakeup_system").asText());
         }
+        if (task.handoffNote() != null && !task.handoffNote().isBlank()) out.put("handoff_note", task.handoffNote());
 
-        // Runtime MCP overlay (decrypted via AgentSecretCodec.openJson)
+        boolean live = "running".equals(task.status()) || "dispatched".equals(task.status());
         if (task.runtimeMcpOverlay() != null && !task.runtimeMcpOverlay().isBlank() && wsId != null) {
             String opened = secrets.openJson(
                     AgentSecretCodec.FIELD_TASK_RUNTIME_MCP_OVERLAY, wsId, task.runtimeMcpOverlay());
-            JsonNode overlayNode = parseJson(opened, null);
+            JsonNode overlayNode = apps.authorize(task.id(), parseJson(opened, null), live);
             if (overlayNode != null && overlayNode.isObject() && !overlayNode.isEmpty()) {
                 out.set("runtime_mcp_overlay", overlayNode);
             }
@@ -234,56 +263,140 @@ public class DaemonTaskPayloadHydrator {
             JsonNode appsNode = parseJson(task.runtimeConnectedApps(), null);
             if (appsNode != null && appsNode.isArray() && !appsNode.isEmpty()) {
                 out.set("connected_apps", appsNode);
+                apps.authorizeCli(out, task.id(), appsNode, live);
             }
         }
 
         return new HydratedClaim(out, List.copyOf(embeddedComments), issueSnapshotJson, !remoteMcpConnections.isEmpty());
     }
 
-    private void hydrateChatFields(ObjectNode out, TaskRecord task) {
-        UUID inputTaskId = task.chatInputTaskId() != null ? task.chatInputTaskId() : task.id();
-        record ChatMsgRow(UUID id, String content) {}
-        ChatMsgRow msg = jdbc.sql("""
-                SELECT id, content FROM chat_message
-                WHERE chat_session_id = :cs AND task_id = :tid AND role = 'user'
-                ORDER BY created_at DESC LIMIT 1
-                """)
-                .param("cs", task.chatSessionId())
-                .param("tid", inputTaskId)
-                .query((rs, i) -> new ChatMsgRow(rs.getObject("id", UUID.class), rs.getString("content")))
-                .optional()
-                .orElse(null);
-        if (msg != null) {
-            out.put("chat_message", msg.content() == null ? "" : msg.content());
-            List<ObjectNode> atts = jdbc.sql("""
-                    SELECT id, filename, content_type
-                    FROM attachment
-                    WHERE chat_message_id = :mid
-                    ORDER BY created_at ASC
-                    """)
-                    .param("mid", msg.id())
-                    .query((rs, i) -> {
-                        ObjectNode a = json.createObjectNode();
-                        a.put("id", rs.getObject("id", UUID.class).toString());
-                        a.put("filename", Objects.toString(rs.getString("filename"), ""));
-                        a.put("content_type", Objects.toString(rs.getString("content_type"), "application/octet-stream"));
-                        return a;
-                    })
-                    .list();
-            if (!atts.isEmpty()) {
-                ArrayNode attArr = out.putArray("chat_attachments");
-                atts.forEach(attArr::add);
-            }
+    JsonNode context(TaskRecord task) {
+        return parseJson(task.contextJson(), json.createObjectNode());
+    }
+
+    // Called under the dispatch-generation lock. A capture belongs to one live task in a retry chain.
+    String hydrateClaimSource(TaskRecord task, UUID workspace, ObjectNode out) {
+        if (task.issueId() != null || task.chatSessionId() != null || task.autopilotRunId() != null) return null;
+        JsonNode context = context(task);
+        if (!"quick_create".equals(context.path("type").asText())) return null;
+        if (!workspace.equals(ReadContext.parseId(context.path("workspace_id").asText()))) {
+            return "Task workspace does not match runtime.";
         }
-        jdbc.sql("SELECT project_id FROM chat_session WHERE id = :id")
-                .param("id", task.chatSessionId())
-                .query((rs, i) -> rs.getObject("project_id", UUID.class))
-                .optional()
-                .ifPresent(pid -> {
-                    if (pid != null) {
-                        out.put("chat_project_id", pid.toString());
+        String prompt = context.path("prompt").asText("");
+        out.put("quick_create_prompt", prompt);
+        out.put("thread_name", prompt);
+        out.put("quick_create_priority", context.path("priority").asText(""));
+        out.put("quick_create_due_date", context.path("due_date").asText(""));
+        if (context.path("attachment_ids").isArray()) {
+            ArrayNode ids = out.putArray("quick_create_attachment_ids");
+            context.path("attachment_ids").forEach(id -> {
+                if (id.isTextual()) ids.add(id.asText());
+            });
+        }
+        UUID project = ReadContext.parseId(context.path("project_id").asText());
+        if (project != null) hydrateProject(out, workspace, project);
+        String source = context.path("source_context_id").asText("");
+        if (source.isEmpty()) return null;
+        UUID capture = ReadContext.parseId(source);
+        if (capture == null) return "Captured source context is invalid. Start again from the branch point.";
+        String snapshot = jdbc.sql("""
+                SELECT snapshot FROM issue_source_context
+                WHERE workspace_id=:workspace AND id=:id AND state='pending' AND origin_task_id=:task
+                FOR SHARE
+                """)
+                .param("workspace", workspace).param("id", capture).param("task", task.id())
+                .query(String.class).optional().orElse(null);
+        JsonNode data = parseJson(snapshot, null);
+        if (data == null) return "Captured source context is no longer available. Start again from the branch point.";
+        out.set("quick_create_source_context", data);
+        return null;
+    }
+
+    private record ChatInput(UUID id, String role, String content, boolean memberMessage, Timestamp mediaPending) {}
+
+    private void hydrateChatFields(ObjectNode out, TaskRecord task, UUID workspace, JsonNode context) {
+        record Session(String title, boolean intro, UUID project) {}
+        Session session = jdbc.sql("""
+                SELECT title, is_agent_intro, project_id FROM chat_session
+                WHERE id=:id AND workspace_id=:workspace AND agent_id=:agent
+                """)
+                .param("id", task.chatSessionId()).param("workspace", workspace).param("agent", task.agentId())
+                .query((rs,i) -> new Session(rs.getString("title"), rs.getBoolean("is_agent_intro"),
+                        rs.getObject("project_id", UUID.class))).single();
+        if (session.intro() && !jdbc.sql(CHAT.statement("ChatSessionHasUserMessage", "id"))
+                .param("id", task.chatSessionId()).query(Boolean.class).single()) out.put("chat_intro", true);
+        if (session.project() != null) hydrateProject(out, workspace, session.project());
+        jdbc.sql(CHANNEL.statement("GetChannelTaskDelivery", "task")).param("task", task.id())
+                .query((rs,i) -> {
+                    String type = rs.getString("channel_type");
+                    out.put("chat_channel_type", type);
+                    out.put("chat_type", rs.getString("chat_type"));
+                    String thread = rs.getString("channel_thread_id");
+                    if ("slack".equals(type) && thread != null && !thread.isEmpty()
+                            && !thread.equals(rs.getString("channel_message_id"))) out.put("chat_in_thread", true);
+                    return true;
+                }).optional();
+
+        boolean legacy = task.chatInputTaskId() == null;
+        var rows = jdbc.sql(legacy ? CHAT.statement("ListChatMessagesForLegacyTask", "id")
+                                   : CHAT.statement("ListChatInputMessages", "id"))
+                .param("id", legacy ? task.chatSessionId() : task.chatInputTaskId())
+                .query((rs,i) -> {
+                    if (!task.chatSessionId().equals(rs.getObject("chat_session_id", UUID.class))) {
+                        throw new IllegalStateException("Chat input belongs to a different session");
                     }
-                });
+                    return new ChatInput(rs.getObject("id", UUID.class), rs.getString("role"),
+                            rs.getString("content"), "message".equals(rs.getString("message_kind"))
+                                    && !rs.getBoolean("channel_ingested"), rs.getTimestamp("channel_media_pending_until"));
+                }).list();
+        if (legacy) {
+            int start = rows.size();
+            while (start > 0 && "user".equals(rows.get(start - 1).role())) start--;
+            Instant now = Instant.now();
+            int end = start;
+            while (end < rows.size() && (rows.get(end).mediaPending() == null
+                    || !rows.get(end).mediaPending().toInstant().isAfter(now))) end++;
+            rows = rows.subList(start, end);
+        }
+        UUID[] ids = rows.stream().map(ChatInput::id).toArray(UUID[]::new);
+        Set<UUID> delivered = Set.of();
+        String prior = out.path("prior_session_id").asText("");
+        if (ids.length > 0 && task.retryOfTaskId() != null && !prior.isEmpty()) {
+            delivered = Set.copyOf(jdbc.sql(CHAT_SUPPLEMENTS.statement("ListChatGuidanceInProviderSession"))
+                    .param("workspace_id", workspace).param("message_ids", new SqlArrayValue("uuid", (Object[]) ids))
+                    .param("session_id", prior).param("runtime_id", task.runtimeId()).query(UUID.class).list());
+        }
+        String sender = context.path("chat_input_actor_type").asText("");
+        List<String> full = new ArrayList<>(), member = new ArrayList<>(), resume = new ArrayList<>();
+        for (ChatInput row : rows) {
+            if (row.content() == null || row.content().isBlank()) continue;
+            full.add(row.content());
+            if ("member".equals(sender) && row.memberMessage()) member.add(row.content());
+            if (!delivered.contains(row.id())) resume.add(row.content());
+        }
+        String message = String.join("\n\n", full);
+        out.put("chat_message", message);
+        if (!sender.isEmpty()) out.put("chat_skill_message", String.join("\n\n", member));
+        if (!delivered.isEmpty()) out.put("chat_resume_message", String.join("\n\n", resume));
+        out.put("thread_name", session.title() == null || session.title().isBlank() ? message : session.title());
+        if (ids.length > 0) hydrateChatAttachments(out, workspace, ids);
+    }
+
+    private void hydrateChatAttachments(ObjectNode out, UUID workspace, UUID[] ids) {
+        Map<UUID,List<ObjectNode>> attachments = new LinkedHashMap<>();
+        jdbc.sql(ATTACHMENTS.statement("ListAttachmentsByChatMessageIDs", "ids", "workspace"))
+                .param("ids", new SqlArrayValue("uuid", (Object[]) ids)).param("workspace", workspace)
+                .query((rs,i) -> {
+                    UUID message = rs.getObject("chat_message_id", UUID.class);
+                    attachments.computeIfAbsent(message, key -> new ArrayList<>()).add(json.createObjectNode()
+                            .put("id", rs.getString("id")).put("filename", rs.getString("filename"))
+                            .put("content_type", rs.getString("content_type")));
+                    return true;
+                }).list();
+        if (!attachments.isEmpty()) {
+            ArrayNode values = out.putArray("chat_message_attachments");
+            for (UUID id : ids) attachments.getOrDefault(id, List.of()).forEach(values::add);
+        }
     }
 
     private void hydrateRuntimeProfileFields(ObjectNode out, UUID runtimeId, UUID workspaceId) {
@@ -343,101 +456,103 @@ public class DaemonTaskPayloadHydrator {
         }
     }
 
-    private void hydratePriorSession(
-            ObjectNode out,
-            TaskRecord task,
-            boolean allowThreadConcurrency,
-            boolean freshRerun) {
-        if (task.forceFreshSession() || freshRerun) {
-            return;
+    // Spring's named-parameter parser treats '?' in a PostgreSQL dollar-quoted
+    // regex as a placeholder. Requote the static sqlc literals before binding.
+    private static String sessionSql(String sql) {
+        return Pattern.compile("\\$filter\\$(.*?)\\$filter\\$", Pattern.DOTALL).matcher(sql)
+                .replaceAll(m -> Matcher.quoteReplacement("'" + m.group(1).replace("'", "''") + "'"));
+    }
+
+    private Timestamp hydratePriorSession(
+            ObjectNode out, TaskRecord task, UUID workspace, boolean allowThreadConcurrency, boolean freshRerun) {
+        if (task.forceFreshSession() || freshRerun) return null;
+        if (task.chatSessionId() != null) {
+            if (task.channelContextRevision() == null) {
+                jdbc.sql("""
+                        SELECT session_id, work_dir, runtime_id FROM chat_session
+                        WHERE id=:id AND workspace_id=:workspace AND agent_id=:agent
+                        """)
+                        .param("id", task.chatSessionId()).param("workspace", workspace).param("agent", task.agentId())
+                        .query((rs, i) -> applyPriorSession(out, task, rs)).optional();
+            }
+            if (task.channelContextRevision() != null || !out.has("prior_session_id") || !out.has("prior_work_dir")) {
+                jdbc.sql(GET_LAST_CHAT_SESSION).param("chat_session_id", task.chatSessionId())
+                        .param("channel_context_revision", task.channelContextRevision(), java.sql.Types.BIGINT)
+                        .query((rs, i) -> applyPriorSession(out, task, rs)).optional();
+            }
+            if (jdbc.sql(AGENT_SQL.statement("GetLatestChatTaskRolloutMissing"))
+                    .param("chat_session_id", task.chatSessionId())
+                    .param("channel_context_revision", task.channelContextRevision(), java.sql.Types.BIGINT)
+                    .query(Boolean.class).optional().orElse(false)) out.put("prior_session_resume_unavailable", true);
+            return null;
         }
         if (task.sessionId() != null && !task.sessionId().isEmpty()) {
             out.put("prior_session_id", task.sessionId());
-            if (task.workDir() != null && !task.workDir().isEmpty()) {
-                out.put("prior_work_dir", task.workDir());
-            }
-            return;
+            putIfNonEmpty(out, "prior_work_dir", task.workDir());
+            return null;
         }
-        if (task.chatSessionId() != null) {
-            jdbc.sql("SELECT session_id, work_dir, runtime_id FROM chat_session WHERE id = :id")
-                    .param("id", task.chatSessionId())
-                    .query((rs, i) -> {
-                        UUID sessRt = rs.getObject("runtime_id", UUID.class);
-                        String sid = rs.getString("session_id");
-                        String wdir = rs.getString("work_dir");
-                        if (sid != null && !sid.isEmpty() && Objects.equals(sessRt, task.runtimeId())) {
-                            out.put("prior_session_id", sid);
-                        }
-                        if (wdir != null && !wdir.isEmpty()) {
-                            out.put("prior_work_dir", wdir);
-                        }
-                        return true;
-                    })
-                    .optional();
-            return;
+        if (task.issueId() == null) return null;
+        var started = jdbc.sql(GET_LAST_TASK_SESSION)
+                .param("agent_id", task.agentId()).param("issue_id", task.issueId())
+                .param("thread_scoped", allowThreadConcurrency)
+                .param("comment_thread_id", task.commentThreadId(), java.sql.Types.OTHER)
+                .query((rs, i) -> {
+                    applyPriorSession(out, task, rs);
+                    return out.has("prior_session_id") ? rs.getTimestamp("started_at") : null;
+                }).optional();
+        if (jdbc.sql(GET_LATEST_TASK_ROLLOUT_MISSING)
+                .param("agent_id", task.agentId()).param("issue_id", task.issueId())
+                .param("thread_scoped", allowThreadConcurrency)
+                .param("comment_thread_id", task.commentThreadId(), java.sql.Types.OTHER)
+                .query(Boolean.class).optional().orElse(false)) out.put("prior_session_resume_unavailable", true);
+        return started.orElse(null);
+    }
+
+    private static boolean applyPriorSession(ObjectNode out, TaskRecord task, ResultSet rs) throws SQLException {
+        if (!out.has("prior_session_id") && Objects.equals(task.runtimeId(), rs.getObject("runtime_id", UUID.class))) {
+            putIfNonEmpty(out, "prior_session_id", rs.getString("session_id"));
         }
-        if (task.issueId() != null) {
-            try {
-                jdbc.sql(GET_LAST_TASK_SESSION)
-                        .param("agent_id", task.agentId())
-                        .param("issue_id", task.issueId())
-                        .param("thread_scoped", allowThreadConcurrency)
-                        .param("comment_thread_id", task.commentThreadId(), java.sql.Types.OTHER)
-                        .query((rs, i) -> {
-                            UUID sessRt = rs.getObject("runtime_id", UUID.class);
-                            String sid = rs.getString("session_id");
-                            String wdir = rs.getString("work_dir");
-                            if (sid != null && !sid.isEmpty() && Objects.equals(sessRt, task.runtimeId())) {
-                                out.put("prior_session_id", sid);
-                            }
-                            if (wdir != null && !wdir.isEmpty()) {
-                                out.put("prior_work_dir", wdir);
-                            }
-                            return true;
-                        })
-                        .optional();
-                Boolean rolloutMissing = jdbc.sql(GET_LATEST_TASK_ROLLOUT_MISSING)
-                        .param("agent_id", task.agentId())
-                        .param("issue_id", task.issueId())
-                        .param("thread_scoped", allowThreadConcurrency)
-                        .param("comment_thread_id", task.commentThreadId(), java.sql.Types.OTHER)
-                        .query(Boolean.class)
-                        .optional()
-                        .orElse(false);
-                if (Boolean.TRUE.equals(rolloutMissing)) {
-                    out.put("prior_session_rollout_missing", true);
-                }
-            } catch (DataAccessException ignored) {
-            }
-        }
+        if (!out.has("prior_work_dir")) putIfNonEmpty(out, "prior_work_dir", rs.getString("work_dir"));
+        return true;
+    }
+
+    private static void includeEditedComment(ObjectNode target, String prefix, Timestamp resumedAt, ResultSet rs)
+            throws SQLException {
+        if (resumedAt == null) return;
+        Timestamp updated = rs.getTimestamp("updated_at");
+        Timestamp created = rs.getTimestamp("created_at");
+        long revision = rs.getLong("revision");
+        if (revision <= 1 || created == null || updated == null || !created.before(resumedAt) || !updated.after(resumedAt)
+                || (revision == 2 && updated.equals(rs.getTimestamp("resolved_at")))) return;
+        target.put(prefix + "edited_at", DaemonRuntimeCatalog.formatRfc3339(updated));
+        target.put(prefix + "revision", revision);
     }
 
     private String hydrateIssueAndCommentContext(
             ObjectNode out,
             TaskRecord task,
             UUID workspaceId,
-            List<UUID> embeddedComments) {
+            List<UUID> embeddedComments,
+            Timestamp resumedAt) {
         if (task.triggerCommentId() != null) {
             jdbc.sql("""
-                    SELECT c.id, c.content, c.parent_id, c.edited_at, c.revision
+                    SELECT c.id, c.content, c.parent_id, c.created_at, c.updated_at, c.resolved_at, c.revision, c.author_type,
+                           comment_thread_root_id(c.id) AS thread_id, COALESCE(u.name,a.name,'System') AS author_name
                     FROM comment c
-                    WHERE c.id = :id AND c.workspace_id = :ws AND c.deleted_at IS NULL
+                    LEFT JOIN "user" u ON c.author_type='member' AND u.id=c.author_id
+                    LEFT JOIN agent a ON c.author_type='agent' AND a.id=c.author_id AND a.workspace_id=c.workspace_id
+                    WHERE c.id = :id AND c.workspace_id = :ws AND c.issue_id = :issue AND c.deleted_at IS NULL
                     """)
                     .param("id", task.triggerCommentId())
                     .param("ws", workspaceId)
+                    .param("issue", task.issueId())
                     .query((rs, i) -> {
                         embeddedComments.add(task.triggerCommentId());
+                        out.put("trigger_author_type", rs.getString("author_type"));
+                        out.put("trigger_author_name", rs.getString("author_name"));
+                        out.put("trigger_thread_id", rs.getString("thread_id"));
                         out.put("trigger_comment_content", Objects.toString(rs.getString("content"), ""));
-                        Timestamp editedAt = rs.getTimestamp("edited_at");
-                        if (editedAt != null) {
-                            out.put("trigger_comment_edited_at", DaemonRuntimeCatalog.formatRfc3339(editedAt));
-                        }
-                        int rev = rs.getInt("revision");
-                        if (rev > 0) {
-                            out.put("trigger_comment_revision", rev);
-                        }
-                        UUID parentId = rs.getObject("parent_id", UUID.class);
-                        out.put("reply_parent_comment_id", (parentId != null ? parentId : task.triggerCommentId()).toString());
+                        includeEditedComment(out, "trigger_comment_", resumedAt, rs);
                         return true;
                     })
                     .optional();
@@ -454,18 +569,19 @@ public class DaemonTaskPayloadHydrator {
                            COALESCE(u.name, a.name, 'System') AS author_name,
                            c.content,
                            c.created_at,
-                           c.edited_at,
+                           c.updated_at, c.resolved_at,
                            c.revision,
                            c.parent_id
                     FROM comment c
                     LEFT JOIN "user" u ON c.author_type = 'member' AND u.id = c.author_id
                     LEFT JOIN agent a ON c.author_type = 'agent' AND a.id = c.author_id
-                    WHERE c.workspace_id = :ws
+                    WHERE c.workspace_id = :ws AND c.issue_id = :issue
                       AND c.id = ANY(:ids::uuid[])
                       AND c.deleted_at IS NULL
                     ORDER BY c.created_at ASC, c.id ASC
                     """)
                     .param("ws", workspaceId)
+                    .param("issue", task.issueId())
                     .param("ids", new SqlArrayValue("uuid", task.coalescedCommentIds().toArray()))
                     .query((rs, i) -> {
                         UUID cid = rs.getObject("id", UUID.class);
@@ -480,16 +596,7 @@ public class DaemonTaskPayloadHydrator {
                         cn.put("author_name", Objects.toString(rs.getString("author_name"), ""));
                         cn.put("content", Objects.toString(rs.getString("content"), ""));
                         cn.put("created_at", DaemonRuntimeCatalog.formatRfc3339(rs.getTimestamp("created_at")));
-                        Timestamp edited = rs.getTimestamp("edited_at");
-                        if (edited != null) {
-                            cn.put("edited_at", DaemonRuntimeCatalog.formatRfc3339(edited));
-                        }
-                        int rev = rs.getInt("revision");
-                        if (rev > 0) {
-                            cn.put("revision", rev);
-                        }
-                        UUID pid = rs.getObject("parent_id", UUID.class);
-                        cn.put("reply_parent_id", (pid != null ? pid : cid).toString());
+                        includeEditedComment(cn, "", resumedAt, rs);
                         return cn;
                     })
                     .list();
@@ -536,12 +643,24 @@ public class DaemonTaskPayloadHydrator {
         }
 
         // Issue snapshot JSON & project resources
-        return jdbc.sql("SELECT title, description, status, priority, assignee_type, assignee_id, project_id FROM issue WHERE id = :id")
+        return jdbc.sql("""
+                SELECT i.title, i.description, i.status, i.priority, i.assignee_type, i.assignee_id,
+                       i.project_id, i.number, w.issue_prefix
+                FROM issue i JOIN workspace w ON w.id=i.workspace_id
+                WHERE i.id=:id AND i.workspace_id=:workspace
+                """)
                 .param("id", task.issueId())
+                .param("workspace", workspaceId)
                 .query((rs, i) -> {
+                    String prefix = rs.getString("issue_prefix");
+                    out.put("issue_identifier", (prefix.isEmpty() ? "#" : prefix + "-") + rs.getInt("number"));
+                    out.put("thread_name", rs.getString("title"));
+                    out.put("issue_status", rs.getString("status"));
+                    putIfNonEmpty(out, "issue_assignee_type", rs.getString("assignee_type"));
+                    putIfNonEmpty(out, "issue_assignee_id", rs.getString("assignee_id"));
                     UUID projectId = rs.getObject("project_id", UUID.class);
                     if (projectId != null) {
-                        hydrateProjectResources(out, workspaceId, projectId);
+                        hydrateProject(out, workspaceId, projectId);
                     }
                     ObjectNode snap = json.createObjectNode();
                     snap.put("title", Objects.toString(rs.getString("title"), ""));
@@ -562,33 +681,45 @@ public class DaemonTaskPayloadHydrator {
                 .orElse(null);
     }
 
-    private void hydrateProjectResources(ObjectNode out, UUID workspaceId, UUID projectId) {
-        List<ObjectNode> resources = jdbc.sql("""
-                SELECT id, type, name, url, description, daemon_id, local_path, execution_mode, branch_prefix
-                FROM project_resource
-                WHERE workspace_id = :ws AND project_id = :pid
-                ORDER BY position ASC, created_at ASC
-                """)
-                .param("ws", workspaceId)
-                .param("pid", projectId)
+    private void hydrateProject(ObjectNode out, UUID workspaceId, UUID projectId) {
+        boolean found = jdbc.sql(PROJECT.statement("GetProjectInWorkspace", "project", "workspace"))
+                .param("workspace", workspaceId).param("project", projectId)
                 .query((rs, i) -> {
-                    ObjectNode r = json.createObjectNode();
-                    r.put("id", rs.getObject("id", UUID.class).toString());
-                    r.put("type", Objects.toString(rs.getString("type"), "repository"));
-                    r.put("name", Objects.toString(rs.getString("name"), ""));
-                    putIfNonEmpty(r, "url", rs.getString("url"));
-                    putIfNonEmpty(r, "description", rs.getString("description"));
-                    putIfNonEmpty(r, "daemon_id", rs.getString("daemon_id"));
-                    putIfNonEmpty(r, "local_path", rs.getString("local_path"));
-                    putIfNonEmpty(r, "execution_mode", rs.getString("execution_mode"));
-                    putIfNonEmpty(r, "branch_prefix", rs.getString("branch_prefix"));
-                    return r;
-                })
-                .list();
-        if (!resources.isEmpty()) {
-            ArrayNode arr = out.putArray("project_resources");
-            resources.forEach(arr::add);
-        }
+                    out.put("project_id", projectId.toString());
+                    out.put("project_title", rs.getString("title"));
+                    putIfNonEmpty(out, "project_description", rs.getString("description"));
+                    out.put("project_archived", rs.getTimestamp("archived_at") != null);
+                    return true;
+                }).optional().orElse(false);
+        if (!found) return;
+        ArrayNode resources = json.createArrayNode();
+        ArrayNode repos = json.createArrayNode();
+        jdbc.sql(PROJECT_RESOURCES.statement("ListProjectResourcesInWorkspace", "project", "workspace"))
+                .param("workspace", workspaceId).param("project", projectId)
+                .query((rs, i) -> {
+                    String kind = rs.getString("resource_type");
+                    JsonNode ref = parseJson(rs.getString("resource_ref"), json.createObjectNode());
+                    ObjectNode resource = resources.addObject().put("id", rs.getString("id")).put("resource_type", kind);
+                    resource.set("resource_ref", ref);
+                    putIfNonEmpty(resource, "label", rs.getString("label"));
+                    if ("github_repo".equals(kind) && !ref.path("url").asText("").isEmpty()) {
+                        ObjectNode repo = repos.addObject().put("url", ref.path("url").asText());
+                        putIfNonEmpty(repo, "ref", ref.path("ref").asText("").strip());
+                        if (ref.path("sparse_paths").isArray()) {
+                            List<String> paths = new ArrayList<>();
+                            ref.path("sparse_paths").forEach(path -> paths.add(path.asText("")));
+                            try {
+                                var normalized = WorkspaceRepoValidator.normalizeSparsePaths(paths);
+                                if (!normalized.isEmpty()) repo.set("sparse_paths", json.valueToTree(normalized));
+                            } catch (IllegalArgumentException ignored) {
+                                // Go retains the repository and drops an invalid sparse checkout.
+                            }
+                        }
+                    }
+                    return true;
+                }).list();
+        if (!resources.isEmpty()) out.set("project_resources", resources);
+        if (!repos.isEmpty()) out.set("repos", repos);
     }
 
     private void hydrateAgentAndWorkspace(
@@ -602,9 +733,10 @@ public class DaemonTaskPayloadHydrator {
                        custom_args, custom_args_sealed, mcp_config, mcp_config_sealed,
                        model, thinking_level, service_tier, disabled_runtime_skills, runtime_config
                 FROM agent
-                WHERE id = :id
+                WHERE id = :id AND workspace_id = :ws
                 """)
                 .param("id", task.agentId())
+                .param("ws", workspaceId)
                 .query((rs, i) -> {
                     ObjectNode agentNode = out.putObject("agent");
                     agentNode.put("id", rs.getObject("id", UUID.class).toString());
@@ -653,11 +785,12 @@ public class DaemonTaskPayloadHydrator {
                 .optional();
 
         // Workspace repos & settings
-        jdbc.sql("SELECT repos, settings FROM workspace WHERE id = :id")
+        jdbc.sql("SELECT repos, settings, slug FROM workspace WHERE id = :id")
                 .param("id", workspaceId)
                 .query((rs, i) -> {
+                    out.put("workspace_slug", rs.getString("slug"));
                     JsonNode reposNode = parseJson(rs.getString("repos"), json.createArrayNode());
-                    out.set("repos", reposNode.isArray() ? reposNode : json.createArrayNode());
+                    if (!out.has("repos")) out.set("repos", reposNode.isArray() ? reposNode : json.createArrayNode());
                     JsonNode settingsNode = parseJson(rs.getString("settings"), json.createObjectNode());
                     out.set("workspace_settings", settingsNode.isObject() ? settingsNode : json.createObjectNode());
                     return true;

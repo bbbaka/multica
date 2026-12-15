@@ -37,6 +37,14 @@ public final class PublicFeatureFlags {
         return feature(env, "composio_mcp_apps");
     }
 
+    public static boolean billingWorkspaceSubscriptions(Environment env) throws IOException {
+        return feature(env, "billing_workspace_subscriptions");
+    }
+
+    public static boolean pluginsV1(Environment env) throws IOException {
+        return feature(env, "plugins_v1");
+    }
+
     // Only the sync handlers use this server-side switch. Anonymous clients never see it in /api/config.
     public static boolean localSearchIndex(Environment env, UUID user, UUID workspace) throws IOException {
         String key = "local_search_index";

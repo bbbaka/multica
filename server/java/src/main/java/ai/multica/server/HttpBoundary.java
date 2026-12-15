@@ -156,7 +156,9 @@ class HttpBoundary extends OncePerRequestFilter {
             return;
         }
         boolean options = request.getMethod().equals("OPTIONS");
-        if ((options || request.getMethod().equals("HEAD")) && !explicitMethod(request, response)) {
+        String uri = request.getRequestURI();
+        boolean plugin = uri.equals("/v1") || uri.startsWith("/v1/");
+        if (!plugin && (options || request.getMethod().equals("HEAD")) && !explicitMethod(request, response)) {
             return;
         }
         if (options) {

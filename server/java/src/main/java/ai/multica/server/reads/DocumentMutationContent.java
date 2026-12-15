@@ -43,6 +43,7 @@ class DocumentMutationContent {
 
     private record Create(String title, String content, String folderId, String visibility, String message) {}
     record Snapshot(String title, String content, String message, String action, Integer actionRef) {}
+    record Writer(UUID workspace, String type, UUID id, UUID taskId, String contributors) {}
 
     @TaskPermission(TaskPermission.Mode.PREFER_TRIGGER_WRITE)
     @PostMapping({"/api/docs", "/api/docs/"})
@@ -60,7 +61,7 @@ class DocumentMutationContent {
                     .param("folder_id", destination.parent()).param("visibility", destination.visibility())
                     .param("owner_id", destination.owner()).param("author_type", author.type()).param("author_id", author.id())
                     .query((rs, i) -> DocReads.doc(rs, rs.getString("content"))).single();
-            insert(author, doc.id(), 1, new Snapshot(title, content, message, "create", null));
+            insert(writer(author), doc.id(), 1, new Snapshot(title, content, message, "create", null));
             recordRevision(doc);
             access.publish(author, "doc:created", doc.visibility(), doc.ownerId(), Map.of("doc", summary(doc)));
             return ResponseEntity.status(201).body(doc);
@@ -75,53 +76,60 @@ class DocumentMutationContent {
                 && current.content().equals(snapshot.content())) {
             return current;
         }
+        return persist(writer(author), current, snapshot);
+    }
+
+    Doc persist(Writer author, Doc current, Snapshot snapshot) {
         int number = current.versionCount();
         if (!merge(author, current, snapshot)) {
             insert(author, current.id(), ++number, snapshot);
         }
-        Doc doc = access.scoped(UPDATE, author).param("id", current.id()).param("title", snapshot.title())
+        Doc doc = jdbc.sql(UPDATE).param("workspace_id", author.workspace()).param("id", current.id()).param("title", snapshot.title())
                 .param("content", snapshot.content()).param("version_count", number)
                 .param("updated_by_type", author.type()).param("updated_by_id", author.id())
                 .query((rs, i) -> DocReads.doc(rs, rs.getString("content"))).single();
         recordRevision(doc);
-        access.publish(author, "doc:updated", doc.visibility(), doc.ownerId(), Map.of("doc", summary(doc), "version", number));
+        access.publish(author.workspace(), author.type(), author.id(), "doc:updated", doc.visibility(), doc.ownerId(),
+                Map.of("doc", summary(doc), "version", number));
         return doc;
     }
 
-    private boolean merge(Author author, Doc current, Snapshot snapshot) {
+    private boolean merge(Writer author, Doc current, Snapshot snapshot) {
         if (!"edit".equals(snapshot.action()) || !snapshot.message().isEmpty()) {
             return false;
         }
-        var merge = jdbc.sql(author.task() == null ? MERGE_MEMBER : MERGE_AGENT)
+        boolean member = "member".equals(author.type()) && author.taskId() == null;
+        var merge = jdbc.sql(member ? MERGE_MEMBER : MERGE_AGENT)
                 .param("doc_id", current.id()).param("number", current.versionCount())
                 .param("title", snapshot.title()).param("content", snapshot.content());
-        if (author.task() == null) {
-            merge.param("contributors", contributors(author));
+        if (member) {
+            merge.param("contributors", author.contributors());
         } else {
             merge.param("author_type", author.type()).param("author_id", author.id()).param("task_id", author.taskId());
         }
         return merge.update() == 1;
     }
 
-    private void insert(Author author, UUID id, int number, Snapshot snapshot) {
+    private void insert(Writer author, UUID id, int number, Snapshot snapshot) {
         UUID issue = null;
-        if (author.task() != null) {
+        if (author.taskId() != null) {
             issue = jdbc.sql("""
                     SELECT q.issue_id FROM agent_task_queue q JOIN agent a ON a.id = q.agent_id
                     WHERE q.id = ? AND q.agent_id = ? AND a.workspace_id = ?
                     """).param(author.taskId()).param(author.id()).param(author.workspace())
                     .query(UUID.class).optional().orElse(null);
         }
-        access.scoped(INSERT_VERSION, author).param("doc_id", id).param("number", number)
+        jdbc.sql(INSERT_VERSION).param("workspace_id", author.workspace()).param("doc_id", id).param("number", number)
                 .param("title", snapshot.title()).param("content", snapshot.content()).param("message", snapshot.message())
                 .param("action", snapshot.action()).param("action_ref", snapshot.actionRef())
                 .param("author_type", author.type()).param("author_id", author.id())
-                .param("task_id", author.taskId()).param("issue_id", issue).param("contributors", contributors(author))
+                .param("task_id", author.taskId()).param("issue_id", issue).param("contributors", author.contributors())
                 .query((rs, i) -> rs.getInt("number")).single();
     }
 
-    private String contributors(Author author) {
-        return json.valueToTree(List.of(new DocumentHistory.Contributor(author.type(), author.id().toString()))).toString();
+    private Writer writer(Author author) {
+        String contributors = json.valueToTree(List.of(new DocumentHistory.Contributor(author.type(), author.id().toString()))).toString();
+        return new Writer(author.workspace(), author.type(), author.id(), author.taskId(), contributors);
     }
 
     private void recordRevision(Doc doc) {

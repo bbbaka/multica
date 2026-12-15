@@ -596,23 +596,42 @@ public class DaemonLifecycleAndWorkspaceService {
                 batchImports);
     }
 
-    public record DeregisterRequest(String runtime_id) {}
+    public record DeregisterRequest(List<String> runtime_ids, Map<String, JsonNode> offline_reasons) {}
 
     public Map<String, String> deregisterDaemon(DaemonPrincipal principal, DeregisterRequest req) {
-        if (req == null || req.runtime_id() == null || req.runtime_id().isBlank()) {
-            throw new DaemonApiException(400, "runtime_id is required");
+        if (req == null || req.runtime_ids() == null || req.runtime_ids().isEmpty()) {
+            throw new DaemonApiException(400, "runtime_ids is required");
         }
-        RuntimeRow rt = access.requireDaemonRuntimeAccess(principal, req.runtime_id());
-        jdbc.sql(SET_RUNTIME_OFFLINE).param("id", rt.id()).update();
-        stores.forgetLiveness(rt.id());
-        WorkspaceEvent.publish(events, new WorkspaceEvent(
-                "daemon:register",
-                rt.workspaceId(),
-                "system",
-                null,
-                Map.of("runtime_id", rt.id().toString(), "action", "deregister"),
-                null));
-        return Map.of("status", "offline");
+        Map<UUID, String> ids = new LinkedHashMap<>();
+        for (String id : req.runtime_ids()) {
+            ids.put(DaemonAccessService.parseUuidOrBadRequest(id, "runtime_ids"), id);
+        }
+        List<RuntimeRow> runtimes = jdbc.sql(RUNTIME_SQL.statement("GetAgentRuntimes"))
+                .param("ids", new SqlArrayValue("uuid", ids.keySet().toArray()))
+                .query((rs, i) -> RuntimeRow.fromResultSet(rs)).list();
+        Set<UUID> affected = new LinkedHashSet<>();
+        for (RuntimeRow rt : runtimes) {
+            if (!access.verifyDaemonRuntimeAuthorized(principal, rt.workspaceId(), rt.daemonId(), rt.ownerId())) continue;
+            JsonNode reason = req.offline_reasons() == null ? null : req.offline_reasons().get(ids.get(rt.id()));
+            try {
+                if (reason == null) {
+                    jdbc.sql(SET_RUNTIME_OFFLINE).param("id", rt.id()).update();
+                } else {
+                    jdbc.sql(SET_RUNTIME_OFFLINE_REASON).param("id", rt.id())
+                            .param("offline_reason", reason.toString(), Types.OTHER).update();
+                }
+                stores.forgetLiveness(rt.id());
+                affected.add(rt.workspaceId());
+            } catch (DataAccessException error) {
+                org.slf4j.LoggerFactory.getLogger(DaemonLifecycleAndWorkspaceService.class)
+                        .warn("Runtime deregistration failed for {} ({})", rt.id(), error.getClass().getSimpleName());
+            }
+        }
+        for (UUID workspace : affected) {
+            WorkspaceEvent.publish(events, new WorkspaceEvent(
+                    "daemon:register", workspace, "system", null, Map.of("action", "deregister"), null));
+        }
+        return Map.of("status", "ok");
     }
 
     // =========================================================================

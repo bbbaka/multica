@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -150,6 +152,30 @@ public class RuntimeRedisStores {
                 redis.delete("mul:runtime:hb:" + runtimeId);
             } catch (RuntimeException ignored) {
             }
+        }
+    }
+
+    // Pipeline independent GETs because heartbeat keys do not share a Redis Cluster slot.
+    // As in the Go sweeper, a failed batch leaves the PostgreSQL freshness check authoritative.
+    Set<UUID> liveRuntimeIds(List<UUID> candidates) {
+        if (!useRedis || candidates.isEmpty()) return Set.of();
+        try {
+            List<Object> values = redis.executePipelined((RedisCallback<Object>) connection -> {
+                for (UUID id : candidates) {
+                    connection.stringCommands().get(redis.getStringSerializer().serialize("mul:runtime:hb:" + id));
+                }
+                return null;
+            });
+            if (values.size() != candidates.size()) return Set.of();
+            Set<UUID> live = new HashSet<>();
+            for (int i = 0; i < values.size(); i++) {
+                if (values.get(i) != null) live.add(candidates.get(i));
+            }
+            return live;
+        } catch (RuntimeException e) {
+            org.slf4j.LoggerFactory.getLogger(RuntimeRedisStores.class)
+                    .warn("Runtime heartbeat read failed, using database freshness ({})", e.getClass().getSimpleName());
+            return Set.of();
         }
     }
 

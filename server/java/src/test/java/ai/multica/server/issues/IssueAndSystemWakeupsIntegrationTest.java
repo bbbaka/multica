@@ -47,7 +47,13 @@ class IssueAndSystemWakeupsIntegrationTest extends IssuesTestFixtureSupport {
                 201);
         String issueId = issue.path("id").asText();
 
-        // 1. POST /api/issues/{id}/wakeups (cron + issue_field condition) -> 201
+        // Conditions belong to event rules. An incompatible schedule must not create a subscription.
+        exchangeJson(post("/api/issues/" + issueId + "/wakeups"), ownerToken, ws,
+                Map.of("agent_id", agent.toString(), "instruction", "Check deployment metrics", "kind", "cron",
+                        "cron_expression", "*/15 * * * *",
+                        "condition", Map.of("type", "issue_field", "field", "status", "value", "in_progress")), 400);
+
+        // 1. POST /api/issues/{id}/wakeups (cron) -> 201
         JsonNode created = exchangeJson(
                 post("/api/issues/" + issueId + "/wakeups"),
                 ownerToken,
@@ -57,8 +63,7 @@ class IssueAndSystemWakeupsIntegrationTest extends IssuesTestFixtureSupport {
                         "instruction", "Check deployment metrics",
                         "kind", "cron",
                         "cron_expression", "*/15 * * * *",
-                        "timezone", "UTC",
-                        "condition", Map.of("type", "issue_field", "field", "priority", "equals", "urgent")),
+                        "timezone", "UTC"),
                 201);
         String wakeupId = created.path("id").asText();
         assertThat(created.path("kind").asText()).isEqualTo("cron");
@@ -139,11 +144,13 @@ class IssueAndSystemWakeupsIntegrationTest extends IssuesTestFixtureSupport {
                 200);
         assertThat(disabled.path("enabled").asBoolean()).isFalse();
 
+        exchangeJson(post("/api/issues/" + issueId + "/wakeups/" + wakeupId + "/enable"),
+                ownerToken, ws, Map.of(), 400);
         JsonNode enabled = exchangeJson(
                 post("/api/issues/" + issueId + "/wakeups/" + wakeupId + "/enable"),
                 ownerToken,
                 ws,
-                Map.of(),
+                Map.of("revision", disabled.path("revision").asLong()),
                 200);
         assertThat(enabled.path("enabled").asBoolean()).isTrue();
 

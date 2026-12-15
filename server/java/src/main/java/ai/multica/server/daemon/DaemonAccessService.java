@@ -3,16 +3,15 @@ package ai.multica.server.daemon;
 import ai.multica.server.auth.Authentication;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.auth.TaskActor;
-import ai.multica.server.config.PublicFeatureFlags;
 import ai.multica.server.daemon.DaemonModels.DaemonApiException;
 import ai.multica.server.daemon.DaemonModels.RuntimeRow;
+import ai.multica.server.plugins.ProblemResponses;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.tasks.TaskRecord;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -300,11 +299,14 @@ public class DaemonAccessService {
                         .orElse(null);
             }
             if (task.docId() != null) {
-                return jdbc.sql("SELECT workspace_id FROM document WHERE id = :id")
-                        .param("id", task.docId())
-                        .query(UUID.class)
-                        .optional()
-                        .orElse(null);
+                // Doc tasks retain workspace scope in their stamped context after deletion.
+                return jdbc.sql("""
+                        SELECT COALESCE(d.workspace_id::text,
+                            CASE WHEN t.context->>'type'='doc_comment' THEN t.context->>'workspace_id' END)
+                        FROM agent_task_queue t LEFT JOIN doc d ON d.id=t.doc_id
+                        WHERE t.id=:id
+                        """)
+                        .param("id", task.id()).query(String.class).optional().map(ReadContext::parseId).orElse(null);
             }
             return jdbc.sql("SELECT workspace_id FROM agent WHERE id = :id")
                     .param("id", task.agentId())
@@ -432,17 +434,12 @@ public class DaemonAccessService {
     }
 
     public boolean isPluginsV1Enabled() {
-        String raw = env == null ? null : env.getProperty("FF_PLUGINS_V1");
-        if (raw != null) {
-            String v = raw.strip().toLowerCase(Locale.ROOT);
-            return !v.isEmpty() && !"false".equals(v) && !"0".equals(v) && !"off".equals(v) && !"no".equals(v);
-        }
-        return false;
+        return ProblemResponses.pluginsV1Enabled(env);
     }
 
     public void requirePluginsV1() {
         if (!isPluginsV1Enabled()) {
-            throw new DaemonApiException(404, "not found");
+            throw new DaemonApiException(403, "Plugin management is not enabled", "plugin_api_disabled");
         }
     }
 

@@ -48,6 +48,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class TaskQueueService {
     public static final int TRIGGER_SUMMARY_MAX_RUNES = 200;
 
+    private static final String CREATE_WAKEUP_TASK = SqlcQueries.load("wakeup.sql").statement("CreateWakeupTask");
     private static final SqlcQueries AGENT_SQL = SqlcQueries.load("agent.sql");
     private static final SqlcQueries CHAT_SQL = SqlcQueries.load("chat.sql");
     private static final SqlcQueries CHAT_CANCEL_SQL = SqlcQueries.load("chat_cancel.sql");
@@ -271,6 +272,77 @@ public class TaskQueueService {
     // =========================================================================
     // 1. Enqueue Paths (MUL-9501 Lock Order: agent -> lock_task_owner_rows)
     // =========================================================================
+
+    /** Resolve the run identity inside the same transaction that consumes wakeup inputs. */
+    public TaskAttribution resolveWakeupAttribution(
+            UUID workspaceId, UUID issueId, UUID agentId, UUID creatorId, UUID sourceTaskId, UUID wakeupId) {
+        IssueRow issue = loadIssueInWorkspace(workspaceId, issueId);
+        AgentRow agent = loadAvailableAgentInWorkspace(workspaceId, agentId);
+        TaskAttribution principal = creatorId == null
+                ? attributionResolver.resolveForIssueTask(workspaceId, issue, agent, null, null, false)
+                : new TaskAttribution(creatorId, creatorId, TaskAttribution.SOURCE_TRIGGER_OWNER,
+                        null, null, sourceTaskId, null);
+        attributionResolver.guardRunProjectAccess(workspaceId, issue.projectId(), principal, agent.ownerId());
+        return new TaskAttribution(principal.originatorUserId(), principal.accountableUserId(),
+                principal.source(), "issue_wakeup", wakeupId, principal.delegatedFromTaskId(), principal.ruleVersionId());
+    }
+
+    /** The caller holds the agent, owner rows, issue and rule locks, in that order. */
+    public TaskRecord createWakeupTask(
+            IssueTaskEnqueueRequest request, TaskAttribution attribution, String summary, String context) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("A wakeup must be queued with its receipt");
+        }
+        UUID workspaceId = request.workspaceId();
+        IssueRow issue = loadIssueInWorkspace(workspaceId, request.issueId());
+        AgentRow agent = loadAvailableAgentInWorkspace(workspaceId, request.agentId());
+        attributionResolver.guardRunProjectAccess(workspaceId, issue.projectId(), attribution, agent.ownerId());
+        UUID usage = request.squadId();
+        if (usage == null && attribution.delegatedFromTaskId() != null) {
+            usage = jdbc.sql("SELECT usage_squad_id FROM agent_task_queue WHERE id=? AND issue_id=?")
+                    .params(attribution.delegatedFromTaskId(), issue.id()).query(UUID.class).optional().orElse(null);
+        }
+        if (usage == null && !TaskAttribution.SOURCE_TRIGGER_OWNER.equals(attribution.source())) {
+            usage = attributionResolver.resolveInheritedSquadId(workspaceId, issue, null, null);
+        }
+        SealedOverlay overlay = sealRuntimeOverlay(workspaceId, attribution, agent);
+        TaskRecord task = bindIssueEnqueueParams(jdbc.sql(CREATE_WAKEUP_TASK), UuidV7.next(), agent, issue.id(),
+                        priorityToInt(issue.priority()), request, usage, resolveIssueReviewHeadSha(issue.id()),
+                        summary, attribution, overlay)
+                .param("wakeup_context", context, Types.OTHER)
+                .query((rs, i) -> TaskRecord.fromResultSet(rs)).single();
+        publishQueuedTaskPostCommit(workspaceId, task);
+        return task;
+    }
+
+    /** Preserve the failed delegation's human attribution when resuming the coordinator. */
+    public TaskRecord createDelegatedRecoveryTask(
+            IssueTaskEnqueueRequest request, TaskAttribution attribution, String summary, UUID sourceTaskId) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Recovery must be queued under the failed task lock");
+        }
+        UUID workspaceId = request.workspaceId();
+        AgentRow agent = lockAvailableAgentForEnqueue(request.agentId(), workspaceId);
+        IssueRow issue = loadIssueInWorkspace(workspaceId, request.issueId());
+        attributionResolver.guardRunProjectAccess(workspaceId, issue.projectId(), attribution, agent.ownerId());
+        UUID usage = request.squadId();
+        if (usage == null) {
+            usage = jdbc.sql("SELECT usage_squad_id FROM agent_task_queue WHERE id=? AND issue_id=?")
+                    .params(sourceTaskId, issue.id()).query(UUID.class).optional().orElse(null);
+        }
+        if (usage == null) usage = attributionResolver.resolveInheritedSquadId(workspaceId, issue, null, null);
+        SealedOverlay overlay = sealRuntimeOverlay(workspaceId, attribution, agent);
+        TaskRecord task = bindIssueEnqueueParams(jdbc.sql(CREATE_AGENT_TASK), UuidV7.next(), agent, issue.id(),
+                        priorityToInt(issue.priority()), request, usage, resolveIssueReviewHeadSha(issue.id()),
+                        summary, attribution, overlay)
+                .param("workflow_step", null, Types.VARCHAR)
+                .param("workflow_handoff_revision", null, Types.BIGINT)
+                .param("fresh_rerun", false)
+                .param("fire_at", null, Types.TIMESTAMP_WITH_TIMEZONE)
+                .query((rs, i) -> TaskRecord.fromResultSet(rs)).single();
+        publishQueuedTaskPostCommit(workspaceId, task);
+        return task;
+    }
 
     public TaskRecord enqueueIssueTask(IssueTaskEnqueueRequest req) {
         if (req.workspaceId() == null || req.issueId() == null || req.agentId() == null) {

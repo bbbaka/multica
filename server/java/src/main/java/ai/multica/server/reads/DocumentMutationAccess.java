@@ -143,10 +143,15 @@ class DocumentMutationAccess {
     }
 
     void publish(Author author, String event, String visibility, UUID owner, Map<String, Object> payload) {
+        publish(author.workspace(), author.type(), author.id(), event, visibility, owner, payload);
+    }
+
+    void publish(UUID workspace, String actorType, UUID actorId, String event, String visibility, UUID owner,
+                 Map<String, Object> payload) {
         if ("private".equals(visibility) && owner == null) {
             throw new Failure(500, "missing private owner");
         }
-        WorkspaceEvent.publish(events, new WorkspaceEvent(event, author.workspace(), author.type(), author.id(),
+        WorkspaceEvent.publish(events, new WorkspaceEvent(event, workspace, actorType, actorId,
                 payload, "private".equals(visibility) ? owner : null));
     }
 }

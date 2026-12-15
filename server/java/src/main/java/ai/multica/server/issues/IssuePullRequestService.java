@@ -1,5 +1,6 @@
 package ai.multica.server.issues;
 
+import ai.multica.server.channels.GitHubSnapshotRefresh;
 import ai.multica.server.issues.IssueActorSupport.Actor;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
 import ai.multica.server.issues.IssueWakeupSupport.CancelledWakeupTask;
@@ -84,6 +85,7 @@ class IssuePullRequestService {
     private final IssueDomainProjection projection;
     private final IssueWorkflowSupport workflows;
     private final IssueWakeupSupport wakeups;
+    private final GitHubSnapshotRefresh snapshots;
 
     IssuePullRequestService(
             JdbcClient jdbc,
@@ -92,7 +94,8 @@ class IssuePullRequestService {
             IssueActorSupport actors,
             IssueDomainProjection projection,
             IssueWorkflowSupport workflows,
-            IssueWakeupSupport wakeups) {
+            IssueWakeupSupport wakeups,
+            GitHubSnapshotRefresh snapshots) {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.json = json;
@@ -100,6 +103,7 @@ class IssuePullRequestService {
         this.projection = projection;
         this.workflows = workflows;
         this.wakeups = wakeups;
+        this.snapshots = snapshots;
     }
 
     record IssuePullRequestSummaryView(
@@ -685,9 +689,10 @@ class IssuePullRequestService {
 
     private PullRequestCardView mapGitHubPrRow(ResultSet rs, String identifier) throws SQLException {
         String headSha = Objects.toString(rs.getString("head_sha"), "");
+        snapshots.enqueueView(rs);
         String snapHeadSha = Objects.toString(rs.getString("snapshot_head_sha"), "");
         Timestamp fetchedAt = rs.getTimestamp("snapshot_fetched_at");
-        boolean snapshotAvailable = fetchedAt != null && !snapHeadSha.isEmpty() && snapHeadSha.equals(headSha);
+        boolean snapshotAvailable = snapshots.configured() && fetchedAt != null && !snapHeadSha.isEmpty() && snapHeadSha.equals(headSha);
         String state = rs.getString("state");
         boolean stale = snapshotAvailable
                 && ("open".equals(state) || "draft".equals(state))

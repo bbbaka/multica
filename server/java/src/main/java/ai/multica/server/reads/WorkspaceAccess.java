@@ -24,7 +24,7 @@ public class WorkspaceAccess {
             "workspace", "workspace-members", "workspace-invitations", "share-links", "workspace-pin", "revoke-invitation", "workspace-mcp",
             "workspace-features", "workspace-limit", "workspace-leave", "workspace-admin", "workspace-owner",
             "workspace-guest-projects", "workspace-plugins", "workspace-channels", "workspace-runtimes",
-            "workspace-qoder", "workspace-github", "workspace-vcs");
+            "workspace-qoder", "workspace-github", "workspace-vcs", "apps-workspace");
     private static final Set<String> PROJECT_READS = Set.of(
             "workspace-members", "workspace-invitations", "labels", "project-members", "project-progress",
             "issue-unread", "issue-subscriptions", "issue-details", "issue-subscribers",

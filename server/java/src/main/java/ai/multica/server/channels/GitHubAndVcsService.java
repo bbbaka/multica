@@ -82,6 +82,7 @@ public class GitHubAndVcsService {
     private final Accounts accounts;
     private final SessionTokens sessionTokens;
     private final CloudClient cloudClient;
+    private final GitHubSnapshotRefresh snapshots;
     private final Environment env;
     private final ApplicationEventPublisher events;
     private final HttpClient httpClient;
@@ -94,12 +95,14 @@ public class GitHubAndVcsService {
             Accounts accounts,
             SessionTokens sessionTokens,
             CloudClient cloudClient,
+            GitHubSnapshotRefresh snapshots,
             Environment env,
             ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.accounts = accounts;
         this.sessionTokens = sessionTokens;
         this.cloudClient = cloudClient;
+        this.snapshots = snapshots;
         this.env = env;
         this.events = events;
         this.httpClient = HttpClient.newBuilder()
@@ -526,19 +529,115 @@ public class GitHubAndVcsService {
         if (userToken == null) {
             return "verification_failed";
         }
+        long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
         try {
-            JsonNode instsJson = getGitHubApiJson("/user/installations?per_page=100", userToken);
-            if (instsJson == null || !instsJson.path("installations").isArray()) {
-                return "verification_failed";
-            }
-            for (JsonNode item : instsJson.path("installations")) {
-                if (item.path("id").asLong(0L) == installationId) {
-                    return null;
+            for (int page = 1; page <= 20; page++) {
+                var response = ownershipJson("/user/installations?per_page=100&page=" + page, userToken, deadline);
+                var installations = response.path("installations");
+                if (!installations.isArray()) return "verification_failed";
+                for (JsonNode item : installations) {
+                    if (item.path("id").asLong() != installationId) continue;
+                    JsonNode account = item.path("account");
+                    switch (account.path("type").asText("")) {
+                        case "User" -> {
+                            long user = ownershipJson("/user", userToken, deadline).path("id").asLong();
+                            if (user > 0 && user == account.path("id").asLong()) return null;
+                        }
+                        case "Organization" -> {
+                            var managed = repositoryIds("/user/installations/" + installationId + "/repositories",
+                                    userToken, true, deadline);
+                            if (managed.isEmpty()) return "installation_not_authorized";
+                            var token = installationReadToken(installationId, remaining(deadline));
+                            try {
+                                var covered = repositoryIds("/installation/repositories", token.value(), false, deadline);
+                                if (managed.equals(covered)) return null;
+                            } finally {
+                                revokeReadToken(token.value());
+                            }
+                        }
+                    }
+                    return "installation_not_authorized";
                 }
+                if (installations.size() < 100) break;
             }
-            return "unauthorized_installation";
+            return "installation_not_authorized";
+        } catch (IOException | GeneralSecurityException e) {
+            return "verification_failed";
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "verification_failed";
         } finally {
             revokeGitHubUserOAuthToken(clientId, clientSecret, userToken);
+        }
+    }
+
+    private static Duration remaining(long deadline) throws IOException {
+        long nanos = deadline - System.nanoTime();
+        if (nanos <= 0) throw new IOException("Installation verification deadline exceeded");
+        return Duration.ofNanos(nanos);
+    }
+
+    private JsonNode ownershipJson(String path, String token, long deadline) throws IOException {
+        JsonNode data = getGitHubApiJson(path, token, remaining(deadline));
+        if (data == null) throw new IOException("Installation verification failed");
+        return data;
+    }
+
+    // A collaborator can see an installation. Binding it requires admin rights over its complete repository set.
+    private Set<Long> repositoryIds(String path, String token, boolean requireAdmin, long deadline) throws IOException {
+        Set<Long> ids = new LinkedHashSet<>();
+        long total = -1;
+        for (int page = 1; page <= 20; page++) {
+            var response = ownershipJson(path + "?per_page=100&page=" + page, token, deadline);
+            var count = response.path("total_count");
+            var repositories = response.path("repositories");
+            if (!count.isIntegralNumber() || count.asLong() <= 0 || (total >= 0 && total != count.asLong())
+                    || !repositories.isArray() || repositories.isEmpty()) return Set.of();
+            total = count.asLong();
+            for (JsonNode repo : repositories) {
+                long id = repo.path("id").asLong();
+                if (id <= 0 || !ids.add(id) || (requireAdmin && !repo.at("/permissions/admin").booleanValue())) return Set.of();
+            }
+            if (ids.size() == total) return ids;
+            if (ids.size() > total) return Set.of();
+        }
+        return Set.of();
+    }
+
+    private record ReadToken(String value, String selection) {}
+
+    private ReadToken installationReadToken(long id, Duration timeout)
+            throws IOException, GeneralSecurityException, InterruptedException {
+        String appJwt = ChannelCryptoSupport.signGitHubAppJwt(ChannelCryptoSupport.prop(env, "GITHUB_APP_ID"),
+                ChannelCryptoSupport.prop(env, "GITHUB_APP_PRIVATE_KEY"), Instant.now());
+        if (appJwt.isEmpty()) throw new IOException("GitHub App not configured");
+        var request = HttpRequest.newBuilder(URI.create(githubApiBase() + "/app/installations/" + id + "/access_tokens"))
+                .timeout(timeout)
+                .header("Accept", "application/vnd.github+json")
+                .header("Authorization", "Bearer " + appJwt)
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(ChannelCryptoSupport.JSON.writeValueAsBytes(
+                        Map.of("permissions", Map.of("metadata", "read")))))
+                .build();
+        var response = httpClient.send(request, ChannelHttp.bounded(4 << 20, timeout));
+        if (response.statusCode() != 201) throw new IOException("GitHub installation token unavailable");
+        JsonNode data = ChannelCryptoSupport.JSON.readTree(response.body());
+        String token = data.path("token").asText("").strip();
+        if (token.isEmpty()) throw new IOException("GitHub installation token missing");
+        return new ReadToken(token, data.path("repository_selection").asText("").strip());
+    }
+
+    private void revokeReadToken(String token) {
+        try {
+            var request = HttpRequest.newBuilder(URI.create(githubApiBase() + "/installation/token"))
+                    .timeout(Duration.ofSeconds(5)).header("Accept", "application/vnd.github+json")
+                    .header("Authorization", "Bearer " + token).DELETE().build();
+            httpClient.send(request, HttpResponse.BodyHandlers.discarding());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException ignored) {
+            // Revocation is best effort.
         }
     }
 
@@ -588,21 +687,22 @@ public class GitHubAndVcsService {
 
     private String exchangeGitHubOAuthCode(String clientId, String clientSecret, String code) {
         try {
-            byte[] payload = ChannelCryptoSupport.JSON.writeValueAsBytes(
-                    Map.of("client_id", clientId, "client_secret", clientSecret, "code", code));
+            String payload = "client_id=" + URLEncoder.encode(clientId, StandardCharsets.UTF_8)
+                    + "&client_secret=" + URLEncoder.encode(clientSecret, StandardCharsets.UTF_8)
+                    + "&code=" + URLEncoder.encode(code, StandardCharsets.UTF_8);
             HttpRequest req = HttpRequest.newBuilder(URI.create(githubOAuthBase() + "/login/oauth/access_token"))
                     .timeout(Duration.ofSeconds(10))
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", "application/x-www-form-urlencoded")
                     .header("Accept", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
+                    .POST(HttpRequest.BodyPublishers.ofString(payload))
                     .build();
-            HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            var resp = httpClient.send(req, ChannelHttp.bounded(4 << 20, Duration.ofSeconds(10)));
             if (resp.statusCode() != 200) {
                 return null;
             }
             JsonNode json = ChannelCryptoSupport.JSON.readTree(resp.body());
             String token = json.path("access_token").asText("").strip();
-            return token.isEmpty() ? null : token;
+            return token.isEmpty() || !json.path("error").asText("").isEmpty() ? null : token;
         } catch (Exception e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -612,14 +712,19 @@ public class GitHubAndVcsService {
     }
 
     private JsonNode getGitHubApiJson(String pathAndQuery, String bearerToken) {
+        return getGitHubApiJson(pathAndQuery, bearerToken, Duration.ofSeconds(10));
+    }
+
+    private JsonNode getGitHubApiJson(String pathAndQuery, String bearerToken, Duration timeout) {
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(githubApiBase() + pathAndQuery))
-                    .timeout(Duration.ofSeconds(10))
+                    .timeout(timeout)
+                    .header("X-GitHub-Api-Version", "2022-11-28")
                     .header("Accept", "application/vnd.github+json")
                     .header("Authorization", "Bearer " + bearerToken)
                     .GET()
                     .build();
-            HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = httpClient.send(req, ChannelHttp.bounded(4 << 20, timeout));
             if (resp.statusCode() != 200) {
                 return null;
             }
@@ -674,48 +779,17 @@ public class GitHubAndVcsService {
         int page = parsePageParam(request.getParameter("page"), 1, 1, 100_000, "page");
         int perPage = parsePageParam(request.getParameter("per_page"), 100, 1, 100, "per_page");
 
-        String appId = ChannelCryptoSupport.prop(env, "GITHUB_APP_ID");
-        String pemKey = ChannelCryptoSupport.prop(env, "GITHUB_APP_PRIVATE_KEY");
-        String appJwt;
+        ReadToken token = null;
         try {
-            appJwt = ChannelCryptoSupport.signGitHubAppJwt(appId, pemKey, Instant.now());
-        } catch (GeneralSecurityException e) {
-            throw new ChannelApiException(502, "failed to list github repositories");
-        }
-
-        long ghInstId = rows.get(0).installationId();
-        String instToken = null;
-        String repoSelection = null;
-        try {
-            byte[] tokenReqBody = ChannelCryptoSupport.JSON.writeValueAsBytes(
-                    Map.of("permissions", Map.of("metadata", "read")));
-            HttpRequest tokenReq = HttpRequest.newBuilder(
-                            URI.create(githubApiBase() + "/app/installations/" + ghInstId + "/access_tokens"))
-                    .timeout(Duration.ofSeconds(10))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("Authorization", "Bearer " + appJwt)
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(tokenReqBody))
-                    .build();
-            HttpResponse<byte[]> tokenResp = httpClient.send(tokenReq, HttpResponse.BodyHandlers.ofByteArray());
-            if (tokenResp.statusCode() < 200 || tokenResp.statusCode() >= 300) {
-                throw new ChannelApiException(502, "failed to list github repositories");
-            }
-            JsonNode tokenJson = ChannelCryptoSupport.JSON.readTree(tokenResp.body());
-            instToken = tokenJson.path("token").asText("").strip();
-            repoSelection = tokenJson.path("repository_selection").asText("").strip();
-            if (instToken.isEmpty()) {
-                throw new ChannelApiException(502, "failed to list github repositories");
-            }
-
+            token = installationReadToken(rows.get(0).installationId(), Duration.ofSeconds(10));
             JsonNode reposJson = getGitHubApiJson(
-                    "/installation/repositories?page=" + page + "&per_page=" + perPage, instToken);
+                    "/installation/repositories?page=" + page + "&per_page=" + perPage, token.value());
             if (reposJson == null) {
                 throw new ChannelApiException(502, "failed to list github repositories");
             }
 
             int totalCount = reposJson.path("total_count").asInt(0);
-            String selection = reposJson.path("repository_selection").asText(repoSelection).strip();
+            String selection = reposJson.path("repository_selection").asText(token.selection()).strip();
             List<Map<String, Object>> repos = new ArrayList<>();
             for (JsonNode r : reposJson.path("repositories")) {
                 Map<String, Object> item = new LinkedHashMap<>();
@@ -747,19 +821,7 @@ public class GitHubAndVcsService {
             }
             throw new ChannelApiException(502, "failed to list github repositories");
         } finally {
-            if (instToken != null && !instToken.isEmpty()) {
-                try {
-                    HttpRequest revokeReq = HttpRequest.newBuilder(URI.create(githubApiBase() + "/installation/token"))
-                            .timeout(Duration.ofSeconds(5))
-                            .header("Accept", "application/vnd.github+json")
-                            .header("Authorization", "Bearer " + instToken)
-                            .DELETE()
-                            .build();
-                    httpClient.send(revokeReq, HttpResponse.BodyHandlers.discarding());
-                } catch (Exception ignored) {
-                    // Best effort.
-                }
-            }
+            if (token != null) revokeReadToken(token.value());
         }
     }
 
@@ -1055,8 +1117,9 @@ public class GitHubAndVcsService {
                 processGitHubInstallationWebhook(body);
             } else if ("pull_request".equals(ghEvent)) {
                 processGitHubPullRequestWebhook(body);
+            } else if (snapshots.enabled() && Set.of("check_suite", "check_run", "status", "workflow_run").contains(ghEvent)) {
+                snapshots.onCiEvent(ChannelCryptoSupport.JSON.readTree(body));
             }
-            // check_suite / check_run / status / workflow_run and other events are acknowledged 202.
         } catch (Exception e) {
             LOG.warn("github webhook processing failed for event={}", ghEvent, e);
         }
@@ -1206,7 +1269,8 @@ public class GitHubAndVcsService {
                     .findFirst()
                     .orElse("");
 
-            List<UUID> upserted = jdbc.sql("""
+            record UpdatedPr(UUID id, String mergeableState, boolean snapshotAvailable) {}
+            List<UpdatedPr> upserted = jdbc.sql("""
                     INSERT INTO github_pull_request (
                         workspace_id, installation_id, repo_owner, repo_name, pr_number,
                         title, state, html_url, branch, author_login, author_avatar_url,
@@ -1235,7 +1299,7 @@ public class GitHubAndVcsService {
                         changed_files = EXCLUDED.changed_files,
                         updated_at = now()
                     WHERE EXCLUDED.pr_updated_at >= github_pull_request.pr_updated_at
-                    RETURNING id
+                    RETURNING id, mergeable_state, snapshot_fetched_at, head_sha, snapshot_head_sha
                     """)
                     .params(
                             wsId,
@@ -1259,12 +1323,16 @@ public class GitHubAndVcsService {
                             deletions,
                             changedFiles,
                             clearMergeable)
-                    .query((rs, r) -> rs.getObject("id", UUID.class))
+                    .query((rs, r) -> new UpdatedPr(rs.getObject("id", UUID.class), rs.getString("mergeable_state"),
+                            snapshots.configured() && rs.getTimestamp("snapshot_fetched_at") != null
+                                    && rs.getString("head_sha") != null && !rs.getString("head_sha").isEmpty()
+                                    && rs.getString("head_sha").equals(rs.getString("snapshot_head_sha"))))
                     .list();
             if (upserted.isEmpty()) {
                 continue;
             }
-            UUID prId = upserted.get(0);
+            var stored = upserted.getFirst();
+            UUID prId = stored.id();
 
             List<String> linkedIssueIds = reconcileAndAutoCompletePr(
                     wsId, prId, state, prevState, claimedIdents, true);
@@ -1286,10 +1354,11 @@ public class GitHubAndVcsService {
                     closedAt,
                     prCreatedAt,
                     prUpdatedAt,
-                    mergeableState,
+                    stored.mergeableState(),
                     additions,
                     deletions,
                     changedFiles);
+            prResp.put("snapshot_available", stored.snapshotAvailable());
             WorkspaceEvent.publish(
                     events,
                     new WorkspaceEvent(
@@ -1300,6 +1369,7 @@ public class GitHubAndVcsService {
                             Map.of("pull_request", prResp, "linked_issue_ids", linkedIssueIds),
                             null));
         }
+        snapshots.onPullRequest(instId, repoOwner, repoName, prNumber, merged && "closed".equals(action));
     }
 
     // ── 2.4.2 Public Self-Hosted VCS Webhook (POST /api/webhooks/vcs/{connectionId}) ──
@@ -2000,7 +2070,7 @@ public class GitHubAndVcsService {
         }
     }
 
-    private static Map<String, Object> buildPullRequestBroadcastPayload(
+    static Map<String, Object> buildPullRequestBroadcastPayload(
             UUID id,
             String provider,
             UUID workspaceId,
@@ -2039,7 +2109,18 @@ public class GitHubAndVcsService {
         m.put("pr_created_at", ChannelCryptoSupport.formatTimestamp(prCreatedAt));
         m.put("pr_updated_at", ChannelCryptoSupport.formatTimestamp(prUpdatedAt));
         m.put("mergeable_state", mergeableState);
+        m.put("mergeable", null);
+        m.put("merge_state_status", null);
+        m.put("checks_rollup", null);
         m.put("checks_conclusion", null);
+        m.put("checks_total", 0);
+        m.put("checks_passed", 0);
+        m.put("checks_failed", 0);
+        m.put("checks_running", 0);
+        m.put("checks_pending", 0);
+        m.put("failed_check_names", List.of());
+        m.put("snapshot_stale", false);
+        m.put("snapshot_fetched_at", null);
         m.put("additions", additions);
         m.put("deletions", deletions);
         m.put("changed_files", changedFiles);

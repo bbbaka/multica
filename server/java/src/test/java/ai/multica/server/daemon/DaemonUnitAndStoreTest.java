@@ -44,6 +44,8 @@ class DaemonUnitAndStoreTest {
         UUID msgId3 = DaemonRuntimeCatalog.deterministicMessageId(taskId, "seq:8");
         assertThat(msgId1).isEqualTo(msgId2).isNotEqualTo(msgId3);
         assertThat(msgId1.version()).isEqualTo(5);
+        assertThat(DaemonRuntimeCatalog.deterministicMessageId(UUID.fromString("00000000-0000-0000-0000-000000000000"), "seq:7"))
+                .isEqualTo(UUID.fromString("ec14040f-b399-5fbe-a460-f20a5f7fbf08"));
 
         assertThat(DaemonRuntimeCatalog.sanitizePgText("hello\0world")).isEqualTo("helloworld");
         assertThat(DaemonRuntimeCatalog.sanitizeWaitReason("local_directory /Users/alice/projects/foo (held by task a1b2c3d4)"))

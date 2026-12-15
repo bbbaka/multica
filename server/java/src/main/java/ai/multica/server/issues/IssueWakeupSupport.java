@@ -1,19 +1,17 @@
 package ai.multica.server.issues;
 
 import ai.multica.server.UuidV7;
+import ai.multica.server.autopilots.CronEvaluator;
+import ai.multica.server.channels.GitHubSnapshotRefresh;
 import ai.multica.server.issues.IssueActorSupport.Actor;
 import ai.multica.server.issues.IssueActorSupport.InvokeOriginator;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
-import ai.multica.server.tasks.IssueTaskEnqueueRequest;
-import ai.multica.server.tasks.RunOrigin;
-import ai.multica.server.tasks.TaskQueueException;
 import ai.multica.server.tasks.TaskQueueService;
 import ai.multica.server.tasks.TaskRecord;
 import ai.multica.server.tasks.TaskWakeupBroadcaster;
-import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -24,26 +22,23 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.sql.Array;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -52,6 +47,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -63,32 +59,23 @@ import org.springframework.transaction.support.TransactionTemplate;
 class IssueWakeupSupport {
     static final String SYSTEM_RULE_CHILD_DONE = "child_done";
     static final String CHILD_DONE_DEFAULT_INSTRUCTION =
-            "Every sub-issue in scope is now closed. Review their outcomes and either advance this parent issue or close it.";
+            "Sub-issues of this issue have closed; the trigger facts list each stage and which one is next. "
+            + "If a later stage is waiting, check that its dependencies are met, then move its sub-issues out of backlog so they start. "
+            + "If a sub-issue in the closed stages was cancelled rather than finished, decide whether its work is still needed before advancing. "
+            + "When every sub-issue is closed, bring their results together on this issue and move it forward, or mark it ready for review when nothing remains.";
 
-    private static final int INSTRUCTION_MAX_CHARS = 8_192;
-    private static final int NOTE_MAX_CHARS = 2_000;
-    private static final long MIN_INTERVAL_SECONDS = 60L;
-    private static final long MAX_INTERVAL_SECONDS = 30L * 86_400L;
-    private static final long MIN_EXPIRY_SECONDS = 60L;
-    private static final long MAX_EXPIRY_SECONDS = 90L * 86_400L;
-    private static final int MAX_FIRES_CAP = 500;
-
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(IssueWakeupSupport.class);
+    private static final int INSTRUCTION_MAX_BYTES = 12_000;
+    private static final int SYSTEM_INSTRUCTION_MAX_BYTES = 4_000;
+    private static final int NOTE_MAX_CHARS = 500;
+    private static final long MAX_SECONDS = 31_536_000L;
     private static final Set<String> VALID_WAKEUP_EVENTS = Set.of(
-            "comment.created",
-            "comment.updated",
-            "comment.resolved",
-            "issue.status_changed",
-            "issue.assigned",
-            "issue.updated",
-            "sub_issue.created",
-            "sub_issue.completed",
-            "pull_request.opened",
-            "pull_request.updated",
-            "pull_request.merged",
-            "pull_request.closed",
-            "task.completed",
-            "task.failed",
-            "task.cancelled");
+            "task.queued", "task.dispatched", "task.started", "task.deferred", "task.waiting_local_directory",
+            "task.completed", "task.failed", "task.cancelled", "issue.updated", "issue.status_changed",
+            "issue.assignee_changed", "issue.parent_changed", "issue.project_changed", "issue.labels_changed",
+            "issue.properties_changed", "issue.metadata_changed", "comment.created", "comment.updated",
+            "comment.deleted", "comment.resolved", "comment.unresolved", "reaction.added", "reaction.removed",
+            "attachment.attached", "attachment.detached");
 
     private static final JsonMapper STRICT_DISALLOW_UNKNOWN = JsonMapper.builder()
             .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
@@ -113,22 +100,16 @@ class IssueWakeupSupport {
     private static final String CANCEL_UNSTARTED_ISSUE_WAKEUP_TASKS =
             WAKEUP_SQL.statement("CancelUnstartedIssueWakeupTasks");
     private static final String DISCARD_WAKEUP_RECEIPTS = WAKEUP_SQL.statement("DiscardWakeupReceipts");
-    private static final String RECORD_WAKEUP_RECEIPT = WAKEUP_SQL.statement("RecordWakeupReceipt");
-    private static final String CONSUME_WAKEUP_RECEIPTS = WAKEUP_SQL.statement("ConsumeWakeupReceipts");
     private static final String DELETE_WAKEUP_RECEIPTS = WAKEUP_SQL.statement("DeleteIssueWakeupReceipts");
     private static final String DELETE_WAKEUP = WAKEUP_SQL.statement("DeleteIssueWakeup");
     private static final String LIST_WAKEUP_RUNS = WAKEUP_SQL.statement("ListWakeupRuns");
 
     private static final String GET_SYSTEM_WAKEUP = SYSTEM_WAKEUP_SQL.statement("GetSystemWakeup");
-    private static final String CREATE_SYSTEM_WAKEUP = SYSTEM_WAKEUP_SQL.statement("CreateSystemWakeup");
     private static final String CUSTOMIZE_SYSTEM_WAKEUP = SYSTEM_WAKEUP_SQL.statement("CustomizeSystemWakeup");
     private static final String APPLY_SYSTEM_WAKEUP_DEFAULT = SYSTEM_WAKEUP_SQL.statement("ApplySystemWakeupDefault");
     private static final String COUNT_CUSTOMIZED_SYSTEM_WAKEUPS =
             SYSTEM_WAKEUP_SQL.statement("CountCustomizedSystemWakeups");
     private static final String MERGE_WORKSPACE_SETTINGS = SYSTEM_WAKEUP_SQL.statement("MergeWorkspaceSettings");
-    private static final String CLAIM_CHILD_EVENTS = SYSTEM_WAKEUP_SQL.statement("ClaimChildEvents");
-    private static final String FINISH_CHILD_EVENTS = SYSTEM_WAKEUP_SQL.statement("FinishChildEvents");
-    private static final String LIST_CHILD_CONDITION_WAKEUPS = SYSTEM_WAKEUP_SQL.statement("ListChildConditionWakeups");
 
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
@@ -136,6 +117,11 @@ class IssueWakeupSupport {
     private final IssueActorSupport actors;
     private final IssueDomainProjection projection;
     private final IssueWorkflowSupport workflows;
+    private final IssueChildEvents childEvents;
+    private final IssueWakeupDispatcher dispatcher;
+    private final WakeupConditions conditions;
+    private final WakeupTimeline timeline;
+    private final GitHubSnapshotRefresh snapshots;
     private final TaskQueueService taskQueue;
     private final TaskWakeupBroadcaster wakeupBroadcaster;
 
@@ -146,6 +132,11 @@ class IssueWakeupSupport {
             IssueActorSupport actors,
             IssueDomainProjection projection,
             IssueWorkflowSupport workflows,
+            IssueChildEvents childEvents,
+            IssueWakeupDispatcher dispatcher,
+            WakeupConditions conditions,
+            WakeupTimeline timeline,
+            GitHubSnapshotRefresh snapshots,
             TaskQueueService taskQueue,
             TaskWakeupBroadcaster wakeupBroadcaster) {
         this.jdbc = jdbc;
@@ -154,6 +145,11 @@ class IssueWakeupSupport {
         this.actors = actors;
         this.projection = projection;
         this.workflows = workflows;
+        this.childEvents = childEvents;
+        this.dispatcher = dispatcher;
+        this.conditions = conditions;
+        this.timeline = timeline;
+        this.snapshots = snapshots;
         this.taskQueue = taskQueue;
         this.wakeupBroadcaster = wakeupBroadcaster;
     }
@@ -162,15 +158,9 @@ class IssueWakeupSupport {
     // Request / Response Records
     // =========================================================================
 
-    record WakeupConditionInput(
-            String type,
-            String field,
-            String equals,
-            Boolean anyValue,
-            Integer stage,
-            String event,
-            String conclusion,
-            String issueId) {}
+    record WakeupConditionInput(String type, String field, JsonNode value, String assigneeType, String assigneeId,
+            String labelId, String propertyId, Integer stage, Boolean eachStage, String event, String issueId,
+            String state, String identifier) {}
 
     record WakeupInput(
             String agentId,
@@ -186,14 +176,15 @@ class IssueWakeupSupport {
             Long intervalSeconds,
             String cronExpression,
             String timezone,
-            String fireAt,
+            String at,
+            long afterSeconds,
             String expiresAt,
-            Long expirySeconds,
+            long expiresInSeconds,
             String onTimeout,
             WakeupConditionInput condition,
             Integer maxFires) {}
 
-    record WakeupEnableInput(String fireAt) {}
+    record WakeupEnableInput(long revision, String at, boolean rearm) {}
 
     record WakeupInstructionInput(String instruction, String expectedInstruction, Long revision) {}
 
@@ -296,158 +287,11 @@ class IssueWakeupSupport {
 
     void processChildEventsNow(UUID workspaceId, UUID parentIssueId) {
         try {
-            List<UUID> claimedIds = transactions.execute(tx -> {
-                List<UUID> ids = jdbc.sql(CLAIM_CHILD_EVENTS)
-                        .param("parent_id", parentIssueId)
-                        .query((rs, i) -> rs.getObject("id", UUID.class))
-                        .list();
-                if (ids.isEmpty()) {
-                    return List.<UUID>of();
-                }
-                IssueRow parent = projection.loadRawIssueInWorkspace(workspaceId, parentIssueId);
-                if (parent != null && !workflows.isTerminalStatus(workspaceId, parent.status())) {
-                    ensureChildDoneSystemWakeupRowInTx(parent);
-                    evaluateChildDoneWakeupsInTx(parent);
-                }
-                jdbc.sql(FINISH_CHILD_EVENTS)
-                        .param("ids", new SqlArrayValue("uuid", ids.toArray()))
-                        .update();
-                return ids;
-            });
-            if (claimedIds != null && !claimedIds.isEmpty()) {
-                dispatchPendingChildWakeupsBestEffort(workspaceId, parentIssueId);
-            }
-        } catch (Exception ignored) {
-            // Stale child events remain claimable by background sweep if immediate processing fails.
+            childEvents.process(workspaceId, parentIssueId);
+        } catch (RuntimeException e) {
+            LOG.warn("Sub-issue events for {} deferred to the scheduler", parentIssueId, e);
         }
     }
-
-    private void ensureChildDoneSystemWakeupRowInTx(IssueRow parent) {
-        UUID existing = jdbc.sql("SELECT id FROM issue_wakeup WHERE issue_id = ? AND system_rule = ?")
-                .params(parent.id(), SYSTEM_RULE_CHILD_DONE)
-                .query(UUID.class)
-                .optional()
-                .orElse(null);
-        if (existing != null) {
-            return;
-        }
-        SystemDefaultSettings defaults = loadWorkspaceSystemDefaults(parent.workspaceId());
-        jdbc.sql(CREATE_SYSTEM_WAKEUP)
-                .param("id", UuidV7.next())
-                .param("workspace_id", parent.workspaceId())
-                .param("issue_id", parent.id())
-                .param("event_types", new SqlArrayValue("text", new Object[] {"sub_issue.completed"}))
-                .param("condition", "{\"type\":\"children_done\"}", Types.OTHER)
-                .param("condition_state", "{}", Types.OTHER)
-                .param("enabled", defaults.enabled())
-                .param("system_rule", SYSTEM_RULE_CHILD_DONE)
-                .query((rs, i) -> rs.getObject("id", UUID.class))
-                .optional();
-    }
-
-    private void evaluateChildDoneWakeupsInTx(IssueRow parent) {
-        List<ChildSummary> children = loadChildSummaries(parent.workspaceId(), parent.id());
-        if (children.isEmpty()) {
-            return;
-        }
-        boolean anyOpen = children.stream().anyMatch(c -> !c.closed());
-        if (anyOpen) {
-            return;
-        }
-        record RuleRow(UUID id, long revision, String systemRule) {}
-        List<RuleRow> rules = jdbc.sql(LIST_CHILD_CONDITION_WAKEUPS)
-                .param("issue_id", parent.id())
-                .query((rs, i) -> new RuleRow(
-                        rs.getObject("id", UUID.class),
-                        rs.getLong("revision"),
-                        rs.getString("system_rule")))
-                .list();
-        for (RuleRow rule : rules) {
-            jdbc.sql(RECORD_WAKEUP_RECEIPT)
-                    .param("id", UuidV7.next())
-                    .param("wakeup_id", rule.id())
-                    .param("revision", rule.revision())
-                    .param("event_key", "children_done:" + children.size())
-                    .param("event_type", "condition.met")
-                    .param("payload", "{\"condition\":\"children_done\"}", Types.OTHER)
-                    .query((rs, i) -> rs.getObject("id", UUID.class))
-                    .optional();
-        }
-    }
-
-    private void dispatchPendingChildWakeupsBestEffort(UUID workspaceId, UUID parentIssueId) {
-        IssueRow parent = projection.loadRawIssueInWorkspace(workspaceId, parentIssueId);
-        if (parent == null || workflows.isTerminalStatus(workspaceId, parent.status())) {
-            return;
-        }
-        if ("backlog".equals(workflows.effectiveBuiltInStatus(workspaceId, parent.status()))) {
-            return;
-        }
-        record PendingRule(UUID id, UUID agentId, UUID createdBy, String instruction, String systemRule, String mode, long revision) {}
-        List<PendingRule> rules = jdbc.sql("""
-                SELECT w.id, w.agent_id, w.created_by, w.instruction, w.system_rule, w.mode, w.revision
-                FROM issue_wakeup w
-                WHERE w.issue_id = ? AND w.enabled = TRUE
-                  AND EXISTS (
-                      SELECT 1 FROM issue_wakeup_receipt r
-                      WHERE r.wakeup_id = w.id AND r.revision = w.revision AND r.processed_at IS NULL
-                  )
-                """)
-                .param(parentIssueId)
-                .query((rs, i) -> new PendingRule(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("agent_id", UUID.class),
-                        rs.getObject("created_by", UUID.class),
-                        rs.getString("instruction"),
-                        rs.getString("system_rule"),
-                        rs.getString("mode"),
-                        rs.getLong("revision")))
-                .list();
-        for (PendingRule rule : rules) {
-            UUID targetAgent = rule.agentId();
-            boolean isLeader = false;
-            UUID squadId = null;
-            if (rule.systemRule() != null) {
-                if ("agent".equals(parent.assigneeType()) && parent.assigneeId() != null) {
-                    targetAgent = parent.assigneeId();
-                } else if ("squad".equals(parent.assigneeType()) && parent.assigneeId() != null) {
-                    targetAgent = workflows.resolveAssigneeAgentId(workspaceId, "squad", parent.assigneeId());
-                    isLeader = true;
-                    squadId = parent.assigneeId();
-                }
-            }
-            if (targetAgent == null) {
-                continue;
-            }
-            SystemDefaultSettings defaults = loadWorkspaceSystemDefaults(workspaceId);
-            String note = (rule.instruction() != null && !rule.instruction().isBlank())
-                    ? rule.instruction()
-                    : (rule.systemRule() != null
-                            ? (defaults.instruction().isEmpty() ? CHILD_DONE_DEFAULT_INSTRUCTION : defaults.instruction())
-                            : "");
-            try {
-                TaskRecord task = enqueueWakeupRun(
-                        workspaceId,
-                        parent,
-                        rule.id(),
-                        rule.systemRule(),
-                        targetAgent,
-                        rule.createdBy(),
-                        isLeader,
-                        squadId,
-                        note,
-                        List.of("condition.met"));
-                consumeRuleReceiptsAndAdvance(rule.id(), rule.revision(), "once".equals(rule.mode()), task.id());
-                publishWakeupsChanged(workspaceId, parent.id());
-            } catch (Exception ignored) {
-                // Best-effort post-commit dispatch.
-            }
-        }
-    }
-
-    // =========================================================================
-    // Workspace-Level Wakeup Reads
-    // =========================================================================
 
     JsonNode listWorkspaceWakeups(HttpServletRequest request, ReadContext ctx) {
         String scope = paramOrDefault(request, "scope", "active");
@@ -584,75 +428,28 @@ class IssueWakeupSupport {
             throw IssueApiException.badRequest("agent_id is required");
         }
         UUID agentId = IssueJsonSupport.parseUuidOrBadRequest(rawAgentId, "agent_id");
-        verifyAgentExistsAndInvokable(ctx.workspaceId(), memberId, agentId);
 
-        ValidatedWakeup validated = validateWakeupInput(ctx, issue, in);
-
-        ObjectNode saved = transactions.execute(tx -> {
+        ObjectNode saved = registration(tx -> {
             IssueRow lockedIssue = lockWakeupIssueOrThrow(issue.workspaceId(), issue.id());
             if (workflows.isTerminalStatus(lockedIssue.workspaceId(), lockedIssue.status())) {
-                throw IssueApiException.conflict("cannot schedule a wakeup on a closed issue");
+                throw IssueApiException.badRequest("invalid wakeup: issue is closed");
             }
             if (actor.isAgent() && actor.sourceTaskId() != null) {
                 lockSourceTaskOrThrow(actor.sourceTaskId(), issue.id());
             }
 
-            if (existingId == null) {
-                long activeCount = jdbc.sql("""
-                        SELECT count(*) FROM issue_wakeup
-                        WHERE issue_id = ? AND enabled = TRUE AND system_rule IS NULL
-                        """)
-                        .param(issue.id())
-                        .query(Long.class)
-                        .single();
-                if (activeCount >= 20) {
-                    throw IssueApiException.badRequest(
-                            "wakeup_capacity_exceeded", "an issue can have at most 20 active wakeups");
-                }
-                UUID newId = UuidV7.next();
-                ObjectNode created = jdbc.sql(CREATE_ISSUE_WAKEUP)
-                        .param("id", newId)
-                        .param("workspace_id", issue.workspaceId())
-                        .param("issue_id", issue.id())
-                        .param("agent_id", agentId)
-                        .param("created_by", memberId)
-                        .param("source_task_id", actor.isAgent() ? actor.sourceTaskId() : null, Types.OTHER)
-                        .param("parent_comment_id", validated.parentCommentId(), Types.OTHER)
-                        .param("instruction", validated.instruction())
-                        .param("kind", validated.kind())
-                        .param("mode", validated.mode())
-                        .param("event_types", new SqlArrayValue("text", validated.eventTypes().toArray()))
-                        .param("filter_agent_id", validated.filterAgentId(), Types.OTHER)
-                        .param("filter_task_id", validated.filterTaskId(), Types.OTHER)
-                        .param("filter_actor_type", validated.filterActorType(), Types.VARCHAR)
-                        .param("filter_actor_id", validated.filterActorId(), Types.OTHER)
-                        .param("interval_seconds", validated.intervalSeconds(), Types.BIGINT)
-                        .param("cron_expression", validated.cronExpression(), Types.VARCHAR)
-                        .param("timezone", validated.timezone())
-                        .param("next_fire_at", toOffset(validated.nextFireAt()), Types.TIMESTAMP_WITH_TIMEZONE)
-                        .param("expires_at", toOffset(validated.expiresAt()), Types.TIMESTAMP_WITH_TIMEZONE)
-                        .param("expiry_seconds", validated.expirySeconds(), Types.BIGINT)
-                        .param("on_timeout", validated.onTimeout(), Types.VARCHAR)
-                        .param("condition", validated.conditionJson(), Types.OTHER)
-                        .param("max_fires", validated.maxFires(), Types.INTEGER)
-                        .query((rs, i) -> mapWakeupRow(rs))
-                        .single();
-                if (validated.conditionStateJson() != null) {
-                    jdbc.sql("UPDATE issue_wakeup SET condition_state = ?::jsonb WHERE id = ?")
-                            .params(validated.conditionStateJson(), newId)
-                            .update();
-                }
-                return created;
+            verifyAgentExistsAndInvokable(issue.workspaceId(), memberId, agentId);
+            ValidatedWakeup validated = validateWakeupInput(ctx, lockedIssue, in);
+            if (existingId != null) {
+                IssueWakeup existing = lockWakeupForIssue(issue, existingId);
+                requireCanManageWakeup(issue.workspaceId(), memberId, existing);
+                broadcastCancelledWakeupTasksPostCommit(issue.workspaceId(), cancelUnstartedTasksForWakeupInTx(existingId));
+                jdbc.sql(DISCARD_WAKEUP_RECEIPTS).param("id", existingId).update();
             }
 
-            StoredWakeup existing = lockWakeupForIssue(issue, existingId);
-            requireCanManageWakeup(issue.workspaceId(), memberId, existing);
-            List<CancelledWakeupTask> cancelledTasks = cancelUnstartedTasksForWakeupInTx(existingId);
-            jdbc.sql(DISCARD_WAKEUP_RECEIPTS).param("id", existingId).update();
-
-            ObjectNode updated = jdbc.sql("""
+            ObjectNode updated = jdbc.sql(existingId == null ? CREATE_ISSUE_WAKEUP : """
                     UPDATE issue_wakeup
-                    SET agent_id = :agent_id,
+                    SET agent_id = :agent_id, created_by = :created_by, source_task_id = :source_task_id, last_task_id = NULL,
                         parent_comment_id = :parent_comment_id,
                         instruction = :instruction,
                         kind = :kind,
@@ -670,7 +467,7 @@ class IssueWakeupSupport {
                         expiry_seconds = :expiry_seconds,
                         on_timeout = :on_timeout,
                         condition = :condition,
-                        condition_state = COALESCE(:condition_state, '{}'::jsonb),
+                        condition_state = '',
                         max_fires = :max_fires,
                         fire_count = 0,
                         enabled = TRUE,
@@ -683,7 +480,9 @@ class IssueWakeupSupport {
                     WHERE id = :id
                     RETURNING *
                     """)
-                    .param("id", existingId)
+                    .param("id", existingId == null ? UuidV7.next() : existingId)
+                    .param("issue_id", issue.id())
+                    .param("workspace_id", issue.workspaceId())
                     .param("agent_id", agentId)
                     .param("parent_comment_id", validated.parentCommentId(), Types.OTHER)
                     .param("instruction", validated.instruction())
@@ -702,16 +501,79 @@ class IssueWakeupSupport {
                     .param("expiry_seconds", validated.expirySeconds(), Types.BIGINT)
                     .param("on_timeout", validated.onTimeout(), Types.VARCHAR)
                     .param("condition", validated.conditionJson(), Types.OTHER)
-                    .param("condition_state", validated.conditionStateJson(), Types.OTHER)
+                    .param("created_by", memberId)
+                    .param("source_task_id", actor.isAgent() ? actor.sourceTaskId() : null, Types.OTHER)
                     .param("max_fires", validated.maxFires(), Types.INTEGER)
                     .query((rs, i) -> mapWakeupRow(rs))
                     .single();
-            broadcastCancelledWakeupTasksPostCommit(issue.workspaceId(), cancelledTasks);
-            return updated;
+            return registered(updated, actor, memberId, existingId == null ? "wakeup_created" : null);
         });
 
         publishWakeupsChanged(issue.workspaceId(), issue.id());
+        snapshots.onIssueWakeup(issue.id(), saved.path("condition"));
         return saved;
+    }
+
+    private ObjectNode registration(TransactionCallback<ObjectNode> save) {
+        try {
+            return transactions.execute(save);
+        } catch (DataAccessException e) {
+            if (e.getMostSpecificCause() instanceof SQLException sql) {
+                if ("55P03".equals(sql.getSQLState())) {
+                    throw IssueApiException.conflict("wakeup_source_busy", "source run is changing; retry registration");
+                }
+                // guard_issue_wakeup_capacity serializes concurrent admission across the workspace.
+                if ("23514".equals(sql.getSQLState())) {
+                    for (var limit : List.of("An issue can have at most 32 enabled wakeups",
+                            "A workspace can have at most 1000 enabled wakeups")) {
+                        if (sql.getMessage().contains(limit)) throw IssueApiException.badRequest("wakeup_capacity_exceeded", limit);
+                    }
+                }
+            }
+            throw e;
+        }
+    }
+
+    private IssueWakeup readRule(UUID id) {
+        return jdbc.sql(WAKEUP_SQL.statement("LocklessWakeup")).param("id", id).query(IssueWakeup::read).single();
+    }
+
+    private ObjectNode registered(ObjectNode row, Actor actor, UUID member, String action) {
+        UUID id = UUID.fromString(row.path("id").asText());
+        var rule = readRule(id);
+        Instant now = databaseTime();
+        if ("checks_finished".equals(row.path("condition").path("event").asText())) {
+            conditions.baseline(rule, now);
+            rule = readRule(id);
+        }
+        if (action != null) {
+            boolean agent = actor.isAgent() && actor.sourceTaskId() != null;
+            timeline.note(rule, action, agent ? "agent" : "member", agent ? actor.id() : member, Map.of());
+        }
+        if (row.hasNonNull("filter_task_id")) {
+            UUID taskId = UUID.fromString(row.path("filter_task_id").asText());
+            TaskRecord task = jdbc.sql(LOCK_WAKEUP_SOURCE_TASK).param("id", taskId).param("issue_id", rule.issue())
+                    .query((rs, i) -> TaskRecord.fromResultSet(rs)).optional()
+                    .orElseThrow(() -> IssueApiException.badRequest("run does not belong to this issue"));
+            if (rule.filterAgent() != null && !task.agentId().equals(rule.filterAgent())) {
+                throw IssueApiException.badRequest("run and agent filters disagree");
+            }
+            String event = "task." + task.status();
+            if (Set.of("completed", "failed", "cancelled").contains(task.status()) && rule.events().contains(event)) {
+                String key = taskId + ":" + task.status();
+                ObjectNode payload = json.createObjectNode().put("event_id", key).put("event_type", event).put("version", 1)
+                        .put("observed_at", now.toString()).put("registration_snapshot", true)
+                        .put("workspace_id", rule.workspace().toString()).put("issue_id", rule.issue().toString())
+                        .put("task_id", taskId.toString()).put("source_task_id", taskId.toString()).put("status", task.status())
+                        .put("agent_id", task.agentId().toString()).put("actor_type", "agent").put("actor_id", task.agentId().toString());
+                payload.put("occurred_at", Objects.toString(task.completedAt(), null));
+                putUuidOrNull(payload, "retry_of_task_id", task.retryOfTaskId());
+                putUuidOrNull(payload, "rerun_of_task_id", task.rerunOfTaskId());
+                rule.record(jdbc, key, event, payload);
+                if (rule.once()) jdbc.sql("UPDATE issue_wakeup SET enabled=false WHERE id=?").param(id).update();
+            }
+        }
+        return jdbc.sql(WAKEUP_SQL.statement("LocklessWakeup")).param("id", id).query((rs, i) -> mapWakeupRow(rs)).single();
     }
 
     ObjectNode disableWakeup(HttpServletRequest request, ReadContext ctx, String issueKey, String wakeupIdRaw) {
@@ -721,16 +583,16 @@ class IssueWakeupSupport {
 
         record DisableTx(ObjectNode node, List<CancelledWakeupTask> cancelled) {}
         DisableTx out = transactions.execute(tx -> {
-            StoredWakeup existing = lockWakeupForIssue(issue, wakeupId);
+            lockWakeupIssueOrThrow(issue.workspaceId(), issue.id());
+            IssueWakeup existing = lockWakeupForIssue(issue, wakeupId);
             requireCanManageWakeup(issue.workspaceId(), memberId, existing);
             List<CancelledWakeupTask> cancelled = cancelUnstartedTasksForWakeupInTx(wakeupId);
             jdbc.sql(DISCARD_WAKEUP_RECEIPTS).param("id", wakeupId).update();
+            boolean wasEnabled = existing.enabled();
             ObjectNode updated = jdbc.sql("""
                     UPDATE issue_wakeup
                     SET enabled = FALSE,
                         disabled_at = COALESCE(disabled_at, clock_timestamp()),
-                        next_fire_at = NULL,
-                        revision = revision + 1,
                         updated_at = clock_timestamp()
                     WHERE id = ?
                     RETURNING *
@@ -738,6 +600,7 @@ class IssueWakeupSupport {
                     .param(wakeupId)
                     .query((rs, i) -> mapWakeupRow(rs))
                     .single();
+            if (wasEnabled) timeline.note(readRule(wakeupId), "wakeup_disabled", "member", memberId, Map.of());
             return new DisableTx(updated, cancelled);
         });
         broadcastCancelledWakeupTasksPostCommit(issue.workspaceId(), out.cancelled());
@@ -749,30 +612,49 @@ class IssueWakeupSupport {
         IssueRow issue = projection.loadIssueOrThrow(ctx, issueKey);
         UUID wakeupId = IssueJsonSupport.parseUuidOrBadRequest(wakeupIdRaw, "wakeup id");
         WakeupEnableInput in = readOptionalStrictJson(
-                request, 1_024, WakeupEnableInput.class, new WakeupEnableInput(null), "invalid enable body");
+                request, 1_024, WakeupEnableInput.class, new WakeupEnableInput(0, null, false), "invalid enable body");
         UUID memberId = requireHumanOriginator(request, ctx);
 
-        ObjectNode enabled = transactions.execute(tx -> {
+        if (in.revision() < 1) throw IssueApiException.badRequest("revision is required");
+        Actor actor = actors.resolveActor(request, ctx);
+        ObjectNode enabled = registration(tx -> {
             IssueRow lockedIssue = lockWakeupIssueOrThrow(issue.workspaceId(), issue.id());
             if (workflows.isTerminalStatus(lockedIssue.workspaceId(), lockedIssue.status())) {
-                throw IssueApiException.conflict("cannot enable a wakeup on a closed issue");
+                throw IssueApiException.badRequest("invalid wakeup: issue is closed");
             }
-            StoredWakeup existing = lockWakeupForIssue(issue, wakeupId);
+            IssueWakeup existing = lockWakeupForIssue(issue, wakeupId);
             requireCanManageWakeup(issue.workspaceId(), memberId, existing);
-            verifyAgentExistsAndInvokable(issue.workspaceId(), memberId, existing.agentId());
-
-            Instant now = Instant.now();
-            Instant nextFireAt = computeRearmNextFireAt(existing, in.fireAt(), now);
+            verifyAgentExistsAndInvokable(issue.workspaceId(), memberId, existing.agent());
+            if (existing.revision() != in.revision()) throw IssueApiException.conflict("wakeup changed; refresh and retry");
+            if (existing.enabled()) {
+                if (in.rearm() || in.at() != null) throw IssueApiException.conflict("wakeup changed; refresh and retry");
+                return jdbc.sql(LOCK_ISSUE_WAKEUP).param("id", wakeupId).query((rs,i) -> mapWakeupRow(rs)).single();
+            }
+            if (in.at() != null && !"at".equals(existing.kind())) {
+                throw IssueApiException.badRequest("only single-time wakeups accept a new time");
+            }
+            if (existing.once() && (existing.disabled() == null || existing.lastTask() != null)) {
+                if (!in.rearm()) throw IssueApiException.badRequest("consumed one-shot requires explicit rearm");
+                if (jdbc.sql("""
+                        SELECT EXISTS(SELECT 1 FROM agent_task_queue WHERE issue_id=? AND context->>'wakeup_id'=?
+                            AND status IN ('queued','deferred','dispatched','running','waiting_local_directory'))
+                        """).params(issue.id(), wakeupId.toString()).query(Boolean.class).single()) {
+                    throw IssueApiException.conflict("previous run is still active");
+                }
+            }
+            Instant now = databaseTime();
+            Instant nextFireAt = existing.condition() != null ? now : computeRearmNextFireAt(existing, in.at(), now);
             Instant expiresAt = existing.expirySeconds() != null && existing.expirySeconds() > 0
                     ? now.plusSeconds(existing.expirySeconds())
-                    : existing.expiresAt();
+                    : existing.expires();
             if (expiresAt != null && !expiresAt.isAfter(now)) {
-                expiresAt = null;
+                throw IssueApiException.badRequest("expires_at must be in the future and within one year");
             }
+            broadcastCancelledWakeupTasksPostCommit(issue.workspaceId(), cancelUnstartedTasksForWakeupInTx(wakeupId));
             jdbc.sql(DISCARD_WAKEUP_RECEIPTS).param("id", wakeupId).update();
-            return jdbc.sql("""
+            ObjectNode row = jdbc.sql("""
                     UPDATE issue_wakeup
-                    SET enabled = TRUE,
+                    SET enabled = TRUE, condition_state='', last_task_id=NULL, created_by=:creator, source_task_id=:source,
                         disabled_at = NULL,
                         paused_reason = NULL,
                         timed_out_at = NULL,
@@ -786,12 +668,16 @@ class IssueWakeupSupport {
                     RETURNING *
                     """)
                     .param("id", wakeupId)
+                    .param("creator", memberId)
+                    .param("source", actor.isAgent() ? actor.sourceTaskId() : null, Types.OTHER)
                     .param("next_fire_at", toOffset(nextFireAt), Types.TIMESTAMP_WITH_TIMEZONE)
                     .param("expires_at", toOffset(expiresAt), Types.TIMESTAMP_WITH_TIMEZONE)
                     .query((rs, i) -> mapWakeupRow(rs))
                     .single();
+            return registered(row, actor, memberId, "wakeup_enabled");
         });
         publishWakeupsChanged(issue.workspaceId(), issue.id());
+        snapshots.onIssueWakeup(issue.id(), enabled.path("condition"));
         return enabled;
     }
 
@@ -804,17 +690,18 @@ class IssueWakeupSupport {
         if (instruction.isEmpty()) {
             throw IssueApiException.badRequest("instruction is required");
         }
-        if (instruction.codePointCount(0, instruction.length()) > INSTRUCTION_MAX_CHARS) {
-            throw IssueApiException.badRequest("instruction must be at most " + INSTRUCTION_MAX_CHARS + " characters");
+        if (instruction.getBytes(StandardCharsets.UTF_8).length > INSTRUCTION_MAX_BYTES) {
+            throw IssueApiException.badRequest("instruction must be at most " + INSTRUCTION_MAX_BYTES + " bytes");
         }
         UUID memberId = requireHumanOriginator(request, ctx);
 
         transactions.executeWithoutResult(tx -> {
-            StoredWakeup existing = lockWakeupForIssue(issue, wakeupId);
+            lockWakeupIssueOrThrow(issue.workspaceId(), issue.id());
+            IssueWakeup existing = lockWakeupForIssue(issue, wakeupId);
             requireCanManageWakeup(issue.workspaceId(), memberId, existing);
-            if ((in.revision() != null && existing.revision() != in.revision())
-                    || (in.expectedInstruction() != null
-                            && !Objects.equals(existing.instruction(), in.expectedInstruction()))) {
+            verifyAgentExistsAndInvokable(issue.workspaceId(), memberId, existing.agent());
+            if (in.revision() == null || in.revision() < 1) throw IssueApiException.badRequest("revision is required");
+            if (existing.revision() != in.revision() || !Objects.equals(existing.instruction(), in.expectedInstruction())) {
                 throw IssueApiException.conflict("wakeup changed; refresh and retry");
             }
             jdbc.sql("""
@@ -834,9 +721,11 @@ class IssueWakeupSupport {
         UUID memberId = requireHumanOriginator(request, ctx);
 
         List<CancelledWakeupTask> cancelled = transactions.execute(tx -> {
-            StoredWakeup existing = lockWakeupForIssue(issue, wakeupId);
+            lockWakeupIssueOrThrow(issue.workspaceId(), issue.id());
+            IssueWakeup existing = lockWakeupForIssue(issue, wakeupId);
             requireCanManageWakeup(issue.workspaceId(), memberId, existing);
             List<CancelledWakeupTask> tasks = cancelUnstartedTasksForWakeupInTx(wakeupId);
+            timeline.note(readRule(wakeupId), "wakeup_deleted", "member", memberId, Map.of());
             jdbc.sql(DELETE_WAKEUP_RECEIPTS).param("id", wakeupId).update();
             jdbc.sql(DELETE_WAKEUP).param("id", wakeupId).param("issue_id", issue.id()).update();
             return tasks;
@@ -851,8 +740,8 @@ class IssueWakeupSupport {
         WakeupCheckinInput in = readOptionalStrictJson(
                 request, 8_192, WakeupCheckinInput.class, new WakeupCheckinInput(""), "invalid check-in body");
         String note = in.note() == null ? "" : in.note().strip();
-        if (note.codePointCount(0, note.length()) > NOTE_MAX_CHARS) {
-            throw IssueApiException.badRequest("note must be at most " + NOTE_MAX_CHARS + " characters");
+        if (note.isEmpty() || note.codePointCount(0, note.length()) > NOTE_MAX_CHARS) {
+            throw IssueApiException.badRequest("note must contain 1–" + NOTE_MAX_CHARS + " characters");
         }
         Actor actor = actors.resolveActor(request, ctx);
         if (!actor.isAgent() || actor.sourceTaskId() == null) {
@@ -860,13 +749,9 @@ class IssueWakeupSupport {
         }
 
         transactions.executeWithoutResult(tx -> {
-            StoredWakeup existing = lockWakeupForIssue(issue, wakeupId);
-            if (existing.systemRule() != null) {
-                throw IssueApiException.forbidden("only the run a wakeup started can check in");
-            }
-            record TaskCheck(UUID agentId, UUID issueId, String context) {}
+            record TaskCheck(UUID agentId, UUID issueId, String context, String status) {}
             TaskCheck taskRow = jdbc.sql("""
-                    SELECT agent_id, issue_id, context::text AS context
+                    SELECT agent_id, issue_id, context::text AS context, status
                     FROM agent_task_queue
                     WHERE id = ?
                     FOR UPDATE
@@ -875,7 +760,7 @@ class IssueWakeupSupport {
                     .query((rs, i) -> new TaskCheck(
                             rs.getObject("agent_id", UUID.class),
                             rs.getObject("issue_id", UUID.class),
-                            rs.getString("context")))
+                            rs.getString("context"), rs.getString("status")))
                     .optional()
                     .orElse(null);
             if (taskRow == null
@@ -887,9 +772,14 @@ class IssueWakeupSupport {
             if (!wakeupId.toString().equals(ctxNode.path("wakeup_id").asText(""))) {
                 throw IssueApiException.forbidden("only the run a wakeup started can check in");
             }
+            if (!"running".equals(taskRow.status())) throw IssueApiException.conflict("only a running check can check in");
+            var rule = jdbc.sql(WAKEUP_SQL.statement("LocklessWakeup")).param("id", wakeupId).query(IssueWakeup::read)
+                    .optional().filter(w -> issue.id().equals(w.issue()) && issue.workspaceId().equals(w.workspace()))
+                    .orElseThrow(() -> IssueApiException.notFound("wakeup not found"));
+            if (!rule.scheduled()) throw IssueApiException.badRequest("check-ins are for scheduled checks; post a comment instead");
             ObjectNode checkinObj = json.createObjectNode();
             checkinObj.put("note", note);
-            checkinObj.put("at", Instant.now().toString());
+            checkinObj.put("at", databaseTime().truncatedTo(ChronoUnit.SECONDS).toString());
             String patch = json.createObjectNode().set("wakeup_checkin", checkinObj).toString();
             jdbc.sql("""
                     UPDATE agent_task_queue
@@ -898,6 +788,7 @@ class IssueWakeupSupport {
                     """)
                     .params(patch, actor.sourceTaskId())
                     .update();
+            timeline.note(rule, "wakeup_checkin", "agent", actor.id(), Map.of("note", note, "task_id", actor.sourceTaskId()));
         });
         publishWakeupsChanged(issue.workspaceId(), issue.id());
     }
@@ -908,71 +799,23 @@ class IssueWakeupSupport {
         UUID memberId = requireHumanOriginator(request, ctx);
         Actor actor = actors.resolveActor(request, ctx);
 
-        record TriggerPlan(StoredWakeup wakeup, IssueRow lockedIssue, UUID receiptId) {}
-        TriggerPlan plan = transactions.execute(tx -> {
+        IssueWakeup rule = transactions.execute(tx -> {
             IssueRow lockedIssue = lockWakeupIssueOrThrow(issue.workspaceId(), issue.id());
             if (workflows.isTerminalStatus(lockedIssue.workspaceId(), lockedIssue.status())) {
-                throw IssueApiException.conflict("cannot trigger a wakeup on a closed issue");
+                throw IssueApiException.badRequest("issue is closed");
             }
-            StoredWakeup existing = lockWakeupForIssue(issue, wakeupId);
+            IssueWakeup existing = lockWakeupForIssue(issue, wakeupId);
             requireCanManageWakeup(issue.workspaceId(), memberId, existing);
-            UUID targetAgent = resolveWakeupTargetAgent(lockedIssue, existing);
-            if (targetAgent == null) {
-                throw IssueApiException.badRequest("wakeup has no target agent");
-            }
-            verifyAgentExistsAndInvokable(issue.workspaceId(), memberId, targetAgent);
-
-            UUID receiptId = UuidV7.next();
-            jdbc.sql(RECORD_WAKEUP_RECEIPT)
-                    .param("id", receiptId)
-                    .param("wakeup_id", wakeupId)
-                    .param("revision", existing.revision())
-                    .param("event_key", "manual:" + receiptId)
-                    .param("event_type", "wakeup.manual")
-                    .param("payload", "{\"triggered_by\":\"" + memberId + "\"}", Types.OTHER)
-                    .query((rs, i) -> rs.getObject("id", UUID.class))
-                    .optional();
-            return new TriggerPlan(existing, lockedIssue, receiptId);
+            var w = existing;
+            if (w.disabled() != null) throw IssueApiException.badRequest("turn the wakeup on first");
+            verifyAgentExistsAndInvokable(issue.workspaceId(), memberId, w.agent());
+            String key = "manual:" + UuidV7.next();
+            w.record(jdbc, key, "wakeup.manual", json.createObjectNode().put("event_id", key)
+                    .put("requested_at", databaseTime().truncatedTo(ChronoUnit.SECONDS).toString())
+                    .put("actor_type", "member").put("actor_id", memberId.toString()));
+            return w;
         });
-
-        // Dispatch immediately so callers see the queued wakeup run right away.
-        StoredWakeup w = plan.wakeup();
-        UUID targetAgent = resolveWakeupTargetAgent(plan.lockedIssue(), w);
-        boolean isLeader = w.systemRule() != null && "squad".equals(plan.lockedIssue().assigneeType());
-        UUID squadId = isLeader ? plan.lockedIssue().assigneeId() : null;
-        String instruction = w.instruction();
-        if ((instruction == null || instruction.isBlank()) && w.systemRule() != null) {
-            SystemDefaultSettings defaults = loadWorkspaceSystemDefaults(issue.workspaceId());
-            instruction = defaults.instruction().isEmpty() ? CHILD_DONE_DEFAULT_INSTRUCTION : defaults.instruction();
-        }
-        try {
-            TaskRecord created = enqueueWakeupRun(
-                    issue.workspaceId(),
-                    plan.lockedIssue(),
-                    w.id(),
-                    w.systemRule(),
-                    targetAgent,
-                    memberId,
-                    isLeader,
-                    squadId,
-                    instruction,
-                    List.of("wakeup.manual"));
-            transactions.executeWithoutResult(tx -> {
-                jdbc.sql(CONSUME_WAKEUP_RECEIPTS)
-                        .param("task_id", created.id())
-                        .param("ids", new SqlArrayValue("uuid", new Object[] {plan.receiptId()}))
-                        .update();
-                jdbc.sql("""
-                        UPDATE issue_wakeup
-                        SET last_task_id = ?, fire_count = fire_count + 1, last_error = NULL, updated_at = clock_timestamp()
-                        WHERE id = ?
-                        """)
-                        .params(created.id(), w.id())
-                        .update();
-            });
-        } catch (TaskQueueException e) {
-            throw mapWakeupDispatchException(e);
-        }
+        dispatcher.immediate(rule);
 
         actors.maybeAutoArchiveActorInboxOnAgentTrigger(issue.workspaceId(), issue.id(), actor);
         publishWakeupsChanged(issue.workspaceId(), issue.id());
@@ -1015,15 +858,15 @@ class IssueWakeupSupport {
         SystemDefaultSettings current = loadWorkspaceSystemDefaults(ctx.workspaceId());
         boolean nextEnabled = in.enabled() != null ? in.enabled() : current.enabled();
         String nextInstruction = in.instruction() != null ? in.instruction().strip() : current.instruction();
-        if (nextInstruction.codePointCount(0, nextInstruction.length()) > INSTRUCTION_MAX_CHARS) {
+        if (nextInstruction.getBytes(StandardCharsets.UTF_8).length > SYSTEM_INSTRUCTION_MAX_BYTES) {
             throw IssueApiException.badRequest(
-                    "instruction must be at most " + INSTRUCTION_MAX_CHARS + " characters");
+                    "instruction must be at most " + SYSTEM_INSTRUCTION_MAX_BYTES + " bytes");
         }
 
         transactions.executeWithoutResult(tx -> {
             ObjectNode patch = json.createObjectNode();
-            patch.put("system_wakeup_child_done", nextEnabled);
-            patch.put("system_wakeup_child_done_instruction", nextInstruction);
+            if (in.enabled() != null) patch.put("system_wakeup_child_done", nextEnabled);
+            if (in.instruction() != null) patch.put("system_wakeup_child_done_instruction", nextInstruction);
 
             jdbc.sql(MERGE_WORKSPACE_SETTINGS)
                     .param("id", ctx.workspaceId())
@@ -1035,12 +878,20 @@ class IssueWakeupSupport {
                         .param("workspace_id", ctx.workspaceId())
                         .param("system_rule", SYSTEM_RULE_CHILD_DONE)
                         .param("enabled", nextEnabled)
-                        .query((rs, i) -> rs.getObject("id", UUID.class))
-                        .list();
+                        .query(IssueWakeup::read).list().forEach(this::applyChildRule);
             }
         });
         publishWakeupsChanged(ctx.workspaceId(), null);
         return listWorkspaceSystemWakeups(ctx);
+    }
+
+    private void applyChildRule(IssueWakeup rule) {
+        if (rule.enabled()) {
+            conditions.saveState(rule.id(), conditions.baselineChildren(rule.workspace(), rule.issue(), false), null);
+        } else {
+            jdbc.sql(DISCARD_WAKEUP_RECEIPTS).param("id", rule.id()).update();
+            broadcastCancelledWakeupTasksPostCommit(rule.workspace(), cancelUnstartedTasksForWakeupInTx(rule.id()));
+        }
     }
 
     List<IssueSystemWakeupView> listIssueSystemWakeups(ReadContext ctx, String issueKey) {
@@ -1062,14 +913,14 @@ class IssueWakeupSupport {
             throw IssueApiException.forbidden("only members can change system wakeups");
         }
         if (in.instruction() != null
-                && in.instruction().strip().codePointCount(0, in.instruction().strip().length())
-                        > INSTRUCTION_MAX_CHARS) {
+                && in.instruction().strip().getBytes(StandardCharsets.UTF_8).length > SYSTEM_INSTRUCTION_MAX_BYTES) {
             throw IssueApiException.badRequest(
-                    "instruction must be at most " + INSTRUCTION_MAX_CHARS + " characters");
+                    "instruction must be at most " + SYSTEM_INSTRUCTION_MAX_BYTES + " bytes");
         }
 
         transactions.executeWithoutResult(tx -> {
-            ensureChildDoneSystemWakeupRowInTx(parent);
+            lockWakeupIssueOrThrow(parent.workspaceId(), parent.id());
+            childEvents.ensure(parent);
             record ExistingSys(UUID id, boolean enabled, String instruction) {}
             ExistingSys sys = jdbc.sql(GET_SYSTEM_WAKEUP)
                     .param("issue_id", parent.id())
@@ -1082,12 +933,14 @@ class IssueWakeupSupport {
             boolean nextEnabled = in.enabled() != null ? in.enabled() : sys.enabled();
             String nextInstruction =
                     in.instruction() != null ? in.instruction().strip() : Objects.toString(sys.instruction(), "");
+            lockWakeupForIssue(parent, sys.id());
             jdbc.sql(CUSTOMIZE_SYSTEM_WAKEUP)
                     .param("id", sys.id())
                     .param("enabled", nextEnabled)
                     .param("instruction", nextInstruction)
                     .query((rs, i) -> rs.getObject("id", UUID.class))
                     .single();
+            if (!nextEnabled || !sys.enabled()) applyChildRule(readRule(sys.id()));
         });
 
         publishWakeupsChanged(parent.workspaceId(), parent.id());
@@ -1296,7 +1149,6 @@ class IssueWakeupSupport {
             Long expirySeconds,
             String onTimeout,
             String conditionJson,
-            String conditionStateJson,
             Integer maxFires) {}
 
     private ValidatedWakeup validateWakeupInput(ReadContext ctx, IssueRow issue, WakeupInput in) {
@@ -1304,8 +1156,8 @@ class IssueWakeupSupport {
         if (instruction.isEmpty()) {
             throw IssueApiException.badRequest("instruction is required");
         }
-        if (instruction.codePointCount(0, instruction.length()) > INSTRUCTION_MAX_CHARS) {
-            throw IssueApiException.badRequest("instruction must be at most " + INSTRUCTION_MAX_CHARS + " characters");
+        if (instruction.getBytes(StandardCharsets.UTF_8).length > INSTRUCTION_MAX_BYTES) {
+            throw IssueApiException.badRequest("instruction must be at most " + INSTRUCTION_MAX_BYTES + " bytes");
         }
 
         String kind = in.kind() == null ? "" : in.kind().strip();
@@ -1314,7 +1166,7 @@ class IssueWakeupSupport {
         }
 
         String mode = in.mode() == null || in.mode().isBlank()
-                ? ("at".equals(kind) ? "once" : "continuous")
+                ? (Set.of("every", "cron").contains(kind) ? "continuous" : "once")
                 : in.mode().strip();
         if (!Set.of("once", "continuous").contains(mode)) {
             throw IssueApiException.badRequest("mode must be once or continuous");
@@ -1327,9 +1179,8 @@ class IssueWakeupSupport {
         }
 
         String tzStr = (in.timezone() == null || in.timezone().isBlank()) ? "UTC" : in.timezone().strip();
-        ZoneId zoneId;
         try {
-            zoneId = ZoneId.of(tzStr);
+            ZoneId.of(tzStr);
         } catch (Exception e) {
             throw IssueApiException.badRequest("invalid timezone");
         }
@@ -1340,10 +1191,10 @@ class IssueWakeupSupport {
             Boolean commentOk = jdbc.sql("""
                     SELECT EXISTS (
                         SELECT 1 FROM comment
-                        WHERE id = ? AND issue_id = ? AND workspace_id = ? AND deleted_at IS NULL
+                        WHERE id = ? AND issue_id = ? AND deleted_at IS NULL
                     )
                     """)
-                    .params(parentCommentId, issue.id(), issue.workspaceId())
+                    .params(parentCommentId, issue.id())
                     .query(Boolean.class)
                     .single();
             if (!Boolean.TRUE.equals(commentOk)) {
@@ -1351,62 +1202,56 @@ class IssueWakeupSupport {
             }
         }
 
-        Instant now = Instant.now();
+        Instant now = databaseTime();
         List<String> eventTypes = new ArrayList<>();
         Long intervalSeconds = null;
         String cronExpression = null;
         Instant nextFireAt = null;
 
         String conditionJson = null;
-        String conditionStateJson = null;
-        if (in.condition() != null) {
-            ValidatedCondition vc = validateCondition(ctx, issue, in.condition());
-            conditionJson = vc.conditionJson();
-            conditionStateJson = vc.baselineStateJson();
-            eventTypes.addAll(vc.derivedEvents());
-        }
+        boolean hasCron = in.cronExpression() != null && !in.cronExpression().isEmpty();
+        boolean hasInterval = in.intervalSeconds() != null && in.intervalSeconds() != 0;
+        boolean hasTime = in.at() != null || in.afterSeconds() != 0;
+        boolean events = in.eventTypes() != null && !in.eventTypes().isEmpty();
+        if (in.condition() != null && !"event".equals(kind)) throw IssueApiException.badRequest("conditions use kind event");
 
         switch (kind) {
             case "event" -> {
-                if (in.eventTypes() != null) {
-                    for (String ev : in.eventTypes()) {
-                        if (ev == null || !VALID_WAKEUP_EVENTS.contains(ev.strip())) {
-                            throw IssueApiException.badRequest("unsupported wakeup event_type: " + ev);
-                        }
-                        if (!eventTypes.contains(ev.strip())) {
-                            eventTypes.add(ev.strip());
-                        }
+                if (hasTime || hasInterval || hasCron) throw IssueApiException.badRequest("event wakeups cannot contain a schedule");
+                if (in.condition() != null) {
+                    if (events) throw IssueApiException.badRequest("a condition cannot be combined with events or filters");
+                    conditionJson = validateCondition(issue, in.condition(), eventTypes).toString();
+                    nextFireAt = now;
+                } else {
+                    if (!events || in.eventTypes().size() > VALID_WAKEUP_EVENTS.size()) {
+                        throw IssueApiException.badRequest("select at least one supported event");
                     }
-                }
-                if (eventTypes.isEmpty()) {
-                    throw IssueApiException.badRequest("event_types or condition is required for event wakeups");
+                    for (String event : in.eventTypes()) {
+                        if (event == null || !VALID_WAKEUP_EVENTS.contains(event)) {
+                            throw IssueApiException.badRequest("unsupported event: " + event);
+                        }
+                        eventTypes.add(event);
+                    }
                 }
             }
             case "at" -> {
-                if (in.fireAt() == null || in.fireAt().isBlank()) {
-                    throw IssueApiException.badRequest("fire_at is required for 'at' wakeups");
+                if ((in.at() == null) == (in.afterSeconds() == 0) || in.afterSeconds() < 0 || in.afterSeconds() > MAX_SECONDS) {
+                    throw IssueApiException.badRequest("provide at or after_seconds (1–31536000)");
                 }
-                nextFireAt = parseRfc3339(in.fireAt(), "fire_at");
-                if (!nextFireAt.isAfter(now)) {
-                    throw IssueApiException.badRequest("fire_at must be in the future");
-                }
+                if (hasInterval || hasCron) throw IssueApiException.badRequest("incompatible schedule fields");
+                nextFireAt = in.at() == null ? now.plusSeconds(in.afterSeconds()) : parseRfc3339(in.at(), "at");
             }
             case "every" -> {
-                if (in.intervalSeconds() == null
-                        || in.intervalSeconds() < MIN_INTERVAL_SECONDS
-                        || in.intervalSeconds() > MAX_INTERVAL_SECONDS) {
-                    throw IssueApiException.badRequest("interval_seconds must be between 60 and 2592000");
+                if (!hasInterval || in.intervalSeconds() < 60 || in.intervalSeconds() > MAX_SECONDS || hasCron || hasTime) {
+                    throw IssueApiException.badRequest("every requires continuous mode and interval_seconds between 60 and 31536000");
                 }
                 intervalSeconds = in.intervalSeconds();
                 nextFireAt = now.plusSeconds(intervalSeconds);
             }
             case "cron" -> {
-                if (in.cronExpression() == null || in.cronExpression().isBlank()) {
-                    throw IssueApiException.badRequest("cron_expression is required for 'cron' wakeups");
-                }
+                if (!hasCron || hasTime || hasInterval) throw IssueApiException.badRequest("cron requires continuous mode without other schedule fields");
                 cronExpression = in.cronExpression().strip();
-                CronSchedule cron = CronSchedule.parse(cronExpression);
-                nextFireAt = cron.nextAfter(now, zoneId);
+                nextFireAt = nextCron(cronExpression, tzStr, now);
             }
             default -> throw IssueApiException.badRequest("invalid wakeup kind");
         }
@@ -1423,40 +1268,53 @@ class IssueWakeupSupport {
             throw IssueApiException.badRequest("filter_actor_type and filter_actor_id must be provided together");
         }
 
+        boolean filters = filterActorId != null || filterAgentId != null || filterTaskId != null;
+        if (!"event".equals(kind) && (events || filters)) throw IssueApiException.badRequest("time wakeup cannot contain event filters");
+        if (conditionJson != null && filters) throw IssueApiException.badRequest("a condition cannot be combined with events or filters");
+        if (filterActorId != null && (filterAgentId != null || filterTaskId != null
+                || eventTypes.stream().anyMatch(ev -> ev.startsWith("task.")))) {
+            throw IssueApiException.badRequest("choose an actor filter or agent/run filters");
+        }
+        if (filterTaskId != null && eventTypes.stream().anyMatch(ev -> !ev.startsWith("task."))) {
+            throw IssueApiException.badRequest("task filter requires task events");
+        }
+        if (filterAgentId != null && filterTaskId == null && eventTypes.stream().noneMatch(ev -> ev.startsWith("task."))) {
+            filterActorType = "agent";
+            filterActorId = filterAgentId;
+            filterAgentId = null;
+        }
+        if ((filterActorId != null && !validAssignee(ctx.workspaceId(), filterActorType, filterActorId))
+                || (filterAgentId != null && !validAssignee(ctx.workspaceId(), "agent", filterAgentId))) {
+            throw IssueApiException.forbidden("wakeup permission denied");
+        }
         Instant expiresAt = null;
         Long expirySeconds = null;
-        if (in.expiresAt() != null && !in.expiresAt().isBlank() && in.expirySeconds() != null) {
-            throw IssueApiException.badRequest("specify either expires_at or expiry_seconds, not both");
-        }
-        if (in.expiresAt() != null && !in.expiresAt().isBlank()) {
+        boolean deadline = in.expiresAt() != null || in.expiresInSeconds() != 0;
+        String onTimeout = in.onTimeout() == null || in.onTimeout().isBlank() ? null : in.onTimeout();
+        if (onTimeout != null && !Set.of("end", "wake").contains(onTimeout)) throw IssueApiException.badRequest("on_timeout must be end or wake");
+        if ("at".equals(kind) && (deadline || onTimeout != null)) throw IssueApiException.badRequest("a single-time wakeup takes no deadline");
+        if (in.expiresAt() != null && in.expiresInSeconds() != 0) throw IssueApiException.badRequest("provide expires_at or expires_in_seconds, not both");
+        if (!deadline && onTimeout != null) throw IssueApiException.badRequest("on_timeout requires a deadline");
+        if ("wake".equals(onTimeout) && !"event".equals(kind)) throw IssueApiException.badRequest("only event wakeups can wake the target on timeout");
+        if (deadline && onTimeout == null) onTimeout = "end";
+        if (in.expiresAt() != null) {
             expiresAt = parseRfc3339(in.expiresAt(), "expires_at");
-            if (!expiresAt.isAfter(now)) {
-                throw IssueApiException.badRequest("expires_at must be in the future");
+            if (!expiresAt.isAfter(now) || expiresAt.isAfter(now.plusSeconds(MAX_SECONDS))) {
+                throw IssueApiException.badRequest("expires_at must be in the future and within one year");
             }
-            long diff = Duration.between(now, expiresAt).getSeconds();
-            if (diff < MIN_EXPIRY_SECONDS || diff > MAX_EXPIRY_SECONDS) {
-                throw IssueApiException.badRequest("expires_at must be between 1 minute and 90 days from now");
+        } else if (in.expiresInSeconds() != 0) {
+            if (in.expiresInSeconds() < 60 || in.expiresInSeconds() > MAX_SECONDS) {
+                throw IssueApiException.badRequest("expires_in_seconds must be between 60 and 31536000");
             }
-        } else if (in.expirySeconds() != null) {
-            if (in.expirySeconds() < MIN_EXPIRY_SECONDS || in.expirySeconds() > MAX_EXPIRY_SECONDS) {
-                throw IssueApiException.badRequest("expiry_seconds must be between 60 and 7776000");
-            }
-            expirySeconds = in.expirySeconds();
+            expirySeconds = in.expiresInSeconds();
             expiresAt = now.plusSeconds(expirySeconds);
         }
-
-        String onTimeout = (in.onTimeout() == null || in.onTimeout().isBlank()) ? null : in.onTimeout().strip();
-        if (onTimeout != null && !Set.of("stop", "wake").contains(onTimeout)) {
-            throw IssueApiException.badRequest("on_timeout must be stop or wake");
-        }
-        if (expiresAt != null && onTimeout == null) {
-            onTimeout = "stop";
-        }
-
         Integer maxFires = in.maxFires();
-        if (maxFires != null && (maxFires < 1 || maxFires > MAX_FIRES_CAP)) {
-            throw IssueApiException.badRequest("max_fires must be between 1 and " + MAX_FIRES_CAP);
+        if (maxFires != null && maxFires == 0) maxFires = null;
+        if (maxFires != null && (maxFires < 1 || maxFires > 1000 || !"continuous".equals(mode))) {
+            throw IssueApiException.badRequest("max_fires must be 1–1000 on a repeating rule");
         }
+        if (maxFires == null && "event".equals(kind) && "continuous".equals(mode)) maxFires = 20;
 
         return new ValidatedWakeup(
                 parentCommentId,
@@ -1476,226 +1334,132 @@ class IssueWakeupSupport {
                 expirySeconds,
                 onTimeout,
                 conditionJson,
-                conditionStateJson,
                 maxFires);
     }
 
-    private record ValidatedCondition(String conditionJson, String baselineStateJson, List<String> derivedEvents) {}
-
-    private ValidatedCondition validateCondition(ReadContext ctx, IssueRow issue, WakeupConditionInput cond) {
-        String type = cond.type() == null ? "" : cond.type().strip();
-        ObjectNode node = json.createObjectNode().put("type", type);
-        ObjectNode baseline = json.createObjectNode();
-        List<String> derived = new ArrayList<>();
-
-        switch (type) {
-            case "issue_field" -> {
-                String field = cond.field() == null ? "" : cond.field().strip();
-                if (!Set.of("status", "assignee", "priority").contains(field)) {
-                    throw IssueApiException.badRequest("condition field must be status, assignee, or priority");
-                }
-                node.put("field", field);
-                if (Boolean.TRUE.equals(cond.anyValue())) {
-                    node.put("any_value", true);
-                } else {
-                    if (cond.equals() == null || cond.equals().isBlank()) {
-                        throw IssueApiException.badRequest("condition equals or any_value is required");
-                    }
-                    node.put("equals", cond.equals().strip());
-                }
-                String currentVal = switch (field) {
-                    case "status" -> issue.status();
-                    case "priority" -> issue.priority();
-                    case "assignee" -> issue.assigneeId() == null ? "" : issue.assigneeId().toString();
-                    default -> "";
-                };
-                baseline.put("value", currentVal);
-                derived.add(switch (field) {
-                    case "status" -> "issue.status_changed";
-                    case "assignee" -> "issue.assigned";
-                    default -> "issue.updated";
-                });
-            }
-            case "children_done" -> {
-                if (cond.stage() != null) {
-                    node.put("stage", cond.stage());
-                }
-                derived.add("sub_issue.completed");
-            }
-            case "pull_request" -> {
-                String event = cond.event() == null ? "" : cond.event().strip();
-                if (!Set.of("opened", "merged", "closed", "checks_finished", "conflicts").contains(event)) {
-                    throw IssueApiException.badRequest("invalid pull_request condition event");
-                }
-                node.put("event", event);
-                if (cond.conclusion() != null && !cond.conclusion().isBlank()) {
-                    node.put("conclusion", cond.conclusion().strip());
-                }
-                derived.addAll(List.of(
-                        "pull_request.opened",
-                        "pull_request.updated",
-                        "pull_request.merged",
-                        "pull_request.closed"));
-            }
-            case "other_issue" -> {
-                UUID otherId = IssueJsonSupport.parseUuidOrBadRequest(cond.issueId(), "condition.issue_id");
-                if (otherId.equals(issue.id())) {
-                    throw IssueApiException.badRequest("other_issue condition must reference a different issue");
-                }
-                IssueRow other = projection.loadIssueById(ctx, otherId);
-                if (other == null) {
-                    throw IssueApiException.badRequest("condition target issue not found");
-                }
-                node.put("issue_id", otherId.toString());
-                String event = (cond.event() == null || cond.event().isBlank()) ? "done" : cond.event().strip();
-                if (!Set.of("done", "closed", "status_changed").contains(event)) {
-                    throw IssueApiException.badRequest("invalid other_issue condition event");
-                }
-                node.put("event", event);
-                baseline.put("status", other.status());
-            }
-            default -> throw IssueApiException.badRequest("unsupported condition type");
-        }
-        return new ValidatedCondition(node.toString(), baseline.toString(), derived);
+    private boolean validAssignee(UUID workspace, String type, UUID id) {
+        String query = switch (Objects.toString(type, "")) {
+            case "member" -> "SELECT EXISTS(SELECT 1 FROM member WHERE workspace_id=? AND user_id=?)";
+            case "agent" -> "SELECT EXISTS(SELECT 1 FROM agent WHERE workspace_id=? AND id=?)";
+            case "squad" -> "SELECT EXISTS(SELECT 1 FROM squad WHERE workspace_id=? AND id=?)";
+            default -> throw IssueApiException.badRequest("assignee_type must be member, agent or squad");
+        };
+        return jdbc.sql(query).params(workspace, id).query(Boolean.class).single();
     }
 
-    private Instant computeRearmNextFireAt(StoredWakeup w, String fireAtOverride, Instant now) {
+    private ObjectNode validateCondition(IssueRow issue, WakeupConditionInput c, List<String> hints) {
+        ObjectNode out = json.createObjectNode().put("type", c.type());
+        UUID workspace = issue.workspaceId();
+        switch (Objects.toString(c.type(), "")) {
+            case "issue_field" -> {
+                out.put("field", c.field());
+                switch (Objects.toString(c.field(), "")) {
+                    case "status" -> {
+                        if (c.value() == null || !c.value().isTextual() || c.value().asText().isEmpty()) {
+                            throw IssueApiException.badRequest("status value must be a status key");
+                        }
+                        if (!IssueWorkflowSupport.CANONICAL_STATUSES.contains(c.value().asText())
+                                && !jdbc.sql("SELECT EXISTS(SELECT 1 FROM issue_status WHERE workspace_id=? AND key=?)")
+                                .params(workspace, c.value().asText()).query(Boolean.class).single()) {
+                            throw IssueApiException.badRequest("unknown status");
+                        }
+                        out.set("value", c.value());
+                        hints.add("issue.status_changed");
+                    }
+                    case "assignee" -> {
+                        UUID id = IssueJsonSupport.parseUuidOrBadRequest(c.assigneeId(), "assignee_id");
+                        if (!validAssignee(workspace, c.assigneeType(), id)) throw IssueApiException.badRequest("unknown assignee");
+                        out.put("assignee_type", c.assigneeType()).put("assignee_id", id.toString());
+                        hints.add("issue.assignee_changed");
+                    }
+                    case "label" -> {
+                        UUID id = IssueJsonSupport.parseUuidOrBadRequest(c.labelId(), "label_id");
+                        if (!jdbc.sql("SELECT EXISTS(SELECT 1 FROM issue_label WHERE workspace_id=? AND id=?)")
+                                .params(workspace, id).query(Boolean.class).single()) throw IssueApiException.badRequest("unknown label");
+                        out.put("label_id", id.toString());
+                        hints.add("issue.labels_changed");
+                    }
+                    case "property" -> {
+                        UUID id = IssueJsonSupport.parseUuidOrBadRequest(c.propertyId(), "property_id");
+                        if (!jdbc.sql("SELECT EXISTS(SELECT 1 FROM issue_property WHERE workspace_id=? AND id=? AND archived_at IS NULL)")
+                                .params(workspace, id).query(Boolean.class).single()) throw IssueApiException.badRequest("unknown property");
+                        if (c.value() == null || c.value().isNull()
+                                || WakeupEvidence.canonical(c.value()).getBytes(StandardCharsets.UTF_8).length > 1024) {
+                            throw IssueApiException.badRequest("property value must be a JSON value within 1 KB");
+                        }
+                        out.put("property_id", id.toString()).set("value", c.value());
+                        hints.add("issue.properties_changed");
+                    }
+                    default -> throw IssueApiException.badRequest("field must be status, assignee, label or property");
+                }
+            }
+            case "children_done" -> {
+                if (Boolean.TRUE.equals(c.eachStage())) throw IssueApiException.badRequest("each_stage is reserved for the platform's sub-issue rule");
+                if (c.stage() != null) {
+                    if (c.stage() < 1 || c.stage() > 1000) throw IssueApiException.badRequest("stage must be a positive number");
+                    out.put("stage", c.stage());
+                }
+            }
+            case "pull_request" -> {
+                if (!Set.of("checks_finished", "merged", "conflicts").contains(Objects.toString(c.event(), ""))) {
+                    throw IssueApiException.badRequest("event must be checks_finished, merged or conflicts");
+                }
+                out.put("event", c.event());
+            }
+            case "other_issue" -> {
+                UUID id = IssueJsonSupport.parseUuidOrBadRequest(c.issueId(), "issue_id");
+                if (id.equals(issue.id())) throw IssueApiException.badRequest("watch another issue, not this one");
+                if (!Set.of("done", "ended", "in_review", "blocked").contains(Objects.toString(c.state(), ""))) {
+                    throw IssueApiException.badRequest("state must be done, ended, in_review or blocked");
+                }
+                String identifier = jdbc.sql("""
+                        SELECT w.issue_prefix||'-'||i.number FROM issue i JOIN workspace w ON w.id=i.workspace_id
+                        WHERE i.workspace_id=? AND i.id=?
+                        """).params(workspace, id).query(String.class).optional()
+                        .orElseThrow(() -> IssueApiException.badRequest("unknown issue"));
+                out.put("issue_id", id.toString()).put("state", c.state()).put("identifier", identifier);
+            }
+            default -> throw IssueApiException.badRequest("type must be issue_field, children_done, pull_request or other_issue");
+        }
+        return out;
+    }
+
+    private static Instant nextCron(String expression, String timezone, Instant now) {
+        try {
+            return CronEvaluator.nextOccurrenceAfterUtc(expression, timezone, now)
+                    .orElseThrow(() -> IssueApiException.badRequest("cron must have a future occurrence"));
+        } catch (IllegalArgumentException e) {
+            throw IssueApiException.badRequest("cron must have a future occurrence");
+        }
+    }
+
+    private Instant computeRearmNextFireAt(IssueWakeup w, String fireAtOverride, Instant now) {
         return switch (w.kind()) {
             case "event" -> null;
             case "at" -> {
                 Instant target = (fireAtOverride != null && !fireAtOverride.isBlank())
                         ? parseRfc3339(fireAtOverride, "fire_at")
-                        : w.nextFireAt();
+                        : w.next();
                 if (target == null || !target.isAfter(now)) {
                     throw IssueApiException.badRequest("fire_at must be in the future to re-enable an 'at' wakeup");
                 }
                 yield target;
             }
-            case "every" -> now.plusSeconds(w.intervalSeconds() == null ? 60L : w.intervalSeconds());
-            case "cron" -> CronSchedule.parse(w.cronExpression()).nextAfter(now, ZoneId.of(w.timezone()));
+            case "every" -> now.plusSeconds(w.interval() == null ? 60L : w.interval());
+            case "cron" -> nextCron(w.cron(), w.timezone(), now);
             default -> null;
         };
     }
 
-    private TaskRecord enqueueWakeupRun(
-            UUID workspaceId,
-            IssueRow issue,
-            UUID wakeupId,
-            String systemRule,
-            UUID targetAgentId,
-            UUID originatorUserId,
-            boolean isLeaderTask,
-            UUID squadId,
-            String instruction,
-            List<String> eventTypes) {
-        TaskRecord created = taskQueue.enqueueIssueTask(new IssueTaskEnqueueRequest(
-                workspaceId,
-                issue.id(),
-                targetAgentId,
-                issue.priority(),
-                RunOrigin.NAMED,
-                originatorUserId,
-                null,
-                List.of(),
-                false,
-                isLeaderTask,
-                squadId,
-                instruction,
-                issue.status(),
-                null,
-                false,
-                false,
-                null,
-                null,
-                false));
-
-        ObjectNode wakeupCtx = json.createObjectNode().put("wakeup_id", wakeupId.toString());
-        if (systemRule != null && !systemRule.isEmpty()) {
-            wakeupCtx.put("wakeup_system", systemRule);
-        }
-        ObjectNode evidence = wakeupCtx.putObject("wakeup_evidence");
-        ArrayNode facts = evidence.putArray("facts");
-        for (String ev : eventTypes) {
-            facts.addObject().put("event_type", ev);
-        }
-        jdbc.sql("""
-                UPDATE agent_task_queue
-                SET context = COALESCE(context, '{}'::jsonb) || ?::jsonb
-                WHERE id = ?
-                """)
-                .params(wakeupCtx.toString(), created.id())
-                .update();
-        return taskQueue.getTask(created.id());
-    }
-
-    private void consumeRuleReceiptsAndAdvance(UUID wakeupId, long revision, boolean onceMode, UUID taskId) {
-        jdbc.sql("""
-                UPDATE issue_wakeup_receipt
-                SET task_id = ?, processed_at = now()
-                WHERE wakeup_id = ? AND revision = ? AND processed_at IS NULL
-                """)
-                .params(taskId, wakeupId, revision)
-                .update();
-        jdbc.sql("""
-                UPDATE issue_wakeup
-                SET enabled = CASE WHEN ? THEN FALSE ELSE enabled END,
-                    last_task_id = ?,
-                    fire_count = fire_count + 1,
-                    last_error = NULL,
-                    updated_at = clock_timestamp()
-                WHERE id = ?
-                """)
-                .params(!onceMode ? false : true, taskId, wakeupId)
-                .update();
-    }
-
-    private record StoredWakeup(
-            UUID id,
-            UUID workspaceId,
-            UUID issueId,
-            UUID agentId,
-            UUID createdBy,
-            String kind,
-            String mode,
-            Long intervalSeconds,
-            String cronExpression,
-            String timezone,
-            Instant nextFireAt,
-            Instant expiresAt,
-            Long expirySeconds,
-            String instruction,
-            String systemRule,
-            long revision) {}
-
-    private StoredWakeup lockWakeupForIssue(IssueRow issue, UUID wakeupId) {
-        StoredWakeup row = jdbc.sql(LOCK_ISSUE_WAKEUP)
-                .param("id", wakeupId)
-                .query((rs, i) -> new StoredWakeup(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("workspace_id", UUID.class),
-                        rs.getObject("issue_id", UUID.class),
-                        rs.getObject("agent_id", UUID.class),
-                        rs.getObject("created_by", UUID.class),
-                        rs.getString("kind"),
-                        rs.getString("mode"),
-                        rs.getObject("interval_seconds", Long.class),
-                        rs.getString("cron_expression"),
-                        rs.getString("timezone"),
-                        toInstant(rs.getTimestamp("next_fire_at")),
-                        toInstant(rs.getTimestamp("expires_at")),
-                        rs.getObject("expiry_seconds", Long.class),
-                        rs.getString("instruction"),
-                        rs.getString("system_rule"),
-                        rs.getLong("revision")))
-                .optional()
-                .orElse(null);
-        if (row == null || !issue.id().equals(row.issueId()) || !issue.workspaceId().equals(row.workspaceId())) {
-            throw IssueApiException.notFound("wakeup not found");
-        }
-        return row;
+    private IssueWakeup lockWakeupForIssue(IssueRow issue, UUID wakeupId) {
+        return jdbc.sql(LOCK_ISSUE_WAKEUP).param("id", wakeupId).query(IssueWakeup::read).optional()
+                .filter(w -> issue.id().equals(w.issue()) && issue.workspaceId().equals(w.workspace()))
+                .orElseThrow(() -> IssueApiException.notFound("wakeup not found"));
     }
 
     private IssueRow lockWakeupIssueOrThrow(UUID workspaceId, UUID issueId) {
+        jdbc.sql("SELECT id FROM workspace WHERE id=? FOR KEY SHARE").param(workspaceId).query(UUID.class)
+                .optional().orElseThrow(() -> IssueApiException.notFound("wakeup not found"));
         IssueRow locked = jdbc.sql(LOCK_WAKEUP_ISSUE)
                 .param("id", issueId)
                 .query(projection::readIssueRow)
@@ -1734,24 +1498,12 @@ class IssueWakeupSupport {
                 .list();
     }
 
-    private void requireCanManageWakeup(UUID workspaceId, UUID memberId, StoredWakeup w) {
-        if (w.systemRule() != null) {
-            if (!actors.isActiveNonGuestMember(workspaceId, memberId)) {
-                throw IssueApiException.forbidden("wakeup permission denied");
-            }
-            return;
-        }
-        if (memberId != null && (memberId.equals(w.createdBy()) || isWorkspaceAdmin(workspaceId, memberId))) {
+    private void requireCanManageWakeup(UUID workspaceId, UUID memberId, IssueWakeup w) {
+        if (w.systemRule() != null) throw IssueApiException.forbidden("wakeup permission denied");
+        if (memberId != null && (memberId.equals(w.creator()) || isWorkspaceAdmin(workspaceId, memberId))) {
             return;
         }
         throw IssueApiException.forbidden("wakeup permission denied");
-    }
-
-    private UUID resolveWakeupTargetAgent(IssueRow issue, StoredWakeup w) {
-        if (w.systemRule() != null) {
-            return workflows.resolveAssigneeAgentId(issue.workspaceId(), issue.assigneeType(), issue.assigneeId());
-        }
-        return w.agentId();
     }
 
     private UUID requireHumanOriginator(HttpServletRequest request, ReadContext ctx) {
@@ -1766,14 +1518,14 @@ class IssueWakeupSupport {
         Boolean exists = jdbc.sql("""
                 SELECT EXISTS (
                     SELECT 1 FROM agent
-                    WHERE id = ? AND workspace_id = ? AND kind = 'user' AND archived_at IS NULL
+                    WHERE id = ? AND workspace_id = ? AND kind = 'user' AND archived_at IS NULL AND runtime_id IS NOT NULL
                 )
                 """)
                 .params(agentId, workspaceId)
                 .query(Boolean.class)
                 .single();
         if (!Boolean.TRUE.equals(exists)) {
-            throw IssueApiException.badRequest("agent not found or archived");
+            throw IssueApiException.forbidden("wakeup_agent_not_invocable", "wakeup permission denied: the agent cannot be run");
         }
         if (!actors.invokableAgentIdsForUser(workspaceId, memberId, List.of(agentId)).contains(agentId)) {
             throw IssueApiException.forbidden("wakeup_agent_not_invocable", "you do not have permission to invoke this agent");
@@ -1830,17 +1582,6 @@ class IssueWakeupSupport {
         }
         actors.publishRealtimeOnly(
                 new WorkspaceEvent("issue:wakeups_changed", workspaceId, "system", null, payload, null));
-    }
-
-    private static IssueApiException mapWakeupDispatchException(TaskQueueException e) {
-        int st = e.httpStatus();
-        if (st == 403) {
-            return IssueApiException.forbidden("wakeup_agent_not_invocable", e.getMessage());
-        }
-        if (st == 409) {
-            return IssueApiException.conflict(e.getMessage());
-        }
-        return IssueApiException.badRequest(e.getMessage());
     }
 
     private ObjectNode mapWakeupRow(ResultSet rs) throws SQLException {
@@ -1987,8 +1728,8 @@ class IssueWakeupSupport {
         return ts == null ? null : OffsetDateTime.ofInstant(ts, ZoneOffset.UTC);
     }
 
-    private static Instant toInstant(Timestamp ts) {
-        return ts == null ? null : ts.toInstant();
+    private Instant databaseTime() {
+        return jdbc.sql("SELECT now()").query(Timestamp.class).single().toInstant();
     }
 
     private static Object hiddenProjectsArray(ReadContext ctx) {
@@ -2059,145 +1800,4 @@ class IssueWakeupSupport {
         else node.put(key, val);
     }
 
-    /**
-     * Standard 5-field cron evaluator ({@code minute hour day-of-month month day-of-week}).
-     */
-    static final class CronSchedule {
-        private final BitSet minutes;
-        private final BitSet hours;
-        private final BitSet daysOfMonth;
-        private final BitSet months;
-        private final BitSet daysOfWeek;
-        private final boolean domWildcard;
-        private final boolean dowWildcard;
-
-        private CronSchedule(
-                BitSet minutes,
-                BitSet hours,
-                BitSet daysOfMonth,
-                BitSet months,
-                BitSet daysOfWeek,
-                boolean domWildcard,
-                boolean dowWildcard) {
-            this.minutes = minutes;
-            this.hours = hours;
-            this.daysOfMonth = daysOfMonth;
-            this.months = months;
-            this.daysOfWeek = daysOfWeek;
-            this.domWildcard = domWildcard;
-            this.dowWildcard = dowWildcard;
-        }
-
-        static CronSchedule parse(String expr) {
-            if (expr == null) {
-                throw IssueApiException.badRequest("invalid cron_expression");
-            }
-            String[] parts = expr.strip().split("\\s+");
-            if (parts.length != 5) {
-                throw IssueApiException.badRequest("cron_expression must have 5 fields");
-            }
-            BitSet mins = parseField(parts[0], 0, 59, false);
-            BitSet hrs = parseField(parts[1], 0, 23, false);
-            BitSet dom = parseField(parts[2], 1, 31, false);
-            BitSet mos = parseField(parts[3], 1, 12, false);
-            BitSet dow = parseField(parts[4], 0, 7, true);
-            return new CronSchedule(
-                    mins, hrs, dom, mos, dow, "*".equals(parts[2]), "*".equals(parts[4]));
-        }
-
-        Instant nextAfter(Instant after, ZoneId zone) {
-            ZonedDateTime cur = ZonedDateTime.ofInstant(after, zone)
-                    .truncatedTo(ChronoUnit.MINUTES)
-                    .plusMinutes(1);
-            ZonedDateTime limit = cur.plusYears(4);
-            while (cur.isBefore(limit)) {
-                if (!months.get(cur.getMonthValue())) {
-                    cur = cur.plusMonths(1).withDayOfMonth(1).withHour(0).withMinute(0);
-                    continue;
-                }
-                if (!matchesDay(cur)) {
-                    cur = cur.plusDays(1).withHour(0).withMinute(0);
-                    continue;
-                }
-                if (!hours.get(cur.getHour())) {
-                    cur = cur.plusHours(1).withMinute(0);
-                    continue;
-                }
-                if (!minutes.get(cur.getMinute())) {
-                    cur = cur.plusMinutes(1);
-                    continue;
-                }
-                return cur.toInstant();
-            }
-            throw IssueApiException.badRequest("cron_expression has no occurrence within 4 years");
-        }
-
-        private boolean matchesDay(ZonedDateTime dt) {
-            boolean domMatch = daysOfMonth.get(dt.getDayOfMonth());
-            int dowVal = dt.getDayOfWeek().getValue() % 7; // Sunday = 0, Monday = 1 .. Saturday = 6
-            boolean dowMatch = daysOfWeek.get(dowVal);
-            if (domWildcard && dowWildcard) {
-                return true;
-            }
-            if (domWildcard) {
-                return dowMatch;
-            }
-            if (dowWildcard) {
-                return domMatch;
-            }
-            return domMatch || dowMatch;
-        }
-
-        private static BitSet parseField(String field, int min, int max, boolean mapSevenToZero) {
-            BitSet bits = new BitSet(max + 1);
-            for (String segment : field.split(",")) {
-                if (segment.isEmpty()) {
-                    throw IssueApiException.badRequest("invalid cron_expression");
-                }
-                int step = 1;
-                String rangePart = segment;
-                int slash = segment.indexOf('/');
-                if (slash >= 0) {
-                    rangePart = segment.substring(0, slash);
-                    try {
-                        step = Integer.parseInt(segment.substring(slash + 1));
-                    } catch (NumberFormatException e) {
-                        throw IssueApiException.badRequest("invalid cron_expression");
-                    }
-                    if (step <= 0) {
-                        throw IssueApiException.badRequest("invalid cron_expression");
-                    }
-                }
-                int start;
-                int end;
-                if ("*".equals(rangePart)) {
-                    start = min;
-                    end = max;
-                } else {
-                    int dash = rangePart.indexOf('-');
-                    try {
-                        if (dash >= 0) {
-                            start = Integer.parseInt(rangePart.substring(0, dash));
-                            end = Integer.parseInt(rangePart.substring(dash + 1));
-                        } else {
-                            start = Integer.parseInt(rangePart);
-                            end = slash >= 0 ? max : start;
-                        }
-                    } catch (NumberFormatException e) {
-                        throw IssueApiException.badRequest("invalid cron_expression");
-                    }
-                }
-                if (start < min || end > max || start > end) {
-                    throw IssueApiException.badRequest("invalid cron_expression");
-                }
-                for (int v = start; v <= end; v += step) {
-                    bits.set(mapSevenToZero && v == 7 ? 0 : v);
-                }
-            }
-            if (bits.isEmpty()) {
-                throw IssueApiException.badRequest("invalid cron_expression");
-            }
-            return bits;
-        }
-    }
 }

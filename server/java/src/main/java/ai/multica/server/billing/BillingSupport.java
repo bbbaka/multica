@@ -4,9 +4,7 @@ import ai.multica.server.auth.Authentication;
 import ai.multica.server.auth.TaskActor;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.MapperFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.databind.cfg.CoercionAction;
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
@@ -16,27 +14,18 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
-import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 /**
- * Shared validation, bounded JSON parsing, feature-flag evaluation, and wire models for
+ * Shared validation, bounded JSON parsing, and wire models for
  * {@code /api/cloud-billing/*} and {@code /api/cloud-subscriptions/*}.
  */
 final class BillingSupport {
@@ -49,7 +38,6 @@ final class BillingSupport {
     static final int MAX_AUTOPILOT_ADDON_PACKS = 10;
 
     static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
-    static final String BILLING_WORKSPACE_SUBSCRIPTIONS_FLAG = "billing_workspace_subscriptions";
     static final String HUMAN_ACTOR_ONLY_MESSAGE =
             "only a person signed in to Multica can do this, not an agent run or machine token; ask the user to do it themselves in Multica";
 
@@ -248,138 +236,6 @@ final class BillingSupport {
         } catch (IOException e) {
             throw new BillingApiException(400, "invalid request body");
         }
-    }
-
-    static boolean billingWorkspaceSubscriptionsEnabled(
-            Environment env, ObjectMapper json, UUID userId, UUID workspaceId) {
-        if (env == null) {
-            return false;
-        }
-        String key = BILLING_WORKSPACE_SUBSCRIPTIONS_FLAG;
-        String override = env.getProperty("FF_" + key.toUpperCase(Locale.ROOT));
-        if (override != null) {
-            return evaluateRawOverride(key, override, userId == null ? "" : userId.toString());
-        }
-        String filePath = env.getProperty("MULTICA_FEATURE_FLAGS_FILE", "").strip();
-        if (filePath.isEmpty()) {
-            return false;
-        }
-        Path path = Path.of(filePath);
-        if (!Files.exists(path)) {
-            return false;
-        }
-        try {
-            byte[] content = Files.readAllBytes(path);
-            String text = new String(content, StandardCharsets.UTF_8).strip();
-            if (text.startsWith("{")) {
-                JsonNode root = json.readTree(content);
-                if (root != null && root.isObject()) {
-                    JsonNode flags = root.has("flags") && root.get("flags").isObject() ? root.get("flags") : root;
-                    JsonNode entry = flags.get(key);
-                    if (entry != null && !entry.isNull()) {
-                        if (entry.isBoolean()) {
-                            return entry.asBoolean();
-                        }
-                        if (entry.isObject() && !entry.has("default") && !entry.has("allow") && !entry.has("deny")) {
-                            return evaluateJsonObjectFlag(entry, userId, workspaceId);
-                        }
-                    }
-                }
-            }
-            return evaluateYamlRules(text, key, userId, workspaceId);
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private static boolean evaluateJsonObjectFlag(JsonNode entry, UUID userId, UUID workspaceId) {
-        if (!entry.path("enabled").asBoolean(false)) {
-            return false;
-        }
-        boolean hasUsers = entry.has("user_ids") && entry.get("user_ids").isArray() && !entry.get("user_ids").isEmpty();
-        boolean hasWs = entry.has("workspace_ids") && entry.get("workspace_ids").isArray() && !entry.get("workspace_ids").isEmpty();
-        if (!hasUsers && !hasWs) {
-            return true;
-        }
-        if (userId != null && hasUsers && jsonArrayContains(entry.get("user_ids"), userId.toString())) {
-            return true;
-        }
-        return workspaceId != null && hasWs && jsonArrayContains(entry.get("workspace_ids"), workspaceId.toString());
-    }
-
-    private static boolean jsonArrayContains(JsonNode arr, String expected) {
-        for (JsonNode item : arr) {
-            if (item != null && item.isTextual() && expected.equals(item.asText().strip())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean evaluateYamlRules(String yamlText, String key, UUID userId, UUID workspaceId) {
-        LoaderOptions options = new LoaderOptions();
-        options.setAllowDuplicateKeys(false);
-        Yaml yaml = new Yaml(new SafeConstructor(options));
-        Object loaded = yaml.load(yamlText);
-        if (!(loaded instanceof Map<?, ?> map)) {
-            return false;
-        }
-        Object ruleObj = map.get(key);
-        if (ruleObj instanceof Boolean b) {
-            return b;
-        }
-        if (!(ruleObj instanceof Map<?, ?> rule)) {
-            return false;
-        }
-        Map<String, String> ctx = Map.of(
-                "user_id", userId == null ? "" : userId.toString(),
-                "workspace_id", workspaceId == null ? "" : workspaceId.toString());
-        if (matchesRuleList(rule, "deny", ctx)) {
-            return false;
-        }
-        if (matchesRuleList(rule, "allow", ctx)) {
-            return true;
-        }
-        Object percentObj = rule.get("percent");
-        if (percentObj == null) {
-            return Boolean.TRUE.equals(rule.get("default"));
-        }
-        if (percentObj instanceof Map<?, ?> rollout && rollout.get("percent") instanceof Number n) {
-            Object by = rollout.get("by");
-            String id = ctx.getOrDefault(by == null || by.toString().isEmpty() ? "user_id" : by.toString(), "");
-            return fnvBucket(key, id) < n.longValue();
-        }
-        return false;
-    }
-
-    private static boolean matchesRuleList(Map<?, ?> rule, String kind, Map<String, String> ctx) {
-        Object by = rule.get(kind + "_by");
-        String id = ctx.getOrDefault(by == null || by.toString().isEmpty() ? "user_id" : by.toString(), "");
-        return !id.isEmpty() && rule.get(kind) instanceof List<?> list && list.contains(id);
-    }
-
-    private static boolean evaluateRawOverride(String key, String raw, String identifier) {
-        String value = raw.strip();
-        if (value.endsWith("%")) {
-            try {
-                int pct = Integer.parseInt(value.substring(0, value.length() - 1).strip());
-                return pct <= 100 && fnvBucket(key, identifier) < pct;
-            } catch (NumberFormatException e) {
-                return false;
-            }
-        }
-        return switch (value.toLowerCase(Locale.ROOT)) {
-            case "", "false", "off", "0", "no", "f" -> false;
-            default -> true;
-        };
-    }
-
-    private static int fnvBucket(String key, String identifier) {
-        int hash = 0x811c9dc5;
-        for (byte b : (key + '\0' + identifier).getBytes(StandardCharsets.UTF_8)) {
-            hash = (hash ^ Byte.toUnsignedInt(b)) * 0x01000193;
-        }
-        return Integer.remainderUnsigned(hash, 100);
     }
 
     private static boolean isBlankAscii(byte[] bytes) {

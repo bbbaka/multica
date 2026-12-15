@@ -17,7 +17,7 @@ import java.util.regex.Pattern;
  * Validates and normalizes workspace repository references, sparse-checkout paths, and workspace
  * settings JSONB (including {@code agent_git_identity_mode} and legacy PR auto-complete switches).
  */
-final class WorkspaceRepoValidator {
+public final class WorkspaceRepoValidator {
     static final String PR_AUTO_COMPLETE_LEGACY_KEY = "github_auto_complete_on_pr_merge_enabled";
     static final String PR_AUTO_REVIEW_KEY = "github_auto_in_review_on_pr_open_enabled";
     static final String PR_AUTO_DONE_KEY = "github_auto_done_on_pr_merge_enabled";
@@ -208,7 +208,7 @@ final class WorkspaceRepoValidator {
         }
     }
 
-    static List<String> normalizeSparsePaths(List<String> paths) {
+    public static List<String> normalizeSparsePaths(List<String> paths) {
         if (paths == null || paths.isEmpty()) {
             return List.of();
         }

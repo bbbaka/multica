@@ -22,6 +22,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/handler"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/testutil"
+	"github.com/multica-ai/multica/server/pkg/featureflag"
 )
 
 func readRouter(t *testing.T, port, key string) http.Handler {
@@ -30,7 +31,12 @@ func readRouter(t *testing.T, port, key string) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, _ := NewRouterWithOptions(testPool, realtime.NewHub(), events.New(), analytics.NoopClient{}, nil, RouterOptions{JavaBackend: reads})
+	flags, err := featureflag.NewServiceFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := NewRouterWithOptions(testPool, realtime.NewHub(), events.New(), analytics.NoopClient{}, nil,
+		RouterOptions{JavaBackend: reads, FeatureFlags: flags})
 	return r
 }
 
@@ -408,6 +414,12 @@ func TestJavaBackendParity(t *testing.T) {
 	})
 	t.Run("agent-configuration", func(t *testing.T) {
 		compareJavaAgentConfiguration(t, original, direct)
+	})
+	t.Run("plugins", func(t *testing.T) {
+		compareJavaPlugins(t, original, direct)
+	})
+	t.Run("mcp-gateway", func(t *testing.T) {
+		compareJavaMcpGateway(t, original, direct)
 	})
 	t.Run("mcp-logs", func(t *testing.T) {
 		compareJavaMcpLogs(t, original, direct)

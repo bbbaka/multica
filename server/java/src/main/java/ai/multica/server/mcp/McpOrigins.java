@@ -6,7 +6,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Component;
 
 @Component
-final class McpOrigins {
+public final class McpOrigins {
     private final String publicUrl;
     final String appUrl;
 
@@ -18,7 +18,7 @@ final class McpOrigins {
         this.appUrl = app.isEmpty() ? trimUrl(frontendOrigin) : app;
     }
 
-    String issuer(HttpServletRequest request) {
+    public String issuer(HttpServletRequest request) {
         if (!publicUrl.isEmpty()) {
             return publicUrl;
         }

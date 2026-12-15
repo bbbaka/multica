@@ -1,5 +1,8 @@
 package ai.multica.server.workspaces;
 
+import ai.multica.server.reads.ReadContext;
+import ai.multica.server.reads.WorkspaceEvent;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import java.net.URI;
@@ -13,6 +16,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.event.EventListener;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 
@@ -59,6 +63,23 @@ class CollabRevalidator implements AutoCloseable {
 
     boolean enabled() {
         return http != null && revalidateUri != null;
+    }
+
+    @EventListener
+    void onProjectAccessChange(WorkspaceEvent event) {
+        if (!enabled() || event.workspaceId() == null) return;
+        switch (event.type()) {
+            case "project:updated", "project:members_changed", "project:deleted" -> revalidateIssues(event.workspaceId());
+            case "issue:updated" -> {
+                if (!Boolean.TRUE.equals(event.payload().get("project_changed"))) return;
+                JsonNode issue = json.valueToTree(event.payload().get("issue"));
+                UUID id = ReadContext.parseId(issue.path("id").asText(""));
+                if (id != null) {
+                    sendAsync(Map.of("workspace_id", event.workspaceId().toString(), "document", "issue:" + id,
+                            "not_before", Instant.now().toEpochMilli()));
+                }
+            }
+        }
     }
 
     @Override

@@ -1,9 +1,13 @@
 package ai.multica.server.auth;
 
+import ai.multica.server.mcp.McpOrigins;
+import ai.multica.server.reads.SqlcQueries;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.sql.SQLException;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.boot.autoconfigure.web.servlet.error.BasicErrorController;
@@ -27,13 +31,18 @@ public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
     public static final String PLUGIN_BEARER_TOKEN = "multica.plugin.bearerToken";
     public static final String APPS_RUN_TOKEN = "multica.apps.runToken";
     public static final String MCP_AUTH = "multica.mcp.auth";
+    private static final SqlcQueries OAUTH = SqlcQueries.load("mcp_oauth.sql");
+    private static final SqlcQueries PERSONAL = SqlcQueries.load("personal_access_token.sql");
+    private final McpOrigins origins;
     private final TaskAccess tasks;
     private final SessionTokens sessions;
     private final JdbcClient jdbc;
     private final AccountPolicy policy;
     private final ObjectMapper json;
 
-    Authentication(SessionTokens sessions, JdbcClient jdbc, AccountPolicy policy, ObjectMapper json, TaskAccess tasks) {
+    Authentication(SessionTokens sessions, JdbcClient jdbc, AccountPolicy policy, ObjectMapper json,
+                   TaskAccess tasks, McpOrigins origins) {
+        this.origins = origins;
         this.tasks = tasks;
         this.sessions = sessions;
         this.jdbc = jdbc;
@@ -49,7 +58,7 @@ public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
     private record Account(String email, boolean deleted) {}
     public record PersonalToken(UUID id, UUID userId, UUID workspaceId, boolean rest) {}
     public record McpPrincipal(String authType, UUID tokenId, UUID grantId, String name, String tokenPrefix,
-                               UUID userId, UUID workspaceId, java.util.List<String> scopes) {}
+                               UUID userId, UUID workspaceId, List<String> scopes) {}
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws IOException {
@@ -63,14 +72,8 @@ public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
         if (uri.equals("/api/daemon") || uri.startsWith("/api/daemon/")) {
             return authenticateDaemon(request, response);
         }
-        if (uri.equals("/v1") || uri.startsWith("/v1/")) {
-            return authenticatePluginV1(request, response);
-        }
         if (isMcpGatewayPath(uri)) {
             return authenticateMcpGateway(request, response);
-        }
-        if (uri.equals("/api/apps/mcp") || uri.startsWith("/api/apps/mcp/") || uri.equals("/api/apps/lark/proxy")) {
-            return authenticateAppsRunToken(request, response);
         }
         if (!sessions.enabled()) {
             return error(response, 503, "session authentication unavailable");
@@ -255,47 +258,6 @@ public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
         return uri.matches("^(/api)?/w/[^/]+/mcp/?$");
     }
 
-    private boolean authenticatePluginV1(HttpServletRequest request, HttpServletResponse response) throws IOException {
-        String header = request.getHeader("Authorization");
-        if (header != null && header.startsWith("Bearer ")) {
-            String raw = header.substring(7).strip();
-            if (raw.startsWith("mpi_") || raw.startsWith("mpc_")) {
-                request.setAttribute(PLUGIN_BEARER_TOKEN, raw);
-                return true;
-            }
-        }
-        String reqId = request.getHeader("X-Request-Id");
-        if (reqId == null || reqId.isBlank()) {
-            reqId = UUID.randomUUID().toString();
-        }
-        response.setHeader("X-Request-Id", reqId);
-        response.setContentType("application/problem+json");
-        response.setStatus(401);
-        response.getOutputStream().write(json.writeValueAsBytes(Map.of(
-                "type", "urn:multica:problem:plugin_bearer_required",
-                "title", "Unauthorized",
-                "status", 401,
-                "code", "plugin_bearer_required",
-                "detail", "plugin bearer token required",
-                "request_id", reqId,
-                "error", "plugin bearer token required")));
-        response.getOutputStream().write('\n');
-        return false;
-    }
-
-    private boolean authenticateAppsRunToken(HttpServletRequest request, HttpServletResponse response) throws IOException {
-        String header = request.getHeader("Authorization");
-        if (header == null || !header.startsWith("Bearer ")) {
-            return plain(response, 401, "missing authorization");
-        }
-        String raw = header.substring(7).strip();
-        if (!raw.startsWith("mca_")) {
-            return plain(response, 401, "invalid token");
-        }
-        request.setAttribute(APPS_RUN_TOKEN, raw);
-        return true;
-    }
-
     private boolean authenticateDaemon(HttpServletRequest request, HttpServletResponse response) throws IOException {
         String header = request.getHeader("Authorization");
         if (header == null || header.isBlank()) {
@@ -399,121 +361,76 @@ public class Authentication implements WebMvcConfigurer, HandlerInterceptor {
         return true;
     }
 
-    private boolean authenticateMcpGateway(HttpServletRequest request, HttpServletResponse response) throws IOException {
-        response.setHeader("Access-Control-Allow-Origin", "*");
-        response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, MCP-Protocol-Version");
-        response.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate");
-        String reqPath = request.getRequestURI().replaceFirst("/+$", "");
-        if (reqPath.isEmpty()) {
-            reqPath = "/mcp";
-        }
-        String proto = request.getHeader("X-Forwarded-Proto");
-        proto = proto != null && (proto.startsWith("https") || proto.startsWith("http"))
-                ? proto.split(",")[0].strip() : (request.isSecure() ? "https" : "http");
-        String host = request.getHeader("X-Forwarded-Host");
-        host = host != null && !host.isBlank() ? host.split(",")[0].strip()
-                : (request.getHeader("Host") != null ? request.getHeader("Host") : request.getServerName() + ":" + request.getServerPort());
-        String pub = System.getenv("MULTICA_PUBLIC_URL");
-        String origin = pub != null && !pub.isBlank() ? pub.strip().replaceFirst("/+$", "") : proto + "://" + host;
-        String metaUrl = origin + "/.well-known/oauth-protected-resource" + reqPath;
-
+    public boolean authenticateMcpGateway(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        String path = request.getRequestURI().replaceFirst("/+$", "");
+        String metadata = origins.issuer(request) + "/.well-known/oauth-protected-resource"
+                + (path.isEmpty() ? "/mcp" : path);
+        String challenge = "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metadata + "\"";
         String header = request.getHeader("Authorization");
-        if (header == null || !header.startsWith("Bearer ") || header.substring(7).isBlank()) {
-            response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\"");
+        String raw = header != null && header.startsWith("Bearer ") ? header.substring(7).strip() : "";
+        if (raw.isEmpty()) {
+            response.setHeader("WWW-Authenticate", challenge);
             return error(response, 401, "missing bearer token");
         }
-        String raw = header.substring(7).strip();
-        if (!raw.startsWith("moa_") && !raw.startsWith("mul_")) {
-            response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\", error=\"invalid_token\"");
+        String invalid = challenge + ", error=\"invalid_token\"";
+        boolean oauth = raw.startsWith("moa_");
+        if (!oauth && !raw.startsWith("mul_")) {
+            response.setHeader("WWW-Authenticate", invalid);
             return error(response, 401, "MCP requires an OAuth access token (moa_) or personal access token (mul_)");
         }
-        String hash = AccountPolicy.hash(raw);
-        if (raw.startsWith("moa_")) {
-            record OAuthRow(UUID tokenId, UUID grantId, UUID userId, UUID workspaceId, String clientName, String tokenPrefix, java.sql.Array scopes) {}
-            OAuthRow row;
-            try {
-                row = jdbc.sql("""
-                        SELECT t.id AS token_id, g.id AS grant_id, g.user_id, g.workspace_id,
-                               COALESCE(c.client_name, '') AS client_name, COALESCE(t.access_token_prefix, 'moa_') AS token_prefix, g.scopes
-                        FROM mcp_oauth_token t
-                        JOIN mcp_oauth_grant g ON g.id = t.grant_id
-                        LEFT JOIN mcp_oauth_client c ON c.client_id = g.client_id
-                        WHERE t.access_token_hash = ? AND t.revoked_at IS NULL AND g.revoked_at IS NULL
-                          AND t.access_expires_at > now()
-                        """).param(hash).query((rs, i) -> new OAuthRow(
-                        rs.getObject("token_id", UUID.class), rs.getObject("grant_id", UUID.class),
-                        rs.getObject("user_id", UUID.class), rs.getObject("workspace_id", UUID.class),
-                        rs.getString("client_name"), rs.getString("token_prefix"), rs.getArray("scopes")))
-                        .optional().orElse(null);
-            } catch (DataAccessException e) {
-                return error(response, 503, "oauth token lookup unavailable");
-            }
-            if (row == null) {
-                response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\", error=\"invalid_token\"");
-                return error(response, 401, "invalid or expired token");
-            }
-            java.util.List<String> scopes = extractScopes(row.scopes());
-            if (!checkAccount(response, row.userId(), null)) {
-                return false;
-            }
-            if (!allowsMcpRead(scopes)) {
-                return error(response, 403, "token scope does not allow MCP access");
-            }
-            request.setAttribute(SessionTokens.USER_ID, row.userId());
-            request.setAttribute(WORKSPACE, row.workspaceId());
-            request.setAttribute(MCP_AUTH, new McpPrincipal("oauth", row.tokenId(), row.grantId(), row.clientName(),
-                    row.tokenPrefix(), row.userId(), row.workspaceId(), scopes));
-            return true;
-        }
-        record PatMcpRow(UUID id, UUID userId, UUID workspaceId, String name, String prefix, java.sql.Array scopes) {}
-        PatMcpRow pat;
+
+        String query = oauth ? OAUTH.statement("GetActiveMCPOAuthAccessTokenByHash", "hash")
+                : PERSONAL.statement("GetPersonalAccessTokenByHash", "hash");
+        McpPrincipal principal;
         try {
-            pat = jdbc.sql("""
-                    SELECT id, user_id, workspace_id, name, token_prefix AS prefix, scopes
-                    FROM personal_access_token WHERE token_hash = ? AND NOT revoked
-                      AND (expires_at IS NULL OR expires_at > now())
-                    """).param(hash).query((rs, i) -> new PatMcpRow(
-                    rs.getObject("id", UUID.class), rs.getObject("user_id", UUID.class),
-                    rs.getObject("workspace_id", UUID.class), rs.getString("name"),
-                    rs.getString("prefix"), rs.getArray("scopes"))).optional().orElse(null);
+            principal = jdbc.sql(query).param("hash", AccountPolicy.hash(raw)).query((rs, i) -> new McpPrincipal(
+                    oauth ? "oauth" : "pat", oauth ? null : rs.getObject("id", UUID.class),
+                    oauth ? rs.getObject("grant_id", UUID.class) : null, rs.getString(oauth ? "client_name" : "name"),
+                    rs.getString("token_prefix"), rs.getObject("user_id", UUID.class),
+                    rs.getObject("workspace_id", UUID.class), extractScopes(rs.getArray("scopes"))))
+                    .optional().orElse(null);
         } catch (DataAccessException e) {
-            return error(response, 503, "pat lookup unavailable");
+            response.setHeader("WWW-Authenticate", invalid);
+            return oauth ? error(response, 401, "invalid or expired token")
+                    : plain(response, 503, "pat lookup unavailable");
         }
-        if (pat == null) {
-            response.setHeader("WWW-Authenticate", "Bearer realm=\"multica-mcp\", resource_metadata=\"" + metaUrl + "\", error=\"invalid_token\"");
-            return error(response, 401, "invalid token");
+        if (principal == null) {
+            response.setHeader("WWW-Authenticate", invalid);
+            return oauth ? error(response, 401, "invalid or expired token") : plain(response, 401, "invalid token");
         }
-        java.util.List<String> scopes = extractScopes(pat.scopes());
-        if (!checkAccount(response, pat.userId(), null)) {
+        if (!checkAccount(response, principal.userId(), null)) {
+            if (!oauth) response.setHeader("WWW-Authenticate", invalid);
             return false;
         }
-        if (!allowsMcpRead(scopes)) {
+        try {
+            String touch = oauth ? OAUTH.statement("TouchMCPOAuthGrantLastUsed", "id")
+                    : PERSONAL.statement("UpdatePersonalAccessTokenLastUsed", "id");
+            jdbc.sql(touch).param("id", oauth ? principal.grantId() : principal.tokenId()).update();
+        } catch (DataAccessException ignored) {
+            // Usage telemetry is best effort. The live grant and token determine authorization.
+        }
+        if (!allowsMcpRead(principal.scopes())) {
             return error(response, 403, "token scope does not allow MCP access");
         }
-        request.setAttribute(SessionTokens.USER_ID, pat.userId());
-        request.setAttribute(WORKSPACE, pat.workspaceId());
-        request.setAttribute(MCP_AUTH, new McpPrincipal("pat", pat.id(), null, pat.name(), pat.prefix(),
-                pat.userId(), pat.workspaceId(), scopes));
+        request.setAttribute(SessionTokens.USER_ID, principal.userId());
+        request.setAttribute(WORKSPACE, principal.workspaceId());
+        request.setAttribute(MCP_AUTH, principal);
         return true;
     }
 
-    private static java.util.List<String> extractScopes(java.sql.Array sqlArray) {
-        if (sqlArray == null) {
-            return java.util.List.of();
-        }
+    private static List<String> extractScopes(java.sql.Array scopes) throws SQLException {
+        if (scopes == null) return List.of();
         try {
-            Object raw = sqlArray.getArray();
-            sqlArray.free();
-            if (raw instanceof String[] arr) {
-                return java.util.List.of(arr);
+            if (scopes.getArray() instanceof String[] values) {
+                return List.of(values);
             }
-        } catch (java.sql.SQLException ignored) {
+            throw new SQLException("Invalid MCP scope array");
+        } finally {
+            scopes.free();
         }
-        return java.util.List.of();
     }
 
-    private static boolean allowsMcpRead(java.util.List<String> scopes) {
+    private static boolean allowsMcpRead(List<String> scopes) {
         return scopes.isEmpty() || scopes.contains("full") || scopes.contains("mcp:read") || scopes.contains("mcp:write");
     }
 

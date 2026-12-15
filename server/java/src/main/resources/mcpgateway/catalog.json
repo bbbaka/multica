@@ -1,0 +1,555 @@
+{
+  "resourceTemplates": [
+    {
+      "description": "Read a Multica issue (metadata, description, pinned comments, and recent discussion summaries) as Markdown.",
+      "mimeType": "text/markdown",
+      "name": "Multica Issue",
+      "uriTemplate": "multica://w/{slug}/issues/{identifier}"
+    },
+    {
+      "description": "Read a Multica document's full Markdown content and metadata.",
+      "mimeType": "text/markdown",
+      "name": "Multica Doc",
+      "uriTemplate": "multica://w/{slug}/docs/{id}"
+    },
+    {
+      "description": "Read a Multica project overview including linked resources and active issues as Markdown.",
+      "mimeType": "text/markdown",
+      "name": "Multica Project",
+      "uriTemplate": "multica://w/{slug}/projects/{id}"
+    }
+  ],
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List the Multica workspaces accessible with the current token.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_workspaces"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Search across Multica issues, docs, and projects in one call. Returns compact matches with web deep links.",
+      "inputSchema": {
+        "properties": {
+          "include_closed": {
+            "description": "Include done/cancelled issues in search results (default false).",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Max results per entity type (default 10, max 25).",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Search keywords, phrase, or issue identifier (e.g. MUL-123).",
+            "type": "string"
+          },
+          "types": {
+            "description": "Optional subset of entity types to search: issues, docs, projects. Defaults to all three.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Fetch an aggregated snapshot of a Multica project: project details, resources, linked docs, and active issues summary.",
+      "inputSchema": {
+        "properties": {
+          "include_closed_issues": {
+            "description": "Include completed/cancelled issues (default false).",
+            "type": "boolean"
+          },
+          "max_issues": {
+            "description": "Maximum number of project issues to return (default 25, max 50).",
+            "type": "integer"
+          },
+          "project": {
+            "description": "Project UUID or name (case-insensitive match).",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "name": "get_project_context"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List issues in a workspace with optional filters by project, status, priority, or assignee.",
+      "inputSchema": {
+        "properties": {
+          "assignee_id": {
+            "description": "Filter by assignee UUID (member, agent, or squad).",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Page size (default 25, max 50).",
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Pagination offset (default 0).",
+            "type": "integer"
+          },
+          "open_only": {
+            "description": "Only return non-closed issues (default false).",
+            "type": "boolean"
+          },
+          "priority": {
+            "description": "Comma-separated priorities (urgent,high,medium,low,none).",
+            "type": "string"
+          },
+          "project_id": {
+            "description": "Filter by project UUID.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Comma-separated status keys (e.g. todo,in_progress,in_review).",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_issues"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read a Multica issue by identifier (e.g. MUL-123) or UUID, including pinned comments and bounded comment thread summaries or an expanded thread.",
+      "inputSchema": {
+        "properties": {
+          "comment_limit": {
+            "description": "Max comments when expanding a thread (default 20, max 50).",
+            "type": "integer"
+          },
+          "include_comments": {
+            "description": "Include comment summaries or expanded thread (default true).",
+            "type": "boolean"
+          },
+          "issue": {
+            "description": "Issue identifier (e.g. MUL-123) or UUID.",
+            "type": "string"
+          },
+          "thread_id": {
+            "description": "Optional root comment UUID to expand that specific thread instead of root summaries.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issue"
+        ],
+        "type": "object"
+      },
+      "name": "get_issue"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List workspace and personal docs and folders.",
+      "inputSchema": {
+        "properties": {
+          "scope": {
+            "description": "Visibility filter: all (default), workspace, or private.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_docs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read a Multica doc's full Markdown content, metadata, and current revision.",
+      "inputSchema": {
+        "properties": {
+          "doc_id": {
+            "description": "Doc UUID.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_doc"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List agents and squads you are allowed to view or assign work to in this workspace.",
+      "inputSchema": {
+        "properties": {
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_agents_and_squads"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Create a new Multica issue. Assigning an agent or squad (with an active status such as todo) dispatches work to Multica.",
+      "inputSchema": {
+        "properties": {
+          "assignee_id": {
+            "description": "Assignee UUID (from list_agents_and_squads or member ID).",
+            "type": "string"
+          },
+          "assignee_type": {
+            "description": "Assignee kind: member, agent, or squad (required when assignee_id is set).",
+            "type": "string"
+          },
+          "description": {
+            "description": "Markdown issue description.",
+            "type": "string"
+          },
+          "due_date": {
+            "description": "Optional due date in YYYY-MM-DD format.",
+            "type": "string"
+          },
+          "parent_issue_id": {
+            "description": "Optional parent issue UUID.",
+            "type": "string"
+          },
+          "priority": {
+            "description": "Priority: urgent, high, medium, low, or none.",
+            "type": "string"
+          },
+          "project_id": {
+            "description": "Optional project UUID.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Status key (e.g. backlog, todo, in_progress). Defaults to workspace default.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Issue title.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "create_issue"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Update an existing issue's fields (status, assignee, title, priority, project, description) or apply targeted find-and-replace description_edits.",
+      "inputSchema": {
+        "properties": {
+          "assignee_id": {
+            "description": "Assignee UUID (pass empty string to unassign).",
+            "type": "string"
+          },
+          "assignee_type": {
+            "description": "Assignee kind: member, agent, or squad (pass empty string to unassign).",
+            "type": "string"
+          },
+          "description": {
+            "description": "Full replacement Markdown description (prefer description_edits for partial edits).",
+            "type": "string"
+          },
+          "description_base_revision": {
+            "description": "description_revision read from get_issue when replacing description.",
+            "type": "integer"
+          },
+          "description_edits": {
+            "description": "Targeted find-and-replace edits to apply to the description safely during concurrent editing.",
+            "items": {
+              "properties": {
+                "new_text": {
+                  "description": "Replacement text.",
+                  "type": "string"
+                },
+                "old_text": {
+                  "description": "Exact text to find.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "old_text",
+                "new_text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "expected_revision": {
+            "description": "Optional optimistic-lock revision from get_issue.",
+            "type": "integer"
+          },
+          "issue": {
+            "description": "Issue identifier (e.g. MUL-123) or UUID.",
+            "type": "string"
+          },
+          "parent_issue_id": {
+            "description": "Parent issue UUID (pass empty string to clear).",
+            "type": "string"
+          },
+          "priority": {
+            "description": "New priority (urgent, high, medium, low, none).",
+            "type": "string"
+          },
+          "project_id": {
+            "description": "Project UUID (pass empty string to clear).",
+            "type": "string"
+          },
+          "status": {
+            "description": "New status key.",
+            "type": "string"
+          },
+          "title": {
+            "description": "New issue title.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issue"
+        ],
+        "type": "object"
+      },
+      "name": "update_issue"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Post a comment to a Multica issue (top-level or replying in a thread via parent_comment_id). Mentions like [@Name](mention://agent/\u003cid\u003e) can trigger agents.",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "Markdown comment body.",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional unique key to make retries safe without posting duplicate comments.",
+            "type": "string"
+          },
+          "issue": {
+            "description": "Issue identifier (e.g. MUL-123) or UUID.",
+            "type": "string"
+          },
+          "parent_comment_id": {
+            "description": "Optional parent comment UUID to reply inside an existing thread.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issue",
+          "content"
+        ],
+        "type": "object"
+      },
+      "name": "add_comment"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Create a new Multica doc in the workspace knowledge base.",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "Markdown content.",
+            "type": "string"
+          },
+          "folder_id": {
+            "description": "Optional destination folder UUID.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Optional version history commit message.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Doc title.",
+            "type": "string"
+          },
+          "visibility": {
+            "description": "Visibility: workspace (default) or private.",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "create_doc"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Safely edit an existing Multica doc using either find-and-replace edits (preferred during live collaboration) or a base_revision-checked full update.",
+      "inputSchema": {
+        "properties": {
+          "base_revision": {
+            "description": "Current revision from get_doc; required when updating title/content without edits.",
+            "type": "integer"
+          },
+          "content": {
+            "description": "Full replacement Markdown content (requires base_revision from get_doc).",
+            "type": "string"
+          },
+          "doc_id": {
+            "description": "Doc UUID.",
+            "type": "string"
+          },
+          "edits": {
+            "description": "Find-and-replace edits to apply safely to the current doc content.",
+            "items": {
+              "properties": {
+                "new_text": {
+                  "description": "Replacement text.",
+                  "type": "string"
+                },
+                "old_text": {
+                  "description": "Exact text to find.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "old_text",
+                "new_text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "Optional version history message explaining the edit.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Updated title (used with base_revision).",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace slug or UUID. Optional when connected to /w/{slug}/mcp, using a workspace-scoped token, or when you belong to a single workspace.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id"
+        ],
+        "type": "object"
+      },
+      "name": "edit_doc"
+    }
+  ]
+}

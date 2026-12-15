@@ -9,13 +9,13 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-class ClientIp {
+public class ClientIp {
     private static final Logger log = LoggerFactory.getLogger(ClientIp.class);
     private static final byte[] MAPPED_V4 = NetUtil.createByteArrayFromIpAddressString("::ffff:0:0");
     private static final Pattern LEADING_ZERO = Pattern.compile("(?:^|\\.)0[0-9]");
     private final List<Cidr> proxies = new ArrayList<>();
 
-    ClientIp(String trustedProxies) {
+    public ClientIp(String trustedProxies) {
         for (String part : trustedProxies.split(",")) {
             if (part.isBlank()) {
                 continue;
@@ -28,7 +28,7 @@ class ClientIp {
         }
     }
 
-    String rateLimitKey(HttpServletRequest request) {
+    public String rateLimitKey(HttpServletRequest request) {
         byte[] remote = parseIp(request.getRemoteAddr());
         if (remote == null) {
             return request.getRemoteAddr();

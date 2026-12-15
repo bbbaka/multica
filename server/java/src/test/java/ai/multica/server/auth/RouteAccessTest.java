@@ -6,6 +6,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import ai.multica.server.ServerApplication;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
@@ -37,6 +40,13 @@ class RouteAccessTest {
             "OPTIONS /.well-known/oauth-protected-resource/{*suffix}", "POST /internal/dispatch",
             "GET /api/attachments/{id}/signed-download", "GET /api/avatars/{sig}/{*key}",
             "POST /api/webhooks/autopilots/{token}", "GET /ws", "GET /health/realtime",
+            "GET /plugin-surfaces/{token}", "GET /v1/context", "GET /v1/issues/{issue_ref}", "PATCH /v1/issues/{issue_ref}",
+            "GET /v1/issues/{issue_ref}/comments", "POST /v1/issues/{issue_ref}/comments",
+            "GET /v1/tasks/{task_id}/messages", "GET /v1/storage/{scope}", "GET /v1/storage/{scope}/{key}",
+            "PUT /v1/storage/{scope}/{key}", "DELETE /v1/storage/{scope}/{key}",
+            "GET /api/apps/oauth/callback", "GET /api/integrations/composio/callback",
+            "POST /api/apps/mcp", "POST /api/apps/mcp/{app}", "POST /api/apps/lark/proxy",
+            "OPTIONS /mcp", "OPTIONS /api/mcp", "OPTIONS /w/{slug}/mcp", "OPTIONS /api/w/{slug}/mcp",
             "GET /api/github/setup", "POST /api/webhooks/github",
             "POST /api/webhooks/vcs/{connectionId}", "POST /api/webhooks/stripe");
 
@@ -82,5 +92,24 @@ class RouteAccessTest {
         }
         assertThat(exceptions).containsExactlyInAnyOrderElementsOf(PUBLIC);
         assertThat(protectedRoutes).contains("GET /api/me", "POST /api/cli-token", "POST /api/tokens");
+
+        var inventory = new TreeSet<>(protectedRoutes);
+        inventory.addAll(exceptions);
+        // CONNECT and QUERY have no RequestMethod enum. Exercise their filter before exporting them.
+        for (String path : List.of("/mcp", "/api/mcp", "/w/{slug}/mcp", "/api/w/{slug}/mcp")) {
+            for (String verb : List.of("CONNECT", "QUERY")) {
+                mvc.perform(request(HttpMethod.valueOf(verb), URI.create(path.replace("{slug}", "example"))))
+                        .andExpect(status().isUnauthorized());
+                inventory.add(verb + " " + path);
+            }
+        }
+        // The Spring catch-all includes its own base, which chi registers separately.
+        for (String verb : List.of("GET", "OPTIONS")) {
+            String base = "/.well-known/oauth-protected-resource";
+            mvc.perform(request(HttpMethod.valueOf(verb), URI.create(base))).andExpect(status().is2xxSuccessful());
+            inventory.add(verb + " " + base);
+        }
+        String output = System.getenv("MULTICA_TEST_JAVA_ROUTES");
+        if (output != null && !output.isBlank()) Files.write(Path.of(output), inventory);
     }
 }

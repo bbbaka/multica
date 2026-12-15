@@ -36,6 +36,7 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -79,16 +80,17 @@ public class PluginActionService {
     private static final Duration HOOK_DEFAULT_TIMEOUT = Duration.ofSeconds(10);
 
     private static final Set<String> BUILT_IN_STATUSES = Set.of(
-            "triage", "backlog", "todo", "in_progress", "in_review", "done", "blocked", "cancelled");
+            "backlog", "todo", "in_progress", "in_review", "done", "blocked", "cancelled");
 
     private static final DateTimeFormatter RFC3339_UTC =
             DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
-    private static final DateTimeFormatter NANO_UTC = new DateTimeFormatterBuilder()
+    private static final DateTimeFormatter NANO_LOCAL = new DateTimeFormatterBuilder()
             .appendPattern("uuuu-MM-dd'T'HH:mm:ss")
             .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)
-            .appendLiteral('Z')
+            .appendOffsetId()
             .toFormatter()
-            .withZone(ZoneOffset.UTC);
+            .withZone(ZoneId.systemDefault());
+    static final DateTimeFormatter NANO_UTC = NANO_LOCAL.withZone(ZoneOffset.UTC);
 
     private static final SqlcQueries PLUGIN_SQL = SqlcQueries.load("plugin.sql");
     private static final String GET_INSTALLATION = PLUGIN_SQL.statement("GetPluginInstallation", "id");
@@ -96,6 +98,8 @@ public class PluginActionService {
             PLUGIN_SQL.statement("GetPluginInstallationByTokenHash", "token_hash");
     private static final String COUNT_RECENT_INVOCATIONS = PLUGIN_SQL.statement(
             "CountRecentPluginInvocations", "installation_id", "hook_key", "created_at");
+    private static final String COUNT_FAILURES = PLUGIN_SQL.statement(
+            "CountRecentPluginFailures", "installation_id", "hook_key", "since");
     private static final String CREATE_INVOCATION = PLUGIN_SQL.statement(
             "CreatePluginInvocation",
             "installation_id",
@@ -178,7 +182,7 @@ public class PluginActionService {
 
     public record PluginActor(
             String type,
-            UUID memberUserId,
+            UUID id,
             String memberRole,
             List<UUID> hiddenProjectIds) {
         public boolean isMember() {
@@ -415,12 +419,6 @@ public class PluginActionService {
      */
     public AuthorizedCaller authorizeTokenCaller(HttpServletRequest request, String requiredScope) {
         String rawToken = (String) request.getAttribute(Authentication.PLUGIN_BEARER_TOKEN);
-        if (rawToken == null || rawToken.isBlank()) {
-            String auth = request.getHeader("Authorization");
-            if (auth != null && auth.startsWith("Bearer ")) {
-                rawToken = auth.substring(7).strip();
-            }
-        }
         if (rawToken == null || (!rawToken.startsWith("mpi_") && !rawToken.startsWith("mpc_"))) {
             throw new PluginException(
                     PluginErrorKind.FORBIDDEN, "invalid plugin token");
@@ -487,7 +485,7 @@ public class PluginActionService {
                 workspaceId,
                 scopes,
                 issueScope,
-                new PluginActor("plugin", null, null, List.of()));
+                new PluginActor("plugin", installation.id(), null, List.of()));
     }
 
     private void checkMemberAccountAccess(UUID userId) {
@@ -557,12 +555,8 @@ public class PluginActionService {
                 .query((rs, i) -> {
                     String prefix = rs.getString("issue_prefix");
                     String name = rs.getString("name");
-                    if (prefix == null || prefix.isEmpty()) {
-                        String letters = name.replaceAll("[^a-zA-Z]", "").toUpperCase(Locale.ROOT);
-                        prefix = letters.isEmpty() ? "WS" : letters.substring(0, Math.min(3, letters.length()));
-                    }
                     return new WorkspaceSummaryRow(
-                            rs.getObject("id", UUID.class), name, rs.getString("slug"), prefix);
+                            rs.getObject("id", UUID.class), name, rs.getString("slug"), prefix == null ? "" : prefix);
                 })
                 .optional()
                 .orElseThrow(() -> new RuntimeException("failed to load the workspace"));
@@ -573,14 +567,23 @@ public class PluginActionService {
             throw PluginException.notFound("issue not found");
         }
         String trimmed = issueRef.strip();
-        WorkspaceSummaryRow ws = loadWorkspace(caller.workspaceId());
         DbIssueRow issue = null;
 
         int dash = trimmed.lastIndexOf('-');
         if (dash > 0 && dash < trimmed.length() - 1) {
             String prefixPart = trimmed.substring(0, dash);
             String numPart = trimmed.substring(dash + 1);
-            if (prefixPart.equalsIgnoreCase(ws.issuePrefix())) {
+            // Legacy workspaces use a derived prefix for lookup only. Both public DTOs use the stored value.
+            if (numPart.matches("[0-9]+") && ReadContext.parseId(trimmed) == null) {
+                WorkspaceSummaryRow ws = loadWorkspace(caller.workspaceId());
+                String prefix = ws.issuePrefix();
+                if (prefix.isEmpty()) {
+                    String letters = ws.name().replaceAll("[^a-zA-Z]", "").toUpperCase(Locale.ROOT);
+                    prefix = letters.isEmpty() ? "WS" : letters.substring(0, Math.min(3, letters.length()));
+                }
+                if (!prefixPart.equalsIgnoreCase(prefix)) {
+                    throw PluginException.notFound("issue not found");
+                }
                 try {
                     int number = Integer.parseInt(numPart);
                     if (number > 0) {
@@ -631,16 +634,16 @@ public class PluginActionService {
         ContextUser userDto = null;
         if (caller.actor().isMember()) {
             String name = jdbc.sql("SELECT name FROM \"user\" WHERE id = ?")
-                    .param(caller.actor().memberUserId())
+                    .param(caller.actor().id())
                     .query(String.class)
                     .optional()
                     .orElseThrow(() -> new RuntimeException("failed to load the user"));
-            userDto = new ContextUser(caller.actor().memberUserId().toString(), name);
+            userDto = new ContextUser(caller.actor().id().toString(), name);
         }
         ContextIssue issueDto = null;
         if (optionalIssueId != null && !optionalIssueId.isEmpty()) {
             DbIssueRow issue = resolveIssueForCaller(caller, optionalIssueId);
-            String identifier = ws.issuePrefix() + "-" + issue.number();
+            String identifier = (ws.issuePrefix().isEmpty() ? "#" : ws.issuePrefix() + "-") + issue.number();
             issueDto = new ContextIssue(issue.id().toString(), identifier, issue.title());
         }
         Map<String, Object> config = nonSecretConfigForContext(caller.installation());
@@ -661,7 +664,7 @@ public class PluginActionService {
             Manifest manifest = PluginContract.parseStoredManifest(installation.manifestJson());
             config.keySet().removeIf(k -> {
                 ConfigField f = manifest.findConfigField(k);
-                return f != null && PluginContract.CONFIG_SECRET.equals(f.type());
+                return f == null || PluginContract.CONFIG_SECRET.equals(f.type());
             });
         } catch (PluginException ignored) {
             return Map.of();
@@ -675,9 +678,8 @@ public class PluginActionService {
         return new PublicIssueWithEtag(toPublicIssue(issue, ws.issuePrefix()), formatEtag(issue.revision()));
     }
 
-    public PublicIssueWithEtag patchIssue(
-            AuthorizedCaller caller, String issueRef, String ifMatchHeader, PatchIssueInput input) {
-        DbIssueRow issue = resolveIssueForCaller(caller, issueRef);
+    PublicIssueWithEtag patchIssue(
+            AuthorizedCaller caller, DbIssueRow issue, String ifMatchHeader, PatchIssueInput input) {
         if (input == null || (input.title() == null && input.description() == null)) {
             throw PluginException.invalid("title or description is required");
         }
@@ -794,11 +796,10 @@ public class PluginActionService {
         return new PublicCommentListResponse(comments);
     }
 
-    public PublicCommentResponse createComment(
-            AuthorizedCaller caller, String issueRef, CreateCommentInput input) {
-        DbIssueRow issue = resolveIssueForCaller(caller, issueRef);
+    PublicCommentResponse createComment(
+            AuthorizedCaller caller, DbIssueRow issue, CreateCommentInput input) {
         if (input == null) {
-            throw PluginException.invalid("invalid request body");
+            throw PluginException.invalid("content is required");
         }
         String content = stripNullBytes(input.content() == null ? "" : input.content());
         if (content.isEmpty()) {
@@ -825,7 +826,7 @@ public class PluginActionService {
 
         String authorType = caller.actor().isMember() ? "member" : "plugin";
         UUID authorId = caller.actor().isMember()
-                ? caller.actor().memberUserId()
+                ? caller.actor().id()
                 : caller.installation().id();
 
         UUID commentId = UuidV7.next();
@@ -1051,7 +1052,7 @@ public class PluginActionService {
         if (task.chatSessionId() != null) {
             if (!caller.actor().isMember()
                     || task.chatOwnerId() == null
-                    || !task.chatOwnerId().equals(caller.actor().memberUserId())) {
+                    || !task.chatOwnerId().equals(caller.actor().id())) {
                 throw PluginException.notFound("task not found");
             }
         }
@@ -1173,9 +1174,9 @@ public class PluginActionService {
     // Storage Operations (workspace & user scopes, quotas -> 507)
     // =========================================================================
 
-    private record StorageTarget(String scopeType, UUID scopeId) {}
+    record StorageTarget(String scopeType, UUID scopeId) {}
 
-    private StorageTarget resolveStorageTarget(AuthorizedCaller caller, String scopeParam) {
+    StorageTarget resolveStorageTarget(AuthorizedCaller caller, String scopeParam) {
         String requiredScope = "user".equals(scopeParam)
                 ? PluginContract.SCOPE_STORAGE_USER
                 : PluginContract.SCOPE_STORAGE_WORKSPACE;
@@ -1187,7 +1188,7 @@ public class PluginActionService {
         }
         if ("user".equals(scopeParam)) {
             requireMemberActor(caller.actor());
-            return new StorageTarget("user", caller.actor().memberUserId());
+            return new StorageTarget("user", caller.actor().id());
         }
         if ("workspace".equals(scopeParam)) {
             return new StorageTarget("workspace", caller.workspaceId());
@@ -1235,8 +1236,7 @@ public class PluginActionService {
         return new PublicStorageValueResponse(value);
     }
 
-    public void putStorageValue(AuthorizedCaller caller, String scopeParam, String key, String value) {
-        StorageTarget target = resolveStorageTarget(caller, scopeParam);
+    void putStorageValue(AuthorizedCaller caller, StorageTarget target, String key, String value) {
         validateStorageKey(key);
         String val = value == null ? "" : value;
         int valBytes = val.getBytes(StandardCharsets.UTF_8).length;
@@ -1287,13 +1287,54 @@ public class PluginActionService {
     }
 
     // =========================================================================
-    // Synchronous UI / Manual Hook Execution (POST /api/plugin-bridge/v1/hooks/{key})
+    // UI, manual and scheduled hook delivery
     // =========================================================================
 
-    public HookResultResponse invokeHook(
-            AuthorizedCaller caller, String hookKey, String trigger, UUID resolvedIssueId, JsonNode input) {
-        Hook hook = management.findHook(caller.installation(), hookKey);
-        int attempt = 1;
+    HookResultResponse invokeHook(
+            AuthorizedCaller caller, Hook hook, String trigger, UUID resolvedIssueId, JsonNode input) {
+        return invokeHook(caller, hook, trigger, resolvedIssueId, input, new Delivery(1, null, null, null));
+    }
+
+    record Delivery(int attempt, String id, Instant plannedAt, String eventType) {}
+
+    boolean circuitOpen(UUID installationId, String hookKey) {
+        try {
+            return jdbc.sql(COUNT_FAILURES).param("installation_id", installationId).param("hook_key", hookKey)
+                    .param("since", Timestamp.from(Instant.now().minus(Duration.ofMinutes(5))))
+                    .query(Long.class).single() >= 5;
+        } catch (DataAccessException ignored) {
+            return false;
+        }
+    }
+
+    private AuthorizedCaller hookCaller(PluginInstallationRow installation, PluginActor actor) {
+        return new AuthorizedCaller(installation, installation.workspaceId(),
+                management.decodeScopesList(installation.grantedScopesJson()), null, actor);
+    }
+
+    void invokeBackgroundHook(PluginInstallationRow installation, Hook hook, Delivery delivery, UUID issue, JsonNode input) {
+        var caller = hookCaller(installation, new PluginActor("plugin", installation.id(), null, List.of()));
+        String trigger = delivery.eventType() == null ? PluginContract.TRIGGER_SCHEDULE : PluginContract.TRIGGER_EVENT;
+        invokeHook(caller, hook, trigger, issue, input, delivery);
+    }
+
+    /** Agent tools report delivery failures inside the result so a hook outage cannot fail the task. */
+    public ObjectNode invokeAgentHook(PluginInstallationRow installation, String hookKey, UUID agentId, JsonNode input) {
+        var caller = hookCaller(installation, new PluginActor("agent", agentId, null, List.of()));
+        try {
+            Hook hook = management.findHook(installation, hookKey);
+            return json.valueToTree(invokeHook(caller, hook, PluginContract.TRIGGER_AGENT, null, input));
+        } catch (PluginException e) {
+            String status = switch (e.kind()) {
+                case FORBIDDEN, INCOMPATIBLE, QUOTA -> "refused";
+                default -> e.getCause() instanceof HookTimeoutException ? "timeout" : "failed";
+            };
+            return json.createObjectNode().put("status", status).put("error", truncate500(e.userMessage()));
+        }
+    }
+
+    private HookResultResponse invokeHook(AuthorizedCaller caller, Hook hook, String trigger,
+                                          UUID resolvedIssueId, JsonNode input, Delivery delivery) {
         UUID invocationId = UuidV7.next();
 
         if (!caller.installation().enabled()) {
@@ -1316,7 +1357,7 @@ public class PluginActionService {
         RuntimeException failure = null;
 
         try {
-            outputNode = callHookEndpoint(caller, invocationId, hook, trigger, resolvedIssueId, input, attempt);
+            outputNode = callHookEndpoint(caller, invocationId, hook, trigger, resolvedIssueId, input, delivery);
         } catch (HookTimeoutException e) {
             status = "timeout";
             errorText = "hook endpoint timed out";
@@ -1342,14 +1383,14 @@ public class PluginActionService {
                 hook.key(),
                 trigger,
                 status,
-                attempt,
+                delivery,
                 latencyMs,
                 errorText);
 
         if (failure != null) {
             throw failure;
         }
-        return new HookResultResponse("ok", outputNode, null, latencyMs, hook.key(), trigger, attempt);
+        return new HookResultResponse("ok", outputNode, null, latencyMs, hook.key(), trigger, delivery.attempt());
     }
 
     private JsonNode callHookEndpoint(
@@ -1359,7 +1400,7 @@ public class PluginActionService {
             String trigger,
             UUID resolvedIssueId,
             JsonNode input,
-            int attempt) {
+            Delivery delivery) {
         List<String> netDomains = PluginContract.netDomains(caller.grantedScopes());
         if (netDomains.isEmpty()) {
             throw PluginException.forbidden("this Plugin was granted no net: scope, so it cannot call out");
@@ -1371,32 +1412,36 @@ public class PluginActionService {
                     "hooks are disabled: MULTICA_PLUGIN_SECRET_KEY is not configured");
         }
 
+        UUID actorId = caller.actor().id();
         String callbackToken = callbacks.issue(
                 caller.installation().id(),
                 caller.workspaceId(),
                 hook.key(),
                 trigger,
-                new HookActor("member", caller.actor().memberUserId()),
+                new HookActor(caller.actor().type(), actorId),
                 resolvedIssueId);
         try {
             Map<String, Object> bodyMap = new LinkedHashMap<>();
             bodyMap.put("version", 1);
             bodyMap.put("invocation_id", invocationId.toString());
-            bodyMap.put("attempt", attempt);
-            bodyMap.put("occurred_at", RFC3339_UTC.format(Instant.now()));
+            if (delivery.id() != null) {
+                bodyMap.put("delivery_id", delivery.id());
+                bodyMap.put("schedule", Map.of("planned_at", NANO_UTC.format(delivery.plannedAt())));
+            }
+            bodyMap.put("attempt", delivery.attempt());
+            bodyMap.put("occurred_at", NANO_UTC.format(Instant.now()));
             bodyMap.put("hook_key", hook.key());
             bodyMap.put("trigger", trigger);
+            if (delivery.eventType() != null) {
+                bodyMap.put("event_type", delivery.eventType());
+            }
             bodyMap.put("workspace_id", caller.workspaceId().toString());
             bodyMap.put("installation_id", caller.installation().id().toString());
             if (resolvedIssueId != null) {
                 bodyMap.put("issue_id", resolvedIssueId.toString());
             }
-            bodyMap.put(
-                    "actor",
-                    Map.of(
-                            "type", "member",
-                            "id", caller.actor().memberUserId().toString()));
-            if (input != null && !input.isMissingNode()) {
+            bodyMap.put("actor", Map.of("type", caller.actor().type(), "id", actorId.toString()));
+            if (input != null && !input.isMissingNode() && !input.isNull()) {
                 bodyMap.put("input", input);
             }
             Map<String, Object> nonSecretCfg = nonSecretConfigForContext(caller.installation());
@@ -1471,7 +1516,7 @@ public class PluginActionService {
             String hookKey,
             String trigger,
             String status,
-            int attempt,
+            Delivery delivery,
             int latencyMs,
             String errorText) {
         try {
@@ -1482,10 +1527,10 @@ public class PluginActionService {
                     .param("hook_key", hookKey)
                     .param("trigger", trigger)
                     .param("status", status)
-                    .param("event_type", null, Types.VARCHAR)
-                    .param("delivery_id", null, Types.VARCHAR)
-                    .param("planned_at", null, Types.TIMESTAMP)
-                    .param("attempt", attempt)
+                    .param("event_type", delivery.eventType(), Types.VARCHAR)
+                    .param("delivery_id", delivery.id(), Types.VARCHAR)
+                    .param("planned_at", delivery.plannedAt() == null ? null : Timestamp.from(delivery.plannedAt()), Types.TIMESTAMP)
+                    .param("attempt", delivery.attempt())
                     .param("latency_ms", latencyMs)
                     .param("error", errorText == null || errorText.isEmpty() ? null : truncate500(errorText), Types.VARCHAR)
                     .query((rs, i) -> 1)
@@ -1539,10 +1584,10 @@ public class PluginActionService {
                 i.stage(),
                 i.startDate() == null ? null : i.startDate().toLocalDate().toString(),
                 i.dueDate() == null ? null : i.dueDate().toLocalDate().toString(),
-                formatRfc3339Utc(i.createdAt()),
-                formatRfc3339Utc(i.updatedAt()),
+                ReadContext.timestamp(i.createdAt()),
+                ReadContext.timestamp(i.updatedAt()),
                 i.revision(),
-                i.lastActivityAt() == null ? null : NANO_UTC.format(i.lastActivityAt().toInstant()),
+                i.lastActivityAt() == null ? null : NANO_LOCAL.format(i.lastActivityAt().toInstant()),
                 parseJsonMapOrEmpty(i.metadataJson()),
                 parseJsonMapOrEmpty(i.propertiesJson()));
     }

@@ -1368,6 +1368,12 @@ public class PluginManagementService {
         throw PluginException.notFound("this Plugin has no hook named \"" + hookKey + "\"");
     }
 
+    public Map<String, String> mcpHookCredential(PluginInstallationRow installation, String hookKey) {
+        var headers = mcpCredentialHeaders(installation, findHook(installation, hookKey));
+        return Map.of("credential_header", headers.isEmpty() ? "" : "Authorization",
+                "credential", headers.getOrDefault("Authorization", ""));
+    }
+
     private Map<String, String> mcpCredentialHeaders(PluginInstallationRow installation, Hook hook) {
         Manifest manifest = PluginContract.parseStoredManifest(installation.manifestJson());
         String credKey = hook.key() + "_credential";

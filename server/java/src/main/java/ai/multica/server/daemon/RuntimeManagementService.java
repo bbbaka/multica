@@ -1841,7 +1841,7 @@ public class RuntimeManagementService {
     // Shared Teardown & Internal Helpers
     // =========================================================================
 
-    private record TeardownResult(
+    record TeardownResult(
             List<TaskRecord> cancelledTasks,
             List<UUID> unboundAgentIds,
             List<UUID> pausedAutopilotIds) {}
@@ -1849,6 +1849,10 @@ public class RuntimeManagementService {
     private record AgentSummary(UUID id, String name, UUID ownerId, boolean archived) {}
 
     private TeardownResult teardownRuntimeInTx(UUID runtimeId) {
+        return teardownRuntimeInTx(runtimeId, true);
+    }
+
+    TeardownResult teardownRuntimeInTx(UUID runtimeId, boolean cancelNonTerminalTasks) {
         List<UUID> userAgentIds = jdbc.sql(
                         "SELECT id FROM agent WHERE runtime_id = :rid AND kind = 'user' ORDER BY id")
                 .param("rid", runtimeId)
@@ -1858,13 +1862,15 @@ public class RuntimeManagementService {
         Object[] rtArr = new Object[]{runtimeId};
         Object[] agArr = userAgentIds.toArray();
 
-        List<TaskRecord> cancelled = jdbc.sql(CANCEL_TASKS_BY_RUNTIME_OR_AGENT)
+        List<TaskRecord> cancelled = cancelNonTerminalTasks ? jdbc.sql(CANCEL_TASKS_BY_RUNTIME_OR_AGENT)
                 .param("runtime_ids", new SqlArrayValue("uuid", rtArr))
                 .param("agent_ids", new SqlArrayValue("uuid", agArr))
                 .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                .list();
+                .list() : List.of();
 
-        jdbc.sql(WITHDRAW_CHAT_SUPP_BY_RUNTIME).param("runtime_id", runtimeId).update();
+        if (cancelNonTerminalTasks) {
+            jdbc.sql(WITHDRAW_CHAT_SUPP_BY_RUNTIME).param("runtime_id", runtimeId).update();
+        }
         if (!cancelled.isEmpty()) {
             Object[] cIds = cancelled.stream().map(TaskRecord::id).toArray();
             jdbc.sql(SETTLE_TERMINAL_SUPPLEMENTS)
@@ -1936,7 +1942,7 @@ public class RuntimeManagementService {
                 null));
     }
 
-    private void publishCancelledTasksAndAgents(
+    void publishCancelledTasksAndAgents(
             UUID workspaceId,
             List<TaskRecord> cancelledTasks,
             List<UUID> unboundAgents,
