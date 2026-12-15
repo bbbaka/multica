@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import ai.multica.server.events.MentionParser.Mention;
 import ai.multica.server.reads.WorkspaceEvent;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -75,6 +77,15 @@ class DomainEventListenersTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private TransactionTemplate transactions;
     @Autowired private CapturedWorkspaceEvents captured;
+    @Autowired private ObjectMapper json;
+
+    private Map<String, Object> parseJsonMap(String raw) {
+        try {
+            return json.readValue(raw, new TypeReference<>() {});
+        } catch (Exception e) {
+            throw new AssertionError("Failed to parse JSON: " + raw, e);
+        }
+    }
 
     private UUID workspace;
     private UUID creatorUser;
@@ -448,33 +459,43 @@ class DomainEventListenersTest {
                 String.class,
                 issueId);
         assertThat(actions).containsExactly("created", "status_changed", "description_updated");
-        String statusDetails = jdbc.queryForObject(
+        Map<String, Object> statusDetails = parseJsonMap(jdbc.queryForObject(
                 "SELECT details::text FROM activity_log WHERE issue_id = ? AND action = 'status_changed'",
                 String.class,
-                issueId);
-        assertThat(statusDetails).contains("handoff_to_agent_id");
+                issueId));
+        assertThat(statusDetails)
+                .containsEntry("from", "in_progress")
+                .containsEntry("to", "in_review")
+                .containsKey("handoff_to_agent_id")
+                .doesNotContainKeys("old_status", "new_status");
 
         // 3. Duplicate mark suppresses status_changed on issueId and writes duplicate_added on canonicalIssue
         Map<String, Object> dupUpdate = new LinkedHashMap<>();
         dupUpdate.put("issue", Map.of("id", issueId.toString(), "status", "cancelled"));
-        dupUpdate.put("duplicate_of_changed", true);
-        dupUpdate.put("new_duplicate_of_issue_id", canonicalIssue.toString());
+        dupUpdate.put("duplicate_of_issue_id", canonicalIssue.toString());
+        dupUpdate.put("prev_duplicate_of_issue_id", null);
         dupUpdate.put("status_changed", true);
         dupUpdate.put("prev_status", "in_review");
         WorkspaceEvent.publish(
                 eventPublisher,
                 new WorkspaceEvent("issue:updated", workspace, "member", creatorUser, dupUpdate, null));
 
-        assertThat(jdbc.queryForObject(
-                        "SELECT count(*) FROM activity_log WHERE issue_id = ? AND action = 'duplicate_marked'",
-                        Integer.class,
-                        issueId))
-                .isEqualTo(1);
-        assertThat(jdbc.queryForObject(
-                        "SELECT count(*) FROM activity_log WHERE issue_id = ? AND action = 'duplicate_added'",
-                        Integer.class,
-                        canonicalIssue))
-                .isEqualTo(1);
+        Map<String, Object> dupMarkedDetails = parseJsonMap(jdbc.queryForObject(
+                "SELECT details::text FROM activity_log WHERE issue_id = ? AND action = 'duplicate_marked'",
+                String.class,
+                issueId));
+        assertThat(dupMarkedDetails)
+                .containsEntry("original_id", canonicalIssue.toString())
+                .containsEntry("original_identifier", "EVT-10")
+                .doesNotContainKeys("canonical_issue_id", "canonical_identifier");
+        Map<String, Object> dupAddedDetails = parseJsonMap(jdbc.queryForObject(
+                "SELECT details::text FROM activity_log WHERE issue_id = ? AND action = 'duplicate_added'",
+                String.class,
+                canonicalIssue));
+        assertThat(dupAddedDetails)
+                .containsEntry("duplicate_id", issueId.toString())
+                .containsEntry("duplicate_identifier", "EVT-11")
+                .doesNotContainKey("duplicate_issue_id");
 
         // 4. task:completed and task:failed
         WorkspaceEvent.publish(
@@ -500,6 +521,167 @@ class DomainEventListenersTest {
                         String.class,
                         issueId))
                 .contains("task_completed", "task_failed");
+    }
+
+    @Test
+    void activityLogWriterMatchesGoDetailsSchemaAndRealtimeEventEnvelope() {
+        UUID parentIssue = jdbc.queryForObject(
+                """
+                INSERT INTO issue (workspace_id, title, status, priority, number, position, creator_type, creator_id)
+                VALUES (?, 'Parent', 'todo', 'medium', 40, 40, 'member', ?)
+                RETURNING id
+                """,
+                UUID.class,
+                workspace,
+                creatorUser);
+        UUID blockerIssue = jdbc.queryForObject(
+                """
+                INSERT INTO issue (workspace_id, title, status, priority, number, position, creator_type, creator_id)
+                VALUES (?, 'Blocker', 'todo', 'medium', 41, 41, 'member', ?)
+                RETURNING id
+                """,
+                UUID.class,
+                workspace,
+                creatorUser);
+        UUID issueId = jdbc.queryForObject(
+                """
+                INSERT INTO issue (workspace_id, title, status, priority, number, position, creator_type, creator_id)
+                VALUES (?, 'New Title', 'done', 'urgent', 42, 42, 'member', ?)
+                RETURNING id
+                """,
+                UUID.class,
+                workspace,
+                creatorUser);
+
+        captured.clear();
+        Map<String, Object> issueNode = new LinkedHashMap<>();
+        issueNode.put("id", issueId.toString());
+        issueNode.put("identifier", "EVT-42");
+        issueNode.put("title", "New Title");
+        issueNode.put("status", "done");
+        issueNode.put("priority", "urgent");
+        issueNode.put("assignee_type", "member");
+        issueNode.put("assignee_id", assigneeUser.toString());
+        issueNode.put("start_date", "2026-12-16");
+        issueNode.put("due_date", "2026-12-20");
+        issueNode.put("project_id", project.toString());
+        issueNode.put("parent_issue_id", parentIssue.toString());
+        issueNode.put("stage", 2);
+
+        Map<String, Object> update = new LinkedHashMap<>();
+        update.put("issue", issueNode);
+        update.put("status_changed", true);
+        update.put("prev_status", "in_review");
+        update.put("source", "pr_automation");
+        update.put("pull_requests", "#99");
+        update.put("priority_changed", true);
+        update.put("prev_priority", "medium");
+        update.put("assignee_changed", true);
+        update.put("prev_assignee_type", "member");
+        update.put("prev_assignee_id", creatorUser.toString());
+        update.put("start_date_changed", true);
+        update.put("prev_start_date", null);
+        update.put("due_date_changed", true);
+        update.put("prev_due_date", "2026-12-18");
+        update.put("title_changed", true);
+        update.put("prev_title", "Old Title");
+        update.put("project_changed", true);
+        update.put("prev_project_id", null);
+        update.put("parent_changed", true);
+        update.put("prev_parent_issue_id", null);
+        update.put("stage_changed", true);
+        update.put("prev_stage", 1);
+        update.put("blockers_added", List.of(blockerIssue.toString()));
+        update.put("blockers_removed", List.of(blockerIssue.toString()));
+
+        WorkspaceEvent.publish(
+                eventPublisher,
+                new WorkspaceEvent("issue:updated", workspace, "member", creatorUser, update, null));
+
+        Map<String, Map<String, Object>> byAction = new LinkedHashMap<>();
+        jdbc.query(
+                "SELECT action, details::text FROM activity_log WHERE issue_id = ?",
+                rs -> {
+                    byAction.put(rs.getString("action"), parseJsonMap(rs.getString("details")));
+                },
+                issueId);
+
+        assertThat(byAction.get("status_changed"))
+                .containsEntry("from", "in_review")
+                .containsEntry("to", "done")
+                .containsEntry("source", "pr_automation")
+                .containsEntry("pull_requests", "#99");
+        assertThat(byAction.get("priority_changed"))
+                .containsEntry("from", "medium")
+                .containsEntry("to", "urgent");
+        assertThat(byAction.get("assignee_changed"))
+                .containsEntry("from_type", "member")
+                .containsEntry("from_id", creatorUser.toString())
+                .containsEntry("to_type", "member")
+                .containsEntry("to_id", assigneeUser.toString());
+        assertThat(byAction.get("start_date_changed"))
+                .containsEntry("from", "")
+                .containsEntry("to", "2026-12-16");
+        assertThat(byAction.get("due_date_changed"))
+                .containsEntry("from", "2026-12-18")
+                .containsEntry("to", "2026-12-20");
+        assertThat(byAction.get("title_changed"))
+                .containsEntry("from", "Old Title")
+                .containsEntry("to", "New Title");
+        assertThat(byAction.get("project_changed"))
+                .containsEntry("to_id", project.toString())
+                .containsEntry("to_name", "Core Platform")
+                .doesNotContainKeys("from_id", "old_project_id");
+        assertThat(byAction.get("parent_changed"))
+                .containsEntry("to_id", parentIssue.toString())
+                .containsEntry("to_identifier", "EVT-40")
+                .doesNotContainKeys("from_id", "old_parent_id");
+        assertThat(byAction.get("stage_changed"))
+                .containsEntry("from", "1")
+                .containsEntry("to", "2");
+        assertThat(byAction.get("blocker_added"))
+                .containsEntry("blocker_id", blockerIssue.toString())
+                .containsEntry("blocker_identifier", "EVT-41")
+                .doesNotContainKey("blocker_issue_id");
+        assertThat(byAction.get("blocker_removed"))
+                .containsEntry("blocker_id", blockerIssue.toString())
+                .containsEntry("blocker_identifier", "EVT-41");
+
+        // Verify activity:created realtime envelope matches Go {issue_id, entry}
+        List<WorkspaceEvent> published = captured.ofType(workspace, "activity:created");
+        assertThat(published).isNotEmpty();
+        assertThat(published.get(0).payload()).containsKeys("issue_id", "entry");
+        assertThat(published.get(0).payload().get("issue_id")).isEqualTo(issueId.toString());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> entry = (Map<String, Object>) published.get(0).payload().get("entry");
+        assertThat(entry).containsEntry("type", "activity").containsKeys("id", "actor_type", "actor_id", "action", "details", "created_at");
+
+        // Verify duplicate_unmarked records original_id, original_identifier, and to when reopened
+        Map<String, Object> unmarkUpdate = new LinkedHashMap<>();
+        unmarkUpdate.put("issue", Map.of("id", issueId.toString(), "identifier", "EVT-42", "status", "todo"));
+        unmarkUpdate.put("duplicate_of_issue_id", null);
+        unmarkUpdate.put("prev_duplicate_of_issue_id", parentIssue.toString());
+        unmarkUpdate.put("status_changed", true);
+        unmarkUpdate.put("prev_status", "cancelled");
+        WorkspaceEvent.publish(
+                eventPublisher,
+                new WorkspaceEvent("issue:updated", workspace, "member", creatorUser, unmarkUpdate, null));
+
+        Map<String, Object> unmarkedDetails = parseJsonMap(jdbc.queryForObject(
+                "SELECT details::text FROM activity_log WHERE issue_id = ? AND action = 'duplicate_unmarked'",
+                String.class,
+                issueId));
+        assertThat(unmarkedDetails)
+                .containsEntry("original_id", parentIssue.toString())
+                .containsEntry("original_identifier", "EVT-40")
+                .containsEntry("to", "todo");
+        Map<String, Object> removedDetails = parseJsonMap(jdbc.queryForObject(
+                "SELECT details::text FROM activity_log WHERE issue_id = ? AND action = 'duplicate_removed'",
+                String.class,
+                parentIssue));
+        assertThat(removedDetails)
+                .containsEntry("duplicate_id", issueId.toString())
+                .containsEntry("duplicate_identifier", "EVT-42");
     }
 
     @Test

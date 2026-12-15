@@ -20,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -370,68 +371,15 @@ public class DomainEventListeners {
         String actorType = event.actorType();
         UUID actorId = event.actorId();
 
-        boolean duplicateSuppressedStatus = false;
-        if (payload.path("duplicate_of_changed").asBoolean(false)) {
-            UUID prevDup = parseUuid(textOrNull(payload, "prev_duplicate_of_issue_id"));
-            UUID newDup = parseUuid(
-                    textOrNull(payload, "new_duplicate_of_issue_id") != null
-                            ? textOrNull(payload, "new_duplicate_of_issue_id")
-                            : textOrNull(issue, "duplicate_of_issue_id"));
-            String ownIdentifier = resolveIssueIdentifier(wsId, issueId);
-            String oldStatus = textOrNull(payload, "prev_status");
-            String newStatus = textOrNull(issue, "status");
-
-            if (newDup != null) {
-                Map<String, Object> details = new LinkedHashMap<>();
-                details.put("canonical_issue_id", newDup.toString());
-                details.put("canonical_identifier", resolveIssueIdentifier(wsId, newDup));
-                if (payload.path("status_changed").asBoolean(false) && oldStatus != null && newStatus != null) {
-                    details.put("old_status", oldStatus);
-                    details.put("new_status", newStatus);
-                }
-                writeActivity(wsId, issueId, actorType, actorId, "duplicate_marked", details);
-                writeActivity(
-                        wsId,
-                        newDup,
-                        actorType,
-                        actorId,
-                        "duplicate_added",
-                        Map.of("duplicate_issue_id", issueId.toString(), "duplicate_identifier", ownIdentifier));
-                if (prevDup != null && !prevDup.equals(newDup)) {
-                    writeActivity(
-                            wsId,
-                            prevDup,
-                            actorType,
-                            actorId,
-                            "duplicate_removed",
-                            Map.of("duplicate_issue_id", issueId.toString(), "duplicate_identifier", ownIdentifier));
-                }
-                duplicateSuppressedStatus = true;
-            } else if (prevDup != null) {
-                Map<String, Object> details = new LinkedHashMap<>();
-                details.put("canonical_issue_id", prevDup.toString());
-                details.put("canonical_identifier", resolveIssueIdentifier(wsId, prevDup));
-                if (payload.path("status_changed").asBoolean(false) && oldStatus != null && newStatus != null) {
-                    details.put("old_status", oldStatus);
-                    details.put("new_status", newStatus);
-                }
-                writeActivity(wsId, issueId, actorType, actorId, "duplicate_unmarked", details);
-                writeActivity(
-                        wsId,
-                        prevDup,
-                        actorType,
-                        actorId,
-                        "duplicate_removed",
-                        Map.of("duplicate_issue_id", issueId.toString(), "duplicate_identifier", ownIdentifier));
-                duplicateSuppressedStatus = true;
-            }
-        }
+        boolean statusChanged = payload.path("status_changed").asBoolean(false);
+        boolean duplicateSuppressedStatus = recordDuplicateMarkActivities(
+                wsId, issueId, actorType, actorId, issue, payload, statusChanged);
 
         boolean handoffSuppressedAssignee = false;
-        if (payload.path("status_changed").asBoolean(false) && !duplicateSuppressedStatus) {
+        if (statusChanged && !duplicateSuppressedStatus) {
             Map<String, Object> details = new LinkedHashMap<>();
-            putIfNotNull(details, "old_status", textOrNull(payload, "prev_status"));
-            putIfNotNull(details, "new_status", textOrNull(issue, "status"));
+            details.put("from", nonNullText(payload, "prev_status"));
+            details.put("to", nonNullText(issue, "status"));
             JsonNode handoff = payload.path("workflow_handoff");
             if (handoff.isObject() && !handoff.isEmpty()) {
                 Iterator<Map.Entry<String, JsonNode>> fields = handoff.fields();
@@ -446,9 +394,13 @@ public class DomainEventListeners {
                 }
                 handoffSuppressedAssignee = true;
             }
-            if (payload.path("pr_automation").asBoolean(false)) {
+            if ("pr_automation".equals(textOrNull(payload, "source"))
+                    || payload.path("pr_automation").asBoolean(false)) {
                 details.put("source", "pr_automation");
-                if (payload.hasNonNull("pull_requests")) {
+                String prs = textOrNull(payload, "pull_requests");
+                if (prs != null) {
+                    details.put("pull_requests", prs);
+                } else if (payload.hasNonNull("pull_requests") && !payload.get("pull_requests").isTextual()) {
                     details.put("pull_requests", json.convertValue(payload.get("pull_requests"), Object.class));
                 }
             }
@@ -457,38 +409,38 @@ public class DomainEventListeners {
 
         if (payload.path("priority_changed").asBoolean(false)) {
             Map<String, Object> details = new LinkedHashMap<>();
-            putIfNotNull(details, "old_priority", textOrNull(payload, "prev_priority"));
-            putIfNotNull(details, "new_priority", textOrNull(issue, "priority"));
+            details.put("from", nonNullText(payload, "prev_priority"));
+            details.put("to", nonNullText(issue, "priority"));
             writeActivity(wsId, issueId, actorType, actorId, "priority_changed", details);
         }
 
         if (payload.path("assignee_changed").asBoolean(false) && !handoffSuppressedAssignee) {
             Map<String, Object> details = new LinkedHashMap<>();
-            details.put("old_assignee_type", textOrNull(payload, "prev_assignee_type"));
-            details.put("old_assignee_id", textOrNull(payload, "prev_assignee_id"));
-            details.put("new_assignee_type", textOrNull(issue, "assignee_type"));
-            details.put("new_assignee_id", textOrNull(issue, "assignee_id"));
+            putIfNotNull(details, "from_type", textOrNull(payload, "prev_assignee_type"));
+            putIfNotNull(details, "from_id", textOrNull(payload, "prev_assignee_id"));
+            putIfNotNull(details, "to_type", textOrNull(issue, "assignee_type"));
+            putIfNotNull(details, "to_id", textOrNull(issue, "assignee_id"));
             writeActivity(wsId, issueId, actorType, actorId, "assignee_changed", details);
         }
 
         if (payload.path("start_date_changed").asBoolean(false)) {
             Map<String, Object> details = new LinkedHashMap<>();
-            details.put("old_start_date", textOrNull(payload, "prev_start_date"));
-            details.put("new_start_date", textOrNull(issue, "start_date"));
+            details.put("from", nonNullText(payload, "prev_start_date"));
+            details.put("to", nonNullText(issue, "start_date"));
             writeActivity(wsId, issueId, actorType, actorId, "start_date_changed", details);
         }
 
         if (payload.path("due_date_changed").asBoolean(false)) {
             Map<String, Object> details = new LinkedHashMap<>();
-            details.put("old_due_date", textOrNull(payload, "prev_due_date"));
-            details.put("new_due_date", textOrNull(issue, "due_date"));
+            details.put("from", nonNullText(payload, "prev_due_date"));
+            details.put("to", nonNullText(issue, "due_date"));
             writeActivity(wsId, issueId, actorType, actorId, "due_date_changed", details);
         }
 
         if (payload.path("title_changed").asBoolean(false)) {
             Map<String, Object> details = new LinkedHashMap<>();
-            putIfNotNull(details, "old_title", textOrNull(payload, "prev_title"));
-            putIfNotNull(details, "new_title", textOrNull(issue, "title"));
+            details.put("from", nonNullText(payload, "prev_title"));
+            details.put("to", nonNullText(issue, "title"));
             writeActivity(wsId, issueId, actorType, actorId, "title_changed", details);
         }
 
@@ -521,10 +473,14 @@ public class DomainEventListeners {
             UUID oldPid = parseUuid(textOrNull(payload, "prev_project_id"));
             UUID newPid = parseUuid(textOrNull(issue, "project_id"));
             Map<String, Object> details = new LinkedHashMap<>();
-            details.put("old_project_id", oldPid == null ? null : oldPid.toString());
-            details.put("old_project_name", resolveProjectTitle(wsId, oldPid));
-            details.put("new_project_id", newPid == null ? null : newPid.toString());
-            details.put("new_project_name", resolveProjectTitle(wsId, newPid));
+            if (oldPid != null) {
+                details.put("from_id", oldPid.toString());
+                putIfNotNull(details, "from_name", resolveProjectTitle(wsId, oldPid));
+            }
+            if (newPid != null) {
+                details.put("to_id", newPid.toString());
+                putIfNotNull(details, "to_name", resolveProjectTitle(wsId, newPid));
+            }
             writeActivity(wsId, issueId, actorType, actorId, "project_changed", details);
         }
 
@@ -532,21 +488,27 @@ public class DomainEventListeners {
             UUID oldParent = parseUuid(textOrNull(payload, "prev_parent_issue_id"));
             UUID newParent = parseUuid(textOrNull(issue, "parent_issue_id"));
             Map<String, Object> details = new LinkedHashMap<>();
-            details.put("old_parent_id", oldParent == null ? null : oldParent.toString());
-            details.put("old_parent_identifier", oldParent == null ? null : resolveIssueIdentifier(wsId, oldParent));
-            details.put("new_parent_id", newParent == null ? null : newParent.toString());
-            details.put("new_parent_identifier", newParent == null ? null : resolveIssueIdentifier(wsId, newParent));
+            if (oldParent != null) {
+                details.put("from_id", oldParent.toString());
+                String oldIdent = resolveIssueIdentifier(wsId, oldParent);
+                if (!oldIdent.isEmpty()) {
+                    details.put("from_identifier", oldIdent);
+                }
+            }
+            if (newParent != null) {
+                details.put("to_id", newParent.toString());
+                String newIdent = resolveIssueIdentifier(wsId, newParent);
+                if (!newIdent.isEmpty()) {
+                    details.put("to_identifier", newIdent);
+                }
+            }
             writeActivity(wsId, issueId, actorType, actorId, "parent_changed", details);
         }
 
         if (payload.path("stage_changed").asBoolean(false)) {
             Map<String, Object> details = new LinkedHashMap<>();
-            details.put("old_stage_id", textOrNull(payload, "prev_stage_id"));
-            details.put("old_stage_name", textOrNull(payload, "prev_stage_name"));
-            details.put("new_stage_id", textOrNull(payload, "new_stage_id") != null
-                    ? textOrNull(payload, "new_stage_id")
-                    : textOrNull(issue, "stage_id"));
-            details.put("new_stage_name", textOrNull(payload, "new_stage_name"));
+            details.put("from", nonNullText(payload, "prev_stage"));
+            details.put("to", nonNullText(issue, "stage"));
             writeActivity(wsId, issueId, actorType, actorId, "stage_changed", details);
         }
 
@@ -555,15 +517,13 @@ public class DomainEventListeners {
             for (JsonNode item : blockersAdded) {
                 UUID blockerId = parseUuid(item.isTextual() ? item.asText() : textOrNull(item, "id"));
                 if (blockerId != null) {
-                    writeActivity(
-                            wsId,
-                            issueId,
-                            actorType,
-                            actorId,
-                            "blocker_added",
-                            Map.of(
-                                    "blocker_issue_id", blockerId.toString(),
-                                    "blocker_identifier", resolveIssueIdentifier(wsId, blockerId)));
+                    Map<String, Object> details = new LinkedHashMap<>();
+                    details.put("blocker_id", blockerId.toString());
+                    String blockerIdent = resolveIssueIdentifier(wsId, blockerId);
+                    if (!blockerIdent.isEmpty()) {
+                        details.put("blocker_identifier", blockerIdent);
+                    }
+                    writeActivity(wsId, issueId, actorType, actorId, "blocker_added", details);
                 }
             }
         }
@@ -573,18 +533,86 @@ public class DomainEventListeners {
             for (JsonNode item : blockersRemoved) {
                 UUID blockerId = parseUuid(item.isTextual() ? item.asText() : textOrNull(item, "id"));
                 if (blockerId != null) {
-                    writeActivity(
-                            wsId,
-                            issueId,
-                            actorType,
-                            actorId,
-                            "blocker_removed",
-                            Map.of(
-                                    "blocker_issue_id", blockerId.toString(),
-                                    "blocker_identifier", resolveIssueIdentifier(wsId, blockerId)));
+                    Map<String, Object> details = new LinkedHashMap<>();
+                    details.put("blocker_id", blockerId.toString());
+                    String blockerIdent = resolveIssueIdentifier(wsId, blockerId);
+                    if (!blockerIdent.isEmpty()) {
+                        details.put("blocker_identifier", blockerIdent);
+                    }
+                    writeActivity(wsId, issueId, actorType, actorId, "blocker_removed", details);
                 }
             }
         }
+    }
+
+    private boolean recordDuplicateMarkActivities(
+            UUID wsId,
+            UUID issueId,
+            String actorType,
+            UUID actorId,
+            JsonNode issue,
+            JsonNode payload,
+            boolean statusChanged) {
+        UUID prevDup = parseUuid(textOrNull(payload, "prev_duplicate_of_issue_id"));
+        String rawNext = textOrNull(payload, "duplicate_of_issue_id");
+        if (rawNext == null) {
+            rawNext = textOrNull(payload, "new_duplicate_of_issue_id");
+        }
+        if (rawNext == null && !payload.has("duplicate_of_issue_id")) {
+            rawNext = textOrNull(issue, "duplicate_of_issue_id");
+        }
+        UUID nextDup = parseUuid(rawNext);
+        if (Objects.equals(prevDup, nextDup)) {
+            return false;
+        }
+
+        String ownIdentifier = textOrNull(issue, "identifier");
+        if (ownIdentifier == null) {
+            ownIdentifier = resolveIssueIdentifier(wsId, issueId);
+        }
+        Map<String, Object> selfDetails = Map.of(
+                "duplicate_id", issueId.toString(),
+                "duplicate_identifier", ownIdentifier);
+        boolean wroteOwnRow = false;
+
+        if (prevDup != null) {
+            String prevIdentifier = resolveIssueIdentifier(wsId, prevDup);
+            if (!prevIdentifier.isEmpty()) {
+                Map<String, Object> details = new LinkedHashMap<>();
+                details.put("original_id", prevDup.toString());
+                details.put("original_identifier", prevIdentifier);
+                if (statusChanged) {
+                    putIfNotNull(details, "to", textOrNull(issue, "status"));
+                }
+                writeActivity(wsId, issueId, actorType, actorId, "duplicate_unmarked", details);
+                writeActivity(wsId, prevDup, actorType, actorId, "duplicate_removed", selfDetails);
+                wroteOwnRow = true;
+            } else {
+                String fallbackIdentifier = textOrNull(payload, "prev_duplicate_of_identifier");
+                if (fallbackIdentifier != null) {
+                    Map<String, Object> details = new LinkedHashMap<>();
+                    details.put("original_id", prevDup.toString());
+                    details.put("original_identifier", fallbackIdentifier);
+                    details.put("reason", "original_deleted");
+                    writeActivity(wsId, issueId, actorType, actorId, "duplicate_unmarked", details);
+                    wroteOwnRow = true;
+                }
+            }
+        }
+
+        if (nextDup != null) {
+            String nextIdentifier = resolveIssueIdentifier(wsId, nextDup);
+            if (!nextIdentifier.isEmpty()) {
+                Map<String, Object> details = new LinkedHashMap<>();
+                details.put("original_id", nextDup.toString());
+                details.put("original_identifier", nextIdentifier);
+                writeActivity(wsId, issueId, actorType, actorId, "duplicate_marked", details);
+                writeActivity(wsId, nextDup, actorType, actorId, "duplicate_added", selfDetails);
+                wroteOwnRow = true;
+            }
+        }
+
+        return wroteOwnRow;
     }
 
     private void onTaskTerminalActivity(WorkspaceEvent event, JsonNode payload, String action) {
@@ -608,7 +636,7 @@ public class DomainEventListeners {
             Map<String, Object> details) {
         String normalizedActorType = actorType == null || actorType.isBlank() ? "system" : actorType;
         String detailsJson = toJsonString(details);
-        Map<String, Object> activity = requiresNewTx.execute(tx -> jdbc.sql(CREATE_ACTIVITY)
+        Map<String, Object> entry = requiresNewTx.execute(tx -> jdbc.sql(CREATE_ACTIVITY)
                 .param("workspace_id", workspaceId)
                 .param("issue_id", issueId)
                 .param("actor_type", normalizedActorType, Types.VARCHAR)
@@ -618,12 +646,11 @@ public class DomainEventListeners {
                 .param("id", UuidV7.next(), Types.OTHER)
                 .query((rs, i) -> {
                     Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("type", "activity");
                     row.put("id", rs.getObject("id", UUID.class).toString());
-                    row.put("workspace_id", rs.getObject("workspace_id", UUID.class).toString());
-                    row.put("issue_id", rs.getObject("issue_id", UUID.class).toString());
                     row.put("actor_type", rs.getString("actor_type"));
                     UUID actId = rs.getObject("actor_id", UUID.class);
-                    row.put("actor_id", actId == null ? null : actId.toString());
+                    row.put("actor_id", actId == null ? "" : actId.toString());
                     row.put("action", rs.getString("action"));
                     row.put("details", details);
                     row.put("created_at", ReadContext.timestamp(rs.getTimestamp("created_at")));
@@ -636,7 +663,7 @@ public class DomainEventListeners {
                 workspaceId,
                 normalizedActorType,
                 actorId,
-                Map.of("activity", activity),
+                Map.of("issue_id", issueId.toString(), "entry", entry),
                 null));
     }
 
@@ -1615,6 +1642,11 @@ public class DomainEventListeners {
         }
         String text = child.asText();
         return text == null || text.isEmpty() ? null : text;
+    }
+
+    private static String nonNullText(JsonNode node, String field) {
+        String text = textOrNull(node, field);
+        return text == null ? "" : text;
     }
 
     private static UUID parseUuid(String raw) {
