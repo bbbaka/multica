@@ -119,11 +119,13 @@ def compare_router(env, redis, enabled):
 
 
 def compare_realtime(env, redis):
-    api, peer, legacy, collab, callback = ports(5)
+    api, peer, legacy, collab, callback, model = ports(6)
+    # The Go test owns this loopback responder and compares both servers' complete prompts.
+    env = dict(env, MULTICA_LLM_BASE_URL=f"http://127.0.0.1:{model}/v1", MULTICA_LLM_DEFAULT_MODEL="fixture")
     java = dict(env, MULTICA_JAVA_PRIMARY="true", REDIS_URL=redis)
     client = dict(env, REDIS_TEST_URL=redis, MULTICA_TEST_REALTIME_JAVA_PORT=api,
                   MULTICA_TEST_REALTIME_PEER_PORT=peer, MULTICA_TEST_REALTIME_LEGACY_PORT=legacy,
-                  MULTICA_TEST_REALTIME_COLLAB_PORT=collab)
+                  MULTICA_TEST_REALTIME_COLLAB_PORT=collab, MULTICA_TEST_REALTIME_MODEL_PORT=model)
     print("Comparing WebSocket and collaboration traffic across three JVMs", flush=True)
     with ExitStack() as stack:
         stack.enter_context(server(java, api, REALTIME_RELAY_MODE="sharded",
@@ -131,7 +133,8 @@ def compare_realtime(env, redis):
                                    COLLAB_CALLBACK_ADDR=f"127.0.0.1:{callback}", COLLAB_SECRET=secrets.token_hex(32)))
         stack.enter_context(server(java, peer, REALTIME_RELAY_MODE="dual", MULTICA_JAVA_REALTIME_RELAY="true"))
         stack.enter_context(server(java, legacy, REALTIME_RELAY_MODE="legacy"))
-        scenarios = ("Go", "Java", "ShardedRelay", "DaemonRelay", "LegacyRelay", "Collab")
+        scenarios = ("Go", "Java", "ShardedRelay", "DaemonRelay", "LegacyRelay", "Collab",
+                     "ChatSuggestions/Go", "ChatSuggestions/Java")
         check(client, "./cmd/server", "^TestJavaRealtimeLive$", {"TestJavaRealtimeLive/" + s for s in scenarios})
 
 

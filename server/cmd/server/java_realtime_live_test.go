@@ -70,6 +70,12 @@ func TestJavaRealtimeLive(t *testing.T) {
 			checkLegacyRelay(t, hub, native, legacy, os.Getenv("MULTICA_TEST_REALTIME_PEER_PORT"))
 		})
 	}
+	if model := os.Getenv("MULTICA_TEST_REALTIME_MODEL_PORT"); model != "" {
+		registerListeners(bus, hub, newPrivateProjectAudience(db.New(testPool)))
+		t.Run("ChatSuggestions", func(t *testing.T) {
+			checkChatSuggestions(t, model, native, endpoint)
+		})
+	}
 	if upstream := os.Getenv("MULTICA_TEST_REALTIME_COLLAB_PORT"); upstream != "" {
 		t.Run("Collab", func(t *testing.T) {
 			checkRealtimeCollab(t, endpoint, upstream)

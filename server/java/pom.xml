@@ -121,6 +121,11 @@
                 <directory>src/main/resources</directory>
             </resource>
             <resource>
+                <directory>../internal/service/chat_quick_actions</directory>
+                <targetPath>chat_quick_actions</targetPath>
+                <includes><include>*.txt</include></includes>
+            </resource>
+            <resource>
                 <directory>../internal/service/builtin_agents</directory>
                 <targetPath>builtin_agents</targetPath>
                 <includes><include>**/*</include></includes>

@@ -62,8 +62,8 @@ python3 server/java/verify-live.py
 
 The runner starts the standard jar on loopback with generated credentials and calls it with Go clients
 under the race detector. It exercises both feature configurations, the daemon control transport, and
-sharded, dual and legacy realtime relays across three JVMs. Local HTTP servers handle mail, app provider
-and collaboration traffic. Worker and event processing stay off during this comparison.
+sharded, dual and legacy realtime relays across three JVMs. Local HTTP servers handle mail, app provider,
+chat model and collaboration traffic. Worker and event processing stay off during this comparison.
 The runner fails on skipped comparisons or missing required tests.
 
 ## HTTP endpoints
@@ -178,6 +178,19 @@ the five-minute watcher blocks new plaintext secret writes and closes that insta
 writers before adding a key. Standalone comparison processes retain lazy database initialization.
 Skill updates accept `base_revision` and return 409 on a conflict. Reload the skill before retrying.
 Cloud workspace and entitlement checks talk to `MULTICA_CLOUD_URL` with `MULTICA_CLOUD_INTERNAL_TOKEN` when configured.
+
+## Chat follow-up suggestions
+
+Set `MULTICA_LLM_BASE_URL` for a compatible chat completions endpoint or `MULTICA_LLM_API_KEY`
+for the default endpoint. With both settings empty, automatic suggestions stay off. The selected
+provider receives up to six messages for eligible chat replies, including the latest answer and
+the input it answered, plus previous suggestion labels. Channel-ingested turns and silent outcomes
+do not trigger automatic generation. Use a loopback endpoint in tests.
+
+`MULTICA_LLM_DEFAULT_MODEL` selects the model. The retry budget `MULTICA_LLM_MAX_RETRIES`
+defaults to 2 and accepts 0 through 5. Enable `MULTICA_LLM_DISABLE_THINKING` only for providers
+that support `chat_template_kwargs.enable_thinking`. A suggestion pass has an eight-second deadline.
+A failed refresh keeps existing suggestions and signals the failure to the chat owner.
 
 ## Realtime updates
 

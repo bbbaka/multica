@@ -40,10 +40,6 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -52,7 +48,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -66,11 +61,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Semaphore;
 import java.util.function.Function;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Service;
@@ -132,8 +124,6 @@ public class ChatService {
             CHAT_SQL.statement("InitializeChatSessionMediaTitle");
     private static final String HAS_PENDING_TURN =
             CHAT_SQL.statement("HasPendingChatTurnForSession", "chat_session_id");
-    private static final String HAS_ACTIVE_TASK =
-            CHAT_SQL.statement("HasActiveChatTaskForSession", "chat_session_id");
     private static final String SET_INPUT_OWNER_SELF =
             CHAT_SQL.statement("SetChatTaskInputOwnerSelf", "id");
     private static final String LIST_MESSAGES =
@@ -154,8 +144,6 @@ public class ChatService {
             CHAT_SQL.statement("ListChatDraftRestoresBySession", "chat_session_id");
     private static final String DELETE_DRAFT_RESTORE =
             CHAT_SQL.statement("DeleteChatDraftRestore", "id", "chat_session_id");
-    private static final String GET_LATEST_ASSISTANT_MSG =
-            CHAT_SQL.statement("GetLatestAssistantChatMessageForSession", "chat_session_id");
 
     private static final String LOCK_RUNNING_FOR_SUPPLEMENT =
             SUPPLEMENT_SQL.statement("LockRunningChatTaskForSupplement");
@@ -209,11 +197,7 @@ public class ChatService {
     private final TaskWakeupBroadcaster wakeupBroadcaster;
     private final ApplicationEventPublisher events;
     private final ObjectMapper json;
-    private final String llmApiKey;
-    private final String llmBaseUrl;
-    private final String llmDefaultModel;
-    private final Semaphore quickActionsSemaphore = new Semaphore(16);
-    private final Set<UUID> quickActionsInFlight = ConcurrentHashMap.newKeySet();
+    private final ChatQuickActions quickActions;
 
     public ChatService(
             JdbcClient jdbc,
@@ -226,7 +210,7 @@ public class ChatService {
             TaskWakeupBroadcaster wakeupBroadcaster,
             ApplicationEventPublisher events,
             ObjectMapper json,
-            Environment env) {
+            ChatQuickActions quickActions) {
         this.jdbc = jdbc;
         this.databaseReads = databaseReads;
         this.transactions = transactions;
@@ -237,10 +221,7 @@ public class ChatService {
         this.wakeupBroadcaster = wakeupBroadcaster;
         this.events = events;
         this.json = json;
-        this.llmApiKey = env.getProperty("MULTICA_LLM_API_KEY", "").strip();
-        String baseUrl = env.getProperty("MULTICA_LLM_BASE_URL", "https://api.openai.com/v1").strip();
-        this.llmBaseUrl = baseUrl.replaceFirst("/+$", "");
-        this.llmDefaultModel = env.getProperty("MULTICA_LLM_DEFAULT_MODEL", "gpt-4.1-mini").strip();
+        this.quickActions = quickActions;
     }
 
     // ── Route 1 & 2: Agent Task-Token Channel History & Thread ──────────────
@@ -1620,156 +1601,13 @@ public class ChatService {
         if (body == null || !body.isObject()) {
             throw ChatApiException.of(400, "invalid request body");
         }
-        String rawMessageId = body.path("message_id").asText("").strip();
-        if (rawMessageId.isEmpty()) {
-            throw ChatApiException.of(400, "message_id is required");
+        if (body.hasNonNull("message_id") && !body.get("message_id").isTextual()) {
+            throw ChatApiException.of(400, "invalid request body");
         }
-        UUID expectedMessageId = ChatAccessSupport.parseUuidOr400(rawMessageId, "message_id");
-
-        if (llmApiKey.isEmpty()) {
-            throw ChatApiException.withCode(
-                    403,
-                    "suggestions_not_available",
-                    "suggestions are not available on this deployment");
-        }
-
-        record LatestAssistant(UUID id, UUID taskId, String content, String kind) {}
-        LatestAssistant latest = jdbc.sql(GET_LATEST_ASSISTANT_MSG)
-                .param("chat_session_id", session.id())
-                .query((rs, i) -> new LatestAssistant(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("task_id", UUID.class),
-                        rs.getString("content"),
-                        rs.getString("message_kind")))
-                .optional()
-                .orElse(null);
-
-        if (latest == null || !"message".equals(latest.kind()) || latest.taskId() == null) {
-            throw ChatApiException.of(409, "no assistant reply to refresh yet");
-        }
-        if (!expectedMessageId.equals(latest.id())) {
-            throw ChatApiException.of(409, "a newer reply arrived — refresh it instead");
-        }
-        Boolean active = jdbc.sql(HAS_ACTIVE_TASK)
-                .param("chat_session_id", session.id())
-                .query(Boolean.class)
-                .single();
-        if (Boolean.TRUE.equals(active) || !quickActionsInFlight.add(session.id())) {
-            throw ChatApiException.of(409, "still working — try refreshing in a moment");
-        }
-
-        Thread.ofVirtual().start(() -> runAsyncQuickActionsGeneration(
-                ctx.workspaceId(), session, latest.id(), latest.taskId(), latest.content()));
-
-        return Map.of("message_id", latest.id().toString());
+        UUID expected = ChatAccessSupport.parseUuidOr400(body.path("message_id").asText(""), "message_id");
+        UUID message = quickActions.refresh(ctx.workspaceId(), session.id(), session.creatorId(), expected);
+        return Map.of("message_id", message.toString());
     }
-
-    private void runAsyncQuickActionsGeneration(
-            UUID workspaceId, SessionRow session, UUID messageId, UUID taskId, String assistantReply) {
-        try {
-            if (!quickActionsSemaphore.tryAcquire()) {
-                publishQuickActionsFailure(workspaceId, session, messageId, taskId);
-                return;
-            }
-            try {
-                HttpClient client = HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofSeconds(4))
-                        .build();
-                Map<String, Object> reqBody = Map.of(
-                        "model", llmDefaultModel,
-                        "temperature", 0.3,
-                        "max_tokens", 512,
-                        "messages", List.of(
-                                Map.of("role", "system",
-                                        "content", "Return JSON {\"actions\":[{\"label\":\"...\",\"prompt\":\"...\"}]} with up to 3 concise follow-up actions."),
-                                Map.of("role", "user", "content", ChatModels.truncateRunes(assistantReply, 3000))));
-                HttpRequest httpReq = HttpRequest.newBuilder(URI.create(llmBaseUrl + "/chat/completions"))
-                        .timeout(Duration.ofSeconds(8))
-                        .header("Authorization", "Bearer " + llmApiKey)
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(reqBody)))
-                        .build();
-                HttpResponse<String> res = client.send(httpReq, HttpResponse.BodyHandlers.ofString());
-                if (res.statusCode() != 200) {
-                    publishQuickActionsFailure(workspaceId, session, messageId, taskId);
-                    return;
-                }
-                JsonNode parsed = json.readTree(res.body());
-                String content = parsed.path("choices").path(0).path("message").path("content").asText("");
-                List<QuickActionPillView> pills = parseQuickActionPills(content);
-                String storedJson = json.writeValueAsString(pills);
-                jdbc.sql("UPDATE chat_message SET quick_actions = ?::jsonb WHERE id = ?")
-                        .params(storedJson, messageId)
-                        .update();
-                WorkspaceEvent.publish(
-                        events,
-                        new WorkspaceEvent(
-                                "chat:quick_actions",
-                                workspaceId,
-                                "system",
-                                null,
-                                Map.of(
-                                        "chat_session_id", session.id().toString(),
-                                        "message_id", messageId.toString(),
-                                        "task_id", taskId.toString(),
-                                        "quick_actions", pills,
-                                        "failed", false),
-                                session.creatorId()));
-            } finally {
-                quickActionsSemaphore.release();
-            }
-        } catch (Exception e) {
-            publishQuickActionsFailure(workspaceId, session, messageId, taskId);
-        } finally {
-            quickActionsInFlight.remove(session.id());
-        }
-    }
-
-    private void publishQuickActionsFailure(
-            UUID workspaceId, SessionRow session, UUID messageId, UUID taskId) {
-        WorkspaceEvent.publish(
-                events,
-                new WorkspaceEvent(
-                        "chat:quick_actions",
-                        workspaceId,
-                        "system",
-                        null,
-                        Map.of(
-                                "chat_session_id", session.id().toString(),
-                                "message_id", messageId.toString(),
-                                "task_id", taskId.toString(),
-                                "failed", true),
-                        session.creatorId()));
-    }
-
-    private List<QuickActionPillView> parseQuickActionPills(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return List.of();
-        }
-        try {
-            JsonNode node = json.readTree(raw.strip());
-            JsonNode arr = node.isArray() ? node : node.path("actions");
-            if (!arr.isArray()) {
-                return List.of();
-            }
-            List<QuickActionPillView> out = new ArrayList<>();
-            for (JsonNode item : arr) {
-                if (out.size() >= 3) {
-                    break;
-                }
-                String label = ChatModels.truncateRunes(item.path("label").asText("").strip(), 80);
-                String prompt = ChatModels.truncateRunes(item.path("prompt").asText("").strip(), 500);
-                if (!label.isEmpty() && !prompt.isEmpty()) {
-                    out.add(new QuickActionPillView(label, prompt, item.path("primary").asBoolean(false)));
-                }
-            }
-            return out;
-        } catch (JsonProcessingException e) {
-            return List.of();
-        }
-    }
-
-    // ── Private Helpers ─────────────────────────────────────────────────────
 
     private record ChannelBindingInfo(ChannelSourceView source, boolean currentRoute) {}
 

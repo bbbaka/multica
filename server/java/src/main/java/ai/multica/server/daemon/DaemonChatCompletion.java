@@ -1,6 +1,7 @@
 package ai.multica.server.daemon;
 
 import ai.multica.server.UuidV7;
+import ai.multica.server.chat.ChatQuickActions;
 import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -25,11 +26,13 @@ final class DaemonChatCompletion {
     private static final String NO_RESPONSE = "The agent finished this turn without a text reply.";
     private final JdbcClient jdbc;
     private final ApplicationEventPublisher events;
+    private final ChatQuickActions quickActions;
 
     private record Session(UUID owner, String title, boolean direct) {}
     private record Reply(UUID id, String content, String kind, Timestamp created, Long elapsed) {}
 
-    DaemonChatCompletion(JdbcClient jdbc, ApplicationEventPublisher events) {
+    DaemonChatCompletion(JdbcClient jdbc, ApplicationEventPublisher events, ChatQuickActions quickActions) {
+        this.quickActions = quickActions;
         this.jdbc = jdbc;
         this.events = events;
     }
@@ -58,13 +61,17 @@ final class DaemonChatCompletion {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("chat_session_id", task.chatSessionId().toString());
         payload.put("task_id", task.id().toString());
+        boolean message = reply != null && "message".equals(reply.kind());
+        boolean channel = message && channelOrigin(task);
+        boolean suggest = message && quickActions.eligible(task, reply.content(), channel);
+        if (suggest) payload.put("quick_actions_pending", true);
         if (reply != null) {
             payload.put("message_id", reply.id().toString());
             payload.put("message_kind", reply.kind());
-            payload.put("content", reply.content());
+            if (!reply.content().isEmpty()) payload.put("content", reply.content());
             payload.put("created_at", DaemonRuntimeCatalog.formatRfc3339Nano(reply.created().toInstant()));
-            if (reply.elapsed() != null) payload.put("elapsed_ms", reply.elapsed());
-            if (session.direct() && "message".equals(reply.kind()) && !channelOrigin(task)) {
+            if (reply.elapsed() != null && reply.elapsed() > 0) payload.put("elapsed_ms", reply.elapsed());
+            if (session.direct() && message && !channel) {
                 String title = session.title() == null ? "" : session.title().strip();
                 payload.put("notification", Map.of("workspace_id", workspace.toString(),
                         "title", title.isEmpty() ? "Chat reply" : title));
@@ -72,6 +79,7 @@ final class DaemonChatCompletion {
         }
         // A silent check still clears typing for the owner. It must never send the hidden prompt or the reply.
         WorkspaceEvent.publish(events, new WorkspaceEvent("chat:done", workspace, "system", null, payload, session.owner()));
+        if (suggest) quickActions.scheduleAfterReply(workspace, session.owner(), task);
     }
 
     private boolean channelOrigin(TaskRecord task) {
