@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/multica-ai/multica/server/internal/dispatch"
@@ -246,6 +248,20 @@ func parseRuntimeOfflineReason(metadata []byte) (runtimeOfflineReason, bool) {
 	return *envelope.OfflineReason, true
 }
 
+var (
+	//go:embed runtime_notices/private.txt
+	privateRuntimeNotice string
+
+	//go:embed runtime_notices/repair.txt
+	repairRuntimeNotice string
+
+	//go:embed runtime_notices/unusable.txt
+	unusableRuntimeNotice string
+
+	//go:embed runtime_notices/profile.txt
+	profileMissingNotice string
+)
+
 // RuntimeUnusableNotice is the durable explanation left on an issue when a
 // trigger is refused because the target's runtime cannot serve work and only a
 // human on that machine can change it.
@@ -269,7 +285,7 @@ func RuntimeUnusableNotice(agentName string, verdict AgentVerdict) string {
 	}
 	if verdict.Reason == dispatch.ReasonRuntimeAccessDenied {
 		return fmt.Sprintf(
-			"%s cannot run on this private runtime, so this trigger was not queued. Ask its owner to share the runtime with the agent owner or make it public, or rebind/copy the agent to a runtime its owner can use.",
+			strings.TrimSuffix(privateRuntimeNotice, "\n"),
 			name,
 		)
 	}
@@ -278,16 +294,12 @@ func RuntimeUnusableNotice(agentName string, verdict AgentVerdict) string {
 	}
 	if verdict.Repair != nil && verdict.Repair.Command != "" {
 		return fmt.Sprintf(
-			"%s could not start: its CLI is installed but cannot be executed on that machine, so this trigger was not queued.\n\n"+
-				"Usually the package's postinstall was blocked (npm 12 allowScripts, pnpm 10 approve-builds, `--ignore-scripts`, `--omit=optional`) and the bin entry is still a placeholder. On that machine, run:\n\n"+
-				"```%s\n%s\n```\n\n"+
-				"The runtime comes back on its own within a couple of minutes; trigger the agent again after that.",
+			strings.TrimSuffix(repairRuntimeNotice, "\n"),
 			name, repairFenceLanguage(verdict.Repair.Shell), verdict.Repair.Command,
 		)
 	}
 	return fmt.Sprintf(
-		"%s could not start: its CLI is installed but cannot be executed on that machine, so this trigger was not queued. "+
-			"Reinstall the agent CLI on that machine with install scripts enabled; the runtime comes back on its own within a couple of minutes.",
+		strings.TrimSuffix(unusableRuntimeNotice, "\n"),
 		name,
 	)
 }
@@ -304,11 +316,7 @@ func RuntimeUnusableNotice(agentName string, verdict AgentVerdict) string {
 // bundle, and pointing at the docs that list them, is the honest version.
 func runtimeProfileMissingNotice(name string) string {
 	return fmt.Sprintf(
-		"%s could not start: the DeepSeek Harness CLI is installed on that machine, but its `multica` runtime profile is missing or needs migration, so this trigger was not queued.\n\n"+
-			"Build a compatible `@multica-ai/dsh-runtime` bundle from [multica-ai/dsh-multica-runtime](https://github.com/multica-ai/dsh-multica-runtime#local-development), following its README's DSH version requirements. For a missing profile, install the built directory or tarball with `dsh plugin --profile multica add`, or set `MULTICA_DSH_PROFILE_BUNDLE` for the daemon to install it.\n\n"+
-			"For an existing bridge configuration, back up the profile and install the compatible bundle manually. In `dsh.profile.bundles`, replace `dsh-profile-multica` with `@multica-ai/dsh-runtime`; if both are listed, remove `dsh-profile-multica`. If the first-party runtime is only in `dependencies`, add it to `dsh.profile.bundles`. `MULTICA_DSH_PROFILE_BUNDLE` will not migrate an existing bridge configuration.\n\n"+
-			"If the profile probe names incompatible DSH core packages after an application upgrade, back up the profile manifest and review its profile-local core dependency overrides. Use core packages compatible with the installed application while retaining required independent plugins. Check the daemon's profile diagnostic for the package versions and manifest location, then rerun `dsh --profile multica --probe`.\n\n"+
-			"The runtime registers on its own within a couple of minutes after that; trigger the agent again then.",
+		strings.TrimSuffix(profileMissingNotice, "\n"),
 		name,
 	)
 }

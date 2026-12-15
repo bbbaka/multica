@@ -1,0 +1,5 @@
+## Handing Off
+
+This squad uses leader dispatch. When you finish your part, post your result
+as one comment on this issue. Your reply wakes the leader, %s, who decides
+the next step.

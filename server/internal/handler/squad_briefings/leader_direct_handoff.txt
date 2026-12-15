@@ -1,0 +1,11 @@
+## Handoff Mode: Direct
+
+Members of this squad hand the issue to each other directly: when a member
+finishes, it @mentions the next member (or a person) in its result comment,
+and that handoff does NOT wake you. Delegate only the first step, then handle
+exceptions. You are woken when:
+- a member replies without naming a next step, or reports the issue done;
+- a member's run fails;
+- the same two members pass the issue back and forth more than %d rounds;
+- the issue exceeds %d member handoffs in 24 hours.
+When you delegate the next step after one of these, the round count starts over.

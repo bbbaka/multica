@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,41 +109,11 @@ type ChatQuickActionsLLM interface {
 //
 // The word "JSON" must stay in this text: response_format=json_object is
 // rejected upstream without it.
-const chatQuickActionsSystemPrompt = `You generate follow-up suggestions for a chat between a user and an AI agent.
-Your output is rendered as three clickable buttons under the agent's latest
-reply. Clicking one sends that suggestion's "prompt" to the same agent as the
-user's next message.
+//
+//go:embed chat_quick_actions/system.txt
+var chatQuickActionsSystemPromptText string
 
-You write FOR THE USER, not for the agent. Every suggestion must be something
-the user would plausibly want to ask or do next — never a task the agent should
-perform on its own, never a status report, never a question addressed to the user.
-
-Quality bar:
-- Return exactly 3 suggestions.
-- Every suggestion must be anchored in something concrete the latest agent reply
-  actually mentioned — a file, a name, an option it listed, a caveat it raised,
-  a next step it proposed. Never invent a topic the conversation did not touch.
-- Never suggest something the agent already did in this turn.
-- Never repeat or paraphrase anything under ALREADY SUGGESTED.
-- Make the three distinct from each other: different intents, not three
-  rewordings of the same request.
-
-Field rules:
-- "label": the button text. A short verb phrase — at most 6 words, or at most 12
-  characters in a script that does not put spaces between words. No trailing
-  punctuation, no quotes, no emoji. It is a button, not a sentence.
-- "prompt": the full message sent on the user's behalf. First person, the user's
-  own voice, and SELF-CONTAINED — the agent never sees the label, so the prompt
-  must carry every detail itself. One or two sentences.
-- "primary": true on exactly one suggestion, the single most likely next step.
-  false on all others.
-
-Language: the user message contains a LANGUAGE RULE line near the end. It is
-authoritative; follow it exactly.
-
-Output JSON only, exactly this shape:
-{"actions":[{"label":"...","prompt":"...","primary":true}]}
-No prose, no markdown, no code fences.`
+var chatQuickActionsSystemPrompt = strings.TrimSuffix(chatQuickActionsSystemPromptText, "\n")
 
 // chatQuickActionsLanguageRule closes the pass's user message and is the whole
 // language policy. It is last on purpose: everything above it is conversation
@@ -168,7 +139,11 @@ No prose, no markdown, no code fences.`
 // to infer), it reads an earlier Korean turn over the latest Japanese one, and
 // a kana sentence carrying enough English identifiers classifies as Latin, at
 // which point a "never emit CJK" clause forbids the user's own script.
-const chatQuickActionsLanguageRule = `LANGUAGE RULE: Write every "label" and "prompt" in the same language as the most recent [user] message above. Ignore the agent's reply, older messages, the system instructions, and ALREADY SUGGESTED when choosing the language. If there is no [user] message, use the latest [agent] message.`
+//
+//go:embed chat_quick_actions/language.txt
+var chatQuickActionsLanguageRuleText string
+
+var chatQuickActionsLanguageRule = strings.TrimSuffix(chatQuickActionsLanguageRuleText, "\n")
 
 // GenerateChatQuickActionsForTask runs one suggestion pass for a completed chat
 // turn and attaches the result to that turn's assistant row, broadcasting

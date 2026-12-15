@@ -1,0 +1,242 @@
+package ai.multica.server.billing;
+
+import ai.multica.server.auth.Authentication;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.MapperFeature;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.type.LogicalType;
+import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+
+/**
+ * Shared validation, bounded JSON parsing, and wire models for
+ * {@code /api/cloud-billing/*} and {@code /api/cloud-subscriptions/*}.
+ */
+final class BillingSupport {
+    static final int MAX_CLOUD_REQUEST_BODY_BYTES = 1 << 20; // 1 MiB
+    static final int MAX_SUBSCRIPTION_IDEMPOTENCY_KEY_BYTES = 255;
+    static final int MAX_SEAT_PURCHASE_IDEMPOTENCY_KEY_BYTES = 200;
+    static final int MAX_PLAN_CHANGE_IDEMPOTENCY_KEY_BYTES = 200;
+    static final int MAX_AUTOPILOT_ADDON_IDEMPOTENCY_KEY_BYTES = 200;
+    static final int MAX_CHECKOUT_ADDITIONAL_SEATS = 100;
+    static final int MAX_AUTOPILOT_ADDON_PACKS = 10;
+
+    static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+
+    private static final Instant GO_ZERO_INSTANT =
+            OffsetDateTime.of(1, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC).toInstant();
+
+    private static final JsonMapper STRICT_INPUT = JsonMapper.builder()
+            .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
+            .enable(MapperFeature.ACCEPT_CASE_INSENSITIVE_PROPERTIES)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+            .disable(
+                    DeserializationFeature.ACCEPT_FLOAT_AS_INT,
+                    DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .withCoercionConfig(LogicalType.Textual, config -> config
+                    .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                    .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
+                    .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
+            .build();
+
+    private BillingSupport() {}
+
+    static final class BillingApiException extends RuntimeException {
+        private final int status;
+        private final String code;
+
+        BillingApiException(int status, String message) {
+            this(status, null, message);
+        }
+
+        BillingApiException(int status, String code, String message) {
+            super(message);
+            this.status = status;
+            this.code = code;
+        }
+
+        int status() {
+            return status;
+        }
+
+        ResponseEntity<Map<String, String>> toResponse() {
+            Map<String, String> body = new LinkedHashMap<>(2);
+            if (code != null && !code.isEmpty()) {
+                body.put("code", code);
+            }
+            body.put("error", getMessage());
+            return ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body(body);
+        }
+    }
+
+    record CheckoutRequest(
+            String plan,
+            String interval,
+            String idempotencyKey,
+            int additionalSeats) {}
+
+    record SeatPurchasePreviewRequest(int additionalSeats) {}
+
+    record SeatPurchaseRequest(
+            int additionalSeats,
+            int expectedCurrentSeats,
+            long expectedPurchaseVersion,
+            long acceptedProrationAmount,
+            String currency,
+            String idempotencyKey) {}
+
+    record PlanChangePreviewRequest(String plan) {}
+
+    record PlanChangeRequest(
+            String plan,
+            long expectedSubscriptionVersion,
+            String quotedAt,
+            long acceptedProrationAmount,
+            String currency,
+            String idempotencyKey) {}
+
+    record AutopilotAddonCheckoutRequest(
+            int packs,
+            long expectedUnitAmount,
+            String currency,
+            String idempotencyKey) {}
+
+    static void requireHumanActor(HttpServletRequest request) {
+        if (Authentication.isMachineActor(request)) {
+            throw new BillingApiException(403, Authentication.HUMAN_ACTOR_ONLY_MESSAGE);
+        }
+    }
+
+    static boolean isPaidPlan(String plan) {
+        return "pro".equals(plan) || "business".equals(plan);
+    }
+
+    static boolean isAsciiCurrency(String value) {
+        if (value == null || value.length() != 3) {
+            return false;
+        }
+        for (int i = 0; i < 3; i++) {
+            char c = value.charAt(i);
+            boolean upper = c >= 'A' && c <= 'Z';
+            boolean lower = c >= 'a' && c <= 'z';
+            if (!upper && !lower) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean isValidStripeSessionId(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static OffsetDateTime parseRequiredQuotedAt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            OffsetDateTime parsed = OffsetDateTime.parse(raw.strip(), DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+            return parsed.toInstant().equals(GO_ZERO_INSTANT) ? null : parsed;
+        } catch (DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    static String requireIdempotencyKey(HttpServletRequest request, String bodyKey, int maxBytes, String maxBytesError) {
+        String key = bodyKey == null ? "" : bodyKey.strip();
+        if (key.isEmpty() && request != null) {
+            String header = request.getHeader(IDEMPOTENCY_KEY_HEADER);
+            key = header == null ? "" : header.strip();
+        }
+        if (key.isEmpty()) {
+            throw new BillingApiException(400, "Idempotency-Key or idempotency_key is required");
+        }
+        int utf8Len = key.getBytes(StandardCharsets.UTF_8).length;
+        if (utf8Len > MAX_SUBSCRIPTION_IDEMPOTENCY_KEY_BYTES) {
+            throw new BillingApiException(400, "idempotency key must be at most 255 bytes");
+        }
+        if (utf8Len > maxBytes) {
+            throw new BillingApiException(400, maxBytesError);
+        }
+        return key;
+    }
+
+    static byte[] readCloudJsonBody(HttpServletRequest request) {
+        byte[] raw;
+        try {
+            InputStream in = request.getInputStream();
+            raw = in.readNBytes(MAX_CLOUD_REQUEST_BODY_BYTES + 1);
+        } catch (IOException e) {
+            throw new BillingApiException(400, "invalid request body");
+        }
+        if (raw.length > MAX_CLOUD_REQUEST_BODY_BYTES) {
+            throw new BillingApiException(413, "request body is too large");
+        }
+        if (isBlankAscii(raw)) {
+            throw new BillingApiException(400, "request body is required");
+        }
+        try (JsonParser parser = STRICT_INPUT.createParser(raw)) {
+            if (parser.nextToken() == null) {
+                throw new BillingApiException(400, "invalid request body");
+            }
+            parser.skipChildren();
+            if (parser.nextToken() != null) {
+                throw new BillingApiException(400, "invalid request body");
+            }
+        } catch (IOException e) {
+            throw new BillingApiException(400, "invalid request body");
+        }
+        return raw;
+    }
+
+    static <T> T decodeCloudJsonBody(HttpServletRequest request, Class<T> type) {
+        byte[] data = readCloudJsonBody(request);
+        try {
+            T parsed = STRICT_INPUT.readValue(data, type);
+            if (parsed == null) {
+                throw new BillingApiException(400, "invalid request body");
+            }
+            return parsed;
+        } catch (IOException e) {
+            throw new BillingApiException(400, "invalid request body");
+        }
+    }
+
+    private static boolean isBlankAscii(byte[] bytes) {
+        for (byte b : bytes) {
+            if (b != ' ' && b != '\t' && b != '\n' && b != '\r') {
+                return false;
+            }
+        }
+        return true;
+    }
+}

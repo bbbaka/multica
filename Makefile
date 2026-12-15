@@ -207,6 +207,13 @@ web-prod: ## Serve this environment's web port from a production build, then res
 api-dev: ## Run only the Go backend for the current env file
 	cd server && go run -ldflags "-X main.commit=$(COMMIT)" ./cmd/server
 
+.PHONY: java-server api-java-dev
+java-server: ## Package the Java 21 backend with Maven
+	mvn -B -ntp -f server/java/pom.xml -DskipTests package
+
+api-java-dev: java-server ## Run the Java backend as primary with the current env file
+	cd server && MULTICA_JAVA_PRIMARY=true exec java -jar bin/java/multica-server.jar
+
 web-dev: ## Run only the Next.js dev server for the current env file
 	pnpm dev:web
 
