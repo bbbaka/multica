@@ -253,6 +253,22 @@ public class RealtimeMetrics {
         redisStreams.put(stream, new StreamObservation(entries, pttlMillis));
     }
 
+    void observeRedisServer(java.util.Properties info) {
+        if (info == null) return;
+        updateCounter(redisUsedMemoryBytes, info.getProperty("used_memory"));
+        updateCounter(redisMaxMemoryBytes, info.getProperty("maxmemory"));
+        updateCounter(redisEvictedKeys, info.getProperty("evicted_keys"));
+    }
+
+    private static void updateCounter(AtomicLong counter, String value) {
+        if (value == null) return;
+        try {
+            counter.set(Long.parseLong(value));
+        } catch (NumberFormatException ignored) {
+            // Keep the last valid reading if the provider reports a different INFO format.
+        }
+    }
+
     public long activeConnections() {
         return activeConnections.get();
     }

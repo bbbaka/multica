@@ -4,6 +4,7 @@ import ai.multica.server.ws.ClientRealtimeHub.ScopeKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
@@ -39,7 +40,11 @@ final class LegacyScopeReaders {
         return "ws:scope:" + key.type() + ":" + key.id() + ":stream";
     }
 
-    private static String nodes(ScopeKey key) {
+    Set<ScopeKey> activeScopes() {
+        return active.keySet();
+    }
+
+    static String nodes(ScopeKey key) {
         return "ws:scope:" + key.type() + ":" + key.id() + ":nodes";
     }
 
@@ -60,7 +65,7 @@ final class LegacyScopeReaders {
 
     private void register(ScopeKey key) {
         long now = Instant.now().getEpochSecond();
-        redis.opsForZSet().removeRangeByScore(nodes(key), 0, now);
+        redis.opsForZSet().removeRangeByScore(nodes(key), Double.NEGATIVE_INFINITY, now);
         redis.opsForZSet().add(nodes(key), consumer.getName(), now + 90);
     }
 

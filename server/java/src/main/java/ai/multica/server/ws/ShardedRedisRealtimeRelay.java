@@ -7,7 +7,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import jakarta.annotation.PostConstruct;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
@@ -15,7 +14,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -25,6 +23,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.core.env.Environment;
 import org.springframework.data.redis.connection.RedisStreamCommands.XAddOptions;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -42,7 +41,7 @@ import org.springframework.stereotype.Component;
  * primary servers run this relay by default. Hybrid servers can opt in explicitly.
  */
 @Component
-public class ShardedRedisRealtimeRelay implements DisposableBean {
+public class ShardedRedisRealtimeRelay implements SmartLifecycle, DisposableBean {
     private static final Logger LOG = LoggerFactory.getLogger(ShardedRedisRealtimeRelay.class);
 
     private final StringRedisTemplate redis;
@@ -60,13 +59,9 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
     private final long maxLen;
     private final int xreadCount;
     private final Duration replayGrace;
-    private final Duration trimHorizon;
-    private final boolean streamTtlEnabled;
-    private final long streamTtlMillis;
-    private final long ttlRefreshNanos;
-
+    private final Duration maintenanceInterval;
+    private final RelayStreamRetention retention;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final Map<String, Long> lastTtlRefresh = new ConcurrentHashMap<>();
     private ExecutorService readerPool;
     private ScheduledExecutorService maintenancePool;
 
@@ -101,22 +96,14 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
         this.xreadCount = Math.toIntExact(positiveLong(env, "REALTIME_RELAY_XREAD_COUNT", 128));
         this.readBlock = parseDuration(env, "REALTIME_RELAY_XREAD_BLOCK", Duration.ofSeconds(1));
         this.replayGrace = parseDuration(env, "REALTIME_RELAY_REPLAY_GRACE", Duration.ofMinutes(5));
-        Duration configuredTrim = parseDuration(env, "REALTIME_RELAY_TRIM_HORIZON", replayGrace.multipliedBy(2));
-        if (configuredTrim.compareTo(replayGrace) <= 0) {
-            configuredTrim = replayGrace.multipliedBy(2);
-        }
-        this.trimHorizon = configuredTrim;
-        Duration configuredTtl = parseDuration(env, "REALTIME_RELAY_STREAM_TTL", trimHorizon.plus(replayGrace));
-        if (configuredTtl.compareTo(trimHorizon) < 0) {
-            configuredTtl = trimHorizon.plus(replayGrace);
-        }
-        this.streamTtlEnabled = isTruthy(env.getProperty("REALTIME_RELAY_STREAM_TTL_ENABLED", ""));
-        this.streamTtlMillis = streamTtlEnabled ? Math.max(1L, configuredTtl.toMillis()) : 0L;
-        Duration refreshInterval = parseDuration(env, "REALTIME_RELAY_TTL_REFRESH_INTERVAL", Duration.ofSeconds(30));
-        if (refreshInterval.compareTo(configuredTtl) >= 0) {
-            refreshInterval = configuredTtl.dividedBy(3);
-        }
-        this.ttlRefreshNanos = Math.max(1L, refreshInterval.toNanos());
+        Duration trim = parseDuration(env, "REALTIME_RELAY_TRIM_HORIZON", replayGrace.multipliedBy(2));
+        Duration ttl = parseDuration(env, "REALTIME_RELAY_STREAM_TTL", trim.plus(replayGrace));
+        if (trim.compareTo(replayGrace) <= 0) trim = replayGrace.multipliedBy(2);
+        if (ttl.compareTo(trim) < 0) ttl = trim.plus(replayGrace);
+        Duration refresh = subinterval(env, "REALTIME_RELAY_TTL_REFRESH_INTERVAL", Duration.ofSeconds(30), ttl);
+        this.maintenanceInterval = subinterval(env, "REALTIME_RELAY_MAINTENANCE_INTERVAL", Duration.ofMinutes(1), ttl);
+        this.retention = new RelayStreamRetention(redis, metrics, trim, refresh,
+                isTruthy(env.getProperty("REALTIME_RELAY_STREAM_TTL_ENABLED", "")) ? ttl : Duration.ZERO);
 
         if (this.enabled) {
             metrics.configureRelay(nodeId, mode, sharded ? shards : 0, false);
@@ -133,22 +120,34 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
         return enabled;
     }
 
-    @PostConstruct
-    public void start() {
+    @Override
+    public int getPhase() {
+        // Stop after the HTTP server and producers, before the Redis connection factory.
+        return Integer.MAX_VALUE - 16384;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running.get();
+    }
+
+    @Override
+    public synchronized void start() {
         if (!enabled || !running.compareAndSet(false, true)) {
             return;
         }
         readerPool = Executors.newVirtualThreadPerTaskExecutor();
         if (legacy) {
             legacyReaders = new LegacyScopeReaders(redis, readerPool, nodeId, metrics,
-                    this::deliverStreamRecord, streamTtlMillis);
+                    this::deliverStreamRecord, retention.ttlMillis());
             hub.observeRooms(legacyReaders::roomChanged);
         }
         writeHeartbeat();
         maintenancePool = Executors.newScheduledThreadPool(1, r ->
                 Thread.ofPlatform().daemon(true).name("multica-ws-relay-maint").unstarted(r));
         maintenancePool.scheduleAtFixedRate(this::writeHeartbeat, 30, 30, TimeUnit.SECONDS);
-        maintenancePool.scheduleAtFixedRate(this::maintainStreams, 15, 60, TimeUnit.SECONDS);
+        maintenancePool.scheduleWithFixedDelay(() -> retention.maintain(sharded ? shards : 0, legacyReaders),
+                0, Math.max(1L, maintenanceInterval.toMillis()), TimeUnit.MILLISECONDS);
 
         for (int shard = 0; sharded && shard < shards; shard++) {
             final int shardIdx = shard;
@@ -158,16 +157,29 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
 
     @Override
     public void destroy() {
-        running.set(false);
+        stop();
+    }
+
+    @Override
+    public synchronized void stop() {
+        if (!running.getAndSet(false)) return;
         if (legacyReaders != null) {
             hub.observeRooms(null);
             legacyReaders.stop();
         }
-        if (maintenancePool != null) {
-            maintenancePool.shutdownNow();
-        }
-        if (readerPool != null) {
-            readerPool.shutdownNow();
+        maintenancePool.shutdown();
+        readerPool.shutdown();
+        // Let blocking XREAD calls return and release their connections while Lettuce is still running.
+        drain(readerPool);
+        drain(maintenancePool);
+    }
+
+    private static void drain(ExecutorService pool) {
+        try {
+            if (!pool.awaitTermination(4, TimeUnit.SECONDS)) pool.shutdownNow();
+        } catch (InterruptedException e) {
+            pool.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -219,9 +231,7 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
                 if (connection.streamCommands().xAdd(rawRecord, options) == null) {
                     throw new IllegalStateException("Missing Redis stream record ID");
                 }
-                if (streamTtlEnabled && streamTtlMillis > 0) {
-                    maybeRefreshExpiry(connection, streamKey, rawRecord.getRequiredStream());
-                }
+                retention.appended(connection, streamKey, rawRecord.getRequiredStream());
                 return null;
             });
             long lagMicros = (System.nanoTime() - startNanos) / 1_000L;
@@ -235,26 +245,10 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
         }
     }
 
-    private void maybeRefreshExpiry(
-            org.springframework.data.redis.connection.RedisConnection connection,
-            String streamKey,
-            byte[] rawKey) {
-        long now = System.nanoTime();
-        Long last = lastTtlRefresh.get(streamKey);
-        if (last != null && now - last < ttlRefreshNanos) {
-            return;
-        }
-        lastTtlRefresh.put(streamKey, now);
-        try {
-            connection.keyCommands().pExpire(rawKey, streamTtlMillis);
-        } catch (RuntimeException ignored) {
-            lastTtlRefresh.remove(streamKey, now);
-        }
-    }
-
     @SuppressWarnings("unchecked")
     private void runShardReader(int shardIndex) {
         String streamKey = "ws:relay:shard:" + shardIndex;
+        long generation = retention.generation(streamKey);
         String cursor = initialReplayCursor();
         StreamReadOptions readOptions = StreamReadOptions.empty()
                 .count(xreadCount)
@@ -262,6 +256,11 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
                 .block(Duration.ofMillis(Math.clamp(readBlock.toMillis(), 1, 2000)));
 
         while (running.get()) {
+            long current = retention.generation(streamKey);
+            if (current != generation) {
+                cursor = initialReplayCursor();
+                generation = current;
+            }
             try {
                 List<MapRecord<String, Object, Object>> entries = redis.opsForStream()
                         .read(readOptions, StreamOffset.create(streamKey, ReadOffset.from(cursor)));
@@ -358,38 +357,10 @@ public class ShardedRedisRealtimeRelay implements DisposableBean {
         }
     }
 
-    private void maintainStreams() {
-        if (!enabled || !running.get()) {
-            return;
-        }
-        long withoutTtl = 0;
-        for (int i = 0; sharded && i < shards; i++) {
-            String streamKey = "ws:relay:shard:" + i;
-            try {
-                Boolean exists = redis.hasKey(streamKey);
-                if (!Boolean.TRUE.equals(exists)) {
-                    metrics.observeRedisStream(streamKey, 0L, -2L);
-                    continue;
-                }
-                if (!streamTtlEnabled) {
-                    redis.persist(streamKey);
-                }
-                Long len = redis.opsForStream().size(streamKey);
-                Long pttl = redis.getExpire(streamKey, TimeUnit.MILLISECONDS);
-                long pttlVal = pttl == null ? -1L : pttl;
-                if (pttlVal == -1L) {
-                    withoutTtl++;
-                    if (streamTtlEnabled && streamTtlMillis > 0) {
-                        redis.expire(streamKey, Duration.ofMillis(streamTtlMillis));
-                        pttlVal = streamTtlMillis;
-                    }
-                }
-                metrics.observeRedisStream(streamKey, len == null ? 0L : len, pttlVal);
-            } catch (RuntimeException e) {
-                metrics.recordRetentionError(e.getClass().getSimpleName());
-            }
-        }
-        metrics.setStreamsWithoutTtl(withoutTtl);
+    private static Duration subinterval(Environment env, String key, Duration fallback, Duration ttl) {
+        Duration value = parseDuration(env, key, fallback);
+        if (value.compareTo(ttl) < 0) return value;
+        return fallback.compareTo(ttl) < 0 ? fallback : ttl.dividedBy(3);
     }
 
     private static boolean isTruthy(String raw) {
