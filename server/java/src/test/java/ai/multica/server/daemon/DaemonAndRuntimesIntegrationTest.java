@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import ai.multica.server.auth.AccountPolicy;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.tasks.DaemonWakeupEvent;
+import ai.multica.server.tasks.TaskCancellationActor;
+import ai.multica.server.tasks.TaskQueueService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -34,6 +36,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -64,6 +68,7 @@ class DaemonAndRuntimesIntegrationTest {
     @Autowired private RequestMappingHandlerMapping handlerMapping;
     @Autowired private ApplicationEventPublisher events;
     @Autowired private RuntimeManagementService runtimeManagementService;
+    @Autowired private TaskQueueService taskQueue;
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -188,8 +193,10 @@ class DaemonAndRuntimesIntegrationTest {
             jdbc.update(
                     "DELETE FROM agent_task_queue WHERE agent_id IN (SELECT id FROM agent WHERE workspace_id = ?)",
                     ws);
+            jdbc.update("DELETE FROM activity_log WHERE workspace_id = ?", ws);
             jdbc.update("DELETE FROM comment WHERE workspace_id = ?", ws);
             jdbc.update("DELETE FROM issue WHERE workspace_id = ?", ws);
+            jdbc.update("DELETE FROM issue_status WHERE workspace_id = ?", ws);
             jdbc.update(
                     "DELETE FROM skill_file WHERE skill_id IN (SELECT id FROM skill WHERE workspace_id = ?)",
                     ws);
@@ -1310,6 +1317,99 @@ class DaemonAndRuntimesIntegrationTest {
     // =========================================================================
     // Test Helpers
     // =========================================================================
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "claim replay", "edit", "status roundtrip", "reassign", "newer task",
+            "already reviewing", "already running", "local runtime", "triage", "failed", "cancelled", "custom status"})
+    void qoderOnlyAdvancesTheIssueRevisionOwnedByThisRun(String scenario) throws Exception {
+        UUID runtime = registerSingleRuntime("claude");
+        if (!scenario.equals("local runtime")) {
+            jdbc.update("UPDATE agent_runtime SET provider='qoder_cloud' WHERE id=?", runtime);
+        }
+        UUID agent = UUID.randomUUID();
+        UUID issue = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        String initial = switch (scenario) {
+            case "already reviewing" -> "in_review";
+            case "already running" -> "in_progress";
+            case "custom status" -> {
+                jdbc.update("""
+                        INSERT INTO issue_status (workspace_id, key, name, category, color)
+                        VALUES (?, 'custom_active', 'Active', 'started', '#123456')
+                        """, workspaceId);
+                yield "custom_active";
+            }
+            default -> "todo";
+        };
+        jdbc.update("""
+                INSERT INTO agent (id, workspace_id, name, runtime_mode, runtime_id, owner_id, status)
+                VALUES (?, ?, 'Cloud runner', 'local', ?, ?, 'idle')
+                """, agent, workspaceId, runtime, ownerUserId);
+        jdbc.update("""
+                INSERT INTO issue (id, workspace_id, number, title, status, priority, assignee_type, assignee_id,
+                                   creator_type, creator_id, triage_state)
+                VALUES (?, ?, 11, 'Review a change', ?, 'high', 'agent', ?, 'member', ?, ?)
+                """, issue, workspaceId, initial, agent, ownerUserId, scenario.equals("triage") ? "pending" : null);
+        jdbc.update("""
+                INSERT INTO agent_task_queue (id, agent_id, runtime_id, issue_id, status, dispatched_at,
+                                              originator_user_id, accountable_user_id, context)
+                VALUES (?, ?, ?, ?, 'dispatched', now(), ?, ?, '{"qoder_issue_revision":1,"keep":true}')
+                """, task, agent, runtime, issue, ownerUserId, ownerUserId);
+        String root = "/api/daemon/tasks/" + task;
+        String dispatched = jdbc.queryForObject("SELECT dispatched_at FROM agent_task_queue WHERE id=?",
+                java.sql.Timestamp.class, task).toInstant().toString();
+        Map<String, String> start = scenario.equals("claim replay")
+                ? Map.of("runtime_id", runtime.toString(), "dispatched_at", dispatched) : Map.of();
+        for (int i = 0; i < (start.isEmpty() ? 1 : 2); i++) {
+            var result = send("POST", root + "/start", daemonToken, start, Map.of());
+            assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
+        }
+        boolean owned = initial.equals("todo") && !Set.of("local runtime", "triage").contains(scenario);
+        String afterStart = owned ? "in_progress" : initial;
+        assertThat(jdbc.queryForObject("SELECT status FROM issue WHERE id=?", String.class, issue)).isEqualTo(afterStart);
+        var marker = json.readTree(jdbc.queryForObject("SELECT context FROM agent_task_queue WHERE id=?", String.class, task));
+        assertThat(marker.path("keep").asBoolean()).isTrue();
+        if (owned) {
+            assertThat(marker.path("qoder_issue_revision").longValue()).isEqualTo(
+                    jdbc.queryForObject("SELECT revision FROM issue WHERE id=?", Long.class, issue));
+        } else if (!scenario.equals("local runtime")) {
+            assertThat(marker.path("qoder_issue_revision").asLong(-1)).isZero();
+        }
+        switch (scenario) {
+            case "cancelled" -> taskQueue.cancelTask(task, TaskCancellationActor.SYSTEM);
+            case "edit" -> jdbc.update("UPDATE issue SET title='Updated', revision=revision+1 WHERE id=?", issue);
+            case "status roundtrip" -> {
+                jdbc.update("UPDATE issue SET status='blocked', revision=revision+1 WHERE id=?", issue);
+                jdbc.update("UPDATE issue SET status='in_progress', revision=revision+1 WHERE id=?", issue);
+            }
+            case "reassign" -> jdbc.update("""
+                    UPDATE issue SET assignee_type='member', assignee_id=?, revision=revision+1 WHERE id=?
+                    """, ownerUserId, issue);
+            case "newer task" -> jdbc.update("""
+                    INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, completed_at,
+                                                  originator_user_id, accountable_user_id)
+                    VALUES (?, ?, ?, 'completed', now(), ?, ?)
+                    """, agent, runtime, issue, ownerUserId, ownerUserId);
+        }
+        if (scenario.equals("failed")) {
+            var failed = send("POST", root + "/fail", daemonToken,
+                    Map.of("error", "execution failed", "failure_reason", "qoder_cloud_execution"), Map.of());
+            assertThat(failed.statusCode()).as(failed.body()).isEqualTo(200);
+        }
+        for (int i = 0; i < 2; i++) {
+            var finished = send("POST", root + "/complete", daemonToken, Map.of(), Map.of());
+            assertThat(finished.statusCode()).as(finished.body()).isEqualTo(200);
+            String status = Set.of("failed", "cancelled").contains(scenario) ? scenario : "completed";
+            assertThat(json.readTree(finished.body()).path("status").asText()).isEqualTo(status);
+        }
+        boolean reviewed = scenario.equals("success") || scenario.equals("claim replay");
+        assertThat(jdbc.queryForObject("SELECT status FROM issue WHERE id=?", String.class, issue))
+                .isEqualTo(reviewed ? "in_review" : afterStart);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM activity_log WHERE issue_id=? AND actor_type='agent' AND actor_id=?
+                AND action='status_changed' AND details->>'source'='qoder_cloud' AND details->>'task_id'=?
+                """, Integer.class, issue, agent, task.toString())).isEqualTo(reviewed ? 2 : owned ? 1 : 0);
+    }
 
     private UUID registerSingleRuntime(String type) throws Exception {
         Map<String, Object> body = Map.of(

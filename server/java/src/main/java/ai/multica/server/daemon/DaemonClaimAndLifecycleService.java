@@ -10,6 +10,7 @@ import ai.multica.server.daemon.DaemonModels.RuntimeRow;
 import ai.multica.server.daemon.DaemonTaskPayloadHydrator.HydratedClaim;
 import ai.multica.server.events.DomainEventListeners;
 import ai.multica.server.issues.IssueWakeupDispatcher;
+import ai.multica.server.issues.QoderIssueLifecycle;
 import ai.multica.server.issues.TaskSupplementChanged;
 import ai.multica.server.plugins.PluginActionService;
 import ai.multica.server.plugins.PluginException;
@@ -234,6 +235,7 @@ public class DaemonClaimAndLifecycleService {
     private final ObjectMapper json;
     private final ChatWakeupDispatcher chatWakeups;
     private final IssueWakeupDispatcher issueWakeups;
+    private final QoderIssueLifecycle qoderIssues;
     private final ObjectProvider<DomainEventListeners> domainListeners;
 
     public DaemonClaimAndLifecycleService(
@@ -253,6 +255,7 @@ public class DaemonClaimAndLifecycleService {
             ObjectMapper json,
             ChatWakeupDispatcher chatWakeups,
             IssueWakeupDispatcher issueWakeups,
+            QoderIssueLifecycle qoderIssues,
             ObjectProvider<DomainEventListeners> domainListeners) {
         this.jdbc = jdbc;
         TransactionTemplate tx = new TransactionTemplate(txManager);
@@ -272,6 +275,7 @@ public class DaemonClaimAndLifecycleService {
         this.json = json;
         this.chatWakeups = chatWakeups;
         this.issueWakeups = issueWakeups;
+        this.qoderIssues = qoderIssues;
         this.domainListeners = domainListeners;
     }
 
@@ -1207,6 +1211,7 @@ public class DaemonClaimAndLifecycleService {
                 }
                 throw new DaemonApiException(400, "task cannot be started from status " + task.status());
             }
+            if ("qoder_cloud".equals(auth.runtime().provider())) qoderIssues.transition(transitioned, false);
             return new Start(transitioned, false);
         });
         TaskRecord started = result.task();
@@ -2069,6 +2074,7 @@ public class DaemonClaimAndLifecycleService {
             if (row == null) {
                 return null;
             }
+            if ("qoder_cloud".equals(auth.runtime().provider())) qoderIssues.transition(row, true);
             jdbc.sql(SETTLE_TERMINAL_SUPPLEMENTS)
                     .param("task_ids", new SqlArrayValue("uuid", new Object[]{row.id()}))
                     .update();
