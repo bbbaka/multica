@@ -122,32 +122,37 @@ class MemberRealtimeRelay {
 
     MapRecord<String, String, String> record(WorkspaceEvent event) throws JsonProcessingException {
         UUID user = event.memberPrivateUserId();
-        if (user == null || event.workspaceId() == null || !user.equals(event.actorId()) || !"member".equals(event.actorType())) {
+        if (user == null || event.workspaceId() == null) {
             return null;
         }
         JsonNode payload = json.valueToTree(event.payload());
         if (!payload.isObject()) {
             return null;
         }
+        boolean trim = "inbox:batch-archived".equals(event.type()) && "system".equals(event.actorType())
+                && event.actorId() == null && payload.size() == 3 && "inbox_limit".equals(payload.path("reason").asText())
+                && user.toString().equals(payload.path("recipient_id").asText()) && count(payload);
+        if (!trim && (!user.equals(event.actorId()) || !"member".equals(event.actorType()))) return null;
         String scope;
         String scopeId;
         if (MEMBER_TYPES.contains(event.type()) && validMember(event.type(), event.workspaceId(), user, payload)) {
             scope = "workspace_member";
             scopeId = event.workspaceId() + ":" + user;
-        } else if (USER_TYPES.contains(event.type()) && user.toString().equals(payload.path("recipient_id").asText())
+        } else if (trim || USER_TYPES.contains(event.type()) && user.toString().equals(payload.path("recipient_id").asText())
                 && validUser(event.type(), event.workspaceId(), payload)) {
             scope = "user";
             scopeId = user.toString();
         } else {
             return null;
         }
+        String actor = trim ? "" : user.toString();
         String frame = json.writeValueAsString(Map.of("type", event.type(), "payload", payload,
-                "actor_type", event.actorType(), "actor_id", user));
+                "actor_type", event.actorType(), "actor_id", actor));
         Instant now = Instant.now();
         // workspace_id in the Go envelope excludes a workspace on user sends. The member's
         // workspace belongs solely in scope_id. Go injects event_id into the WebSocket frame.
         return MapRecord.create(stream(scope, scopeId), Map.of("event_id", ulid(now), "event_type", event.type(),
-                "scope", scope, "scope_id", scopeId, "workspace_id", "", "actor_id", user.toString(),
+                "scope", scope, "scope_id", scopeId, "workspace_id", "", "actor_id", actor,
                 "created_at", now.toString(), "node_id", node, "payload_json", frame));
     }
 

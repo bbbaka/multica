@@ -17,6 +17,27 @@ class ReplicaWorkersTest {
         assertThatThrownBy(() -> new ReplicaWorkers(List.of(job, job))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ReplicaJob("bad", Duration.ZERO, Duration.ZERO, Duration.ofSeconds(1), () -> {}))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ReplicaJob("bad", Duration.ZERO, Duration.ofSeconds(1), Duration.ofSeconds(1), -1, () -> {}))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void backfillsStopAfterTheirConfiguredNumberOfAttempts() throws Exception {
+        var attempts = new AtomicInteger();
+        var done = new CountDownLatch(2);
+        var workers = new ReplicaWorkers(List.of(new ReplicaJob("backfill", Duration.ZERO,
+                Duration.ofMillis(10), Duration.ofSeconds(5), 2, () -> {
+                    done.countDown();
+                    if (attempts.incrementAndGet() == 1) throw new IllegalStateException("retry");
+                })));
+        try {
+            workers.start();
+            assertThat(done.await(15, TimeUnit.SECONDS)).isTrue();
+            org.awaitility.Awaitility.await().during(Duration.ofMillis(200))
+                    .untilAsserted(() -> assertThat(attempts).hasValue(2));
+        } finally {
+            workers.stop();
+        }
     }
 
     @Test

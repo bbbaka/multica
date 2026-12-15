@@ -112,6 +112,25 @@ class MemberRealtimeRelayTest {
     }
 
     @Test
+    void automaticInboxArchivalIsRestrictedToItsRecipientAndExactSystemPayload() throws Exception {
+        var relay = new MemberRealtimeRelay(redis, json, env);
+        String type = "inbox:batch-archived";
+        var payload = Map.<String, Object>of("recipient_id", MEMBER.toString(), "count", 2, "reason", "inbox_limit");
+        var record = relay.record(new WorkspaceEvent(type, WORKSPACE, "system", null, payload, MEMBER));
+        assertThat(record.getValue()).containsEntry("scope", "user").containsEntry("scope_id", MEMBER.toString())
+                .containsEntry("actor_id", "");
+        assertThat(json.readTree(record.getValue().get("payload_json")).path("actor_type").asText()).isEqualTo("system");
+        assertThat(relay.record(new WorkspaceEvent(type, WORKSPACE, "member", MEMBER, payload, MEMBER))).isNull();
+        assertThat(relay.record(new WorkspaceEvent(type, WORKSPACE, "system", null, payload, UUID.randomUUID()))).isNull();
+        for (var invalid : List.of(
+                Map.<String, Object>of("recipient_id", MEMBER, "count", -1, "reason", "inbox_limit"),
+                Map.<String, Object>of("recipient_id", MEMBER, "count", 3, "reason", "other"),
+                Map.<String, Object>of("recipient_id", MEMBER, "count", 3, "reason", "inbox_limit", "body", "private"))) {
+            assertThat(relay.record(new WorkspaceEvent(type, WORKSPACE, "system", null, invalid, MEMBER))).isNull();
+        }
+    }
+
+    @Test
     void otherEventsAndInvalidOrConflictingRecipientsNeverReachRedis() {
         var relay = new MemberRealtimeRelay(redis, json, env);
         UUID other = UUID.randomUUID();

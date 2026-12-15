@@ -38,6 +38,7 @@ final class ReplicaWorkers implements SmartLifecycle {
         Thread action = null;
         try {
             Thread.sleep(job.initialDelay());
+            int remainingRuns = job.runLimit();
             while (running && !Thread.currentThread().isInterrupted()) {
                 long start = System.nanoTime();
                 action = Thread.ofVirtual().name("worker-" + job.name()).start(() -> {
@@ -55,6 +56,7 @@ final class ReplicaWorkers implements SmartLifecycle {
                     // Even a task stuck inside a driver must finish before its next iteration starts.
                     action.join();
                 }
+                if (remainingRuns > 0 && --remainingRuns == 0) break;
                 long remaining = job.interval().toNanos() - (System.nanoTime() - start);
                 if (remaining > 0) TimeUnit.NANOSECONDS.sleep(remaining);
             }

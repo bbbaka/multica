@@ -1,5 +1,8 @@
 package ai.multica.server.reads;
 
+import static ai.multica.server.workers.InboxTrimmer.ACTIVE_LIMIT;
+
+import ai.multica.server.workers.InboxTrimmer;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonRawValue;
@@ -15,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
@@ -22,7 +26,6 @@ import org.springframework.stereotype.Service;
 
 @Service
 class InboxReads {
-    private static final int ACTIVE_LIMIT = 2000;
     static final SqlcQueries INBOX = SqlcQueries.load("inbox.sql");
     private static final SqlcQueries ARCHIVE = SqlcQueries.load("inbox_archive.sql");
     private static final String ACTIVE = INBOX.statement("ListInboxItems", "workspace_id", "recipient_type", "recipient_id");
@@ -34,10 +37,12 @@ class InboxReads {
     private static final String SNOOZED = INBOX.statement("ListSnoozedInbox");
     private final JdbcClient jdbc;
     private final ObjectMapper json;
+    private final ObjectProvider<InboxTrimmer> trimmer;
 
-    InboxReads(JdbcClient jdbc, ObjectMapper json) {
+    InboxReads(JdbcClient jdbc, ObjectMapper json, ObjectProvider<InboxTrimmer> trimmer) {
         this.jdbc = jdbc;
         this.json = json;
+        this.trimmer = trimmer;
     }
 
     record Item(UUID id, UUID workspaceId, String recipientType, UUID recipientId, String type, String severity,
@@ -62,7 +67,11 @@ class InboxReads {
         if (!archived) {
             query.param("row_limit", ACTIVE_LIMIT);
         }
-        return ResponseEntity.ok(query.query((rs, row) -> item(rs, prefix, true, false)).list());
+        var items = query.query((rs, row) -> item(rs, prefix, true, false)).list();
+        if (!archived && items.size() >= ACTIVE_LIMIT) {
+            trimmer.ifAvailable(worker -> worker.markFullInbox(ctx.workspaceId(), ctx.userId()));
+        }
+        return ResponseEntity.ok(items);
     }
 
     Item changed(ReadContext ctx, UUID id) {
