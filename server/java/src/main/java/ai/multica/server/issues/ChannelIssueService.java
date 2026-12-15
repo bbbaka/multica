@@ -1,13 +1,14 @@
 package ai.multica.server.issues;
 
 import ai.multica.server.UuidV7;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WakeupWrite;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.tasks.IssueTaskEnqueueRequest;
 import ai.multica.server.tasks.RunOrigin;
-import ai.multica.server.tasks.RuntimeOverlaySealer;
 import ai.multica.server.tasks.RuntimeOverlaySealer.SealedOverlay;
+import ai.multica.server.tasks.RuntimeOverlaySealer;
 import ai.multica.server.tasks.TaskQueueService;
 import ai.multica.server.tasks.TaskWakeupBroadcaster;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -116,6 +117,7 @@ public class ChannelIssueService {
                     .param("content", description).update();
         }
         var view = projection.projectIssueUnfiltered(workspace, issue);
+        BusinessEvent.ISSUE_CREATED.record(events, "manual", "");
         WorkspaceEvent.publish(events, new WorkspaceEvent("issue:created", workspace, "member", sender,
                 Map.of("issue", view), null));
         var task = tasks.enqueueIssueTask(new IssueTaskEnqueueRequest(workspace, id, agent, "none", RunOrigin.DERIVED,

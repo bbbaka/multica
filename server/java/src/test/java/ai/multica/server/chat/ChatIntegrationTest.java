@@ -3,6 +3,8 @@ package ai.multica.server.chat;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import ai.multica.server.auth.SessionTokens;
+import ai.multica.server.ops.BusinessMetricsProbe;
+import ai.multica.server.ops.IsolatedServer;
 import ai.multica.server.tasks.TaskRecord;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,6 +27,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -36,12 +39,13 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
         properties = {
             "DATABASE_URL=${MULTICA_TEST_DATABASE_URL}",
             "REDIS_URL=${MULTICA_TEST_REDIS_URL:}",
-            "MULTICA_CLOUD_URL=",
+            "METRICS_ADDR=127.0.0.1:0", "MULTICA_CLOUD_URL=",
             "JWT_SECRET=chat-integration-test-jwt-secret-key-0123456789",
             "ACCESS_ALLOWED_EMAILS="
         })
 @EnabledIfEnvironmentVariable(named = "MULTICA_TEST_DATABASE_URL", matches = ".+")
 class ChatIntegrationTest {
+    @Autowired @Qualifier("metricsListener") IsolatedServer metrics;
 
     @LocalServerPort private int port;
     @Autowired private JdbcTemplate jdbc;
@@ -269,8 +273,13 @@ class ChatIntegrationTest {
         assertThat(json.readTree(onboard2.body()).get("started").asBoolean()).isFalse();
     }
 
+    private long messagesSent() throws Exception {
+        return BusinessMetricsProbe.counter(metrics, "chat_message_sent", "platform=\"unknown\"");
+    }
+
     @Test
     void messageSubmissionIdempotencySteeringQueuePaginationDraftsAndWakeupsWorkEndToEnd() throws Exception {
+        long before = messagesSent();
         var createdResp = send("POST", "/api/chat/sessions/", ownerJwt, Map.of("agent_id", agentId.toString()));
         assertThat(createdResp.statusCode()).isEqualTo(201);
         UUID sessionId = UUID.fromString(json.readTree(createdResp.body()).get("id").asText());
@@ -313,6 +322,7 @@ class ChatIntegrationTest {
                 "content", "Different payload",
                 "submission_id", subId));
         assertThat(sendMismatch.statusCode()).isEqualTo(409);
+        assertThat(messagesSent()).isEqualTo(before + 1);
 
         // Transition task1 to 'running' with negotiated task-supplement-v1 capability so we can test steering AND queuing.
         jdbc.update(
@@ -329,6 +339,7 @@ class ChatIntegrationTest {
         assertThat(steerResp.statusCode()).isEqualTo(201);
         JsonNode steerNode = json.readTree(steerResp.body());
         assertThat(steerNode.get("steered").asBoolean()).isTrue();
+        assertThat(messagesSent()).isEqualTo(before + 2);
         assertThat(steerNode.get("task_id").asText()).isEqualTo(task1Id.toString());
 
         // Default steer=false while task1 is running creates queued follow-up tasks.

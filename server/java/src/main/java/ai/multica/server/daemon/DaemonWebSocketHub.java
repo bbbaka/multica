@@ -5,6 +5,7 @@ import ai.multica.server.daemon.DaemonClaimAndLifecycleService.BatchClaimRequest
 import ai.multica.server.daemon.DaemonModels.DaemonApiException;
 import ai.multica.server.daemon.DaemonModels.HeartbeatResponse;
 import ai.multica.server.daemon.DaemonModels.RuntimeLease;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.tasks.DaemonWakeupEvent;
@@ -39,6 +40,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.context.event.EventListener;
 import org.springframework.dao.DataAccessException;
@@ -77,6 +79,7 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
     private final DaemonClaimAndLifecycleService claimService;
     private final RuntimeRedisStores stores;
     private final ObjectMapper json;
+    private final ApplicationEventPublisher events;
     private final RealtimeMetrics metrics;
     private final ShardedRedisRealtimeRelay relay;
     private final LinkedHashSet<String> invalidations = new LinkedHashSet<>();
@@ -103,7 +106,9 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
             DaemonAccessService access,
             @Lazy DaemonClaimAndLifecycleService claimService,
             RuntimeRedisStores stores,
-            ObjectMapper json, RealtimeMetrics metrics, ShardedRedisRealtimeRelay relay) {
+            ObjectMapper json, RealtimeMetrics metrics, ShardedRedisRealtimeRelay relay,
+            ApplicationEventPublisher events) {
+        this.events = events;
         this.relay = relay;
         this.metrics = metrics;
         this.jdbc = jdbc;
@@ -212,12 +217,16 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
         try {
             root = json.readTree(message.getPayload());
         } catch (Exception e) {
+            BusinessEvent.DAEMON_WS_MESSAGE_RECEIVED.record(events, "invalid");
             return;
         }
         if (root == null || !root.isObject()) {
+            BusinessEvent.DAEMON_WS_MESSAGE_RECEIVED.record(events, "invalid");
             return;
         }
         String type = root.path("type").asText("");
+        BusinessEvent.DAEMON_WS_MESSAGE_RECEIVED.record(events,
+                type.startsWith("daemon:") ? type.substring("daemon:".length()) : type);
         JsonNode payload = root.path("payload");
         switch (type) {
             case "daemon:heartbeat" -> handleInboundHeartbeat(client, payload);

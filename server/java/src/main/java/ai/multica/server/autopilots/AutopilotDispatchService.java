@@ -19,6 +19,7 @@ import ai.multica.server.autopilots.AutopilotQuotaService.CreateRunParams;
 import ai.multica.server.autopilots.AutopilotQuotaService.QuotaExceededException;
 import ai.multica.server.autopilots.WebhookPayloadSupport.DedupeHeader;
 import ai.multica.server.autopilots.WebhookPayloadSupport.FilterDecision;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -262,6 +263,7 @@ public class AutopilotDispatchService {
             return AutopilotRunView.fromRow(admitted.run(), true, json);
         }
 
+        recordRunStarted(admitted.run());
         DispatchOutcome outcome = executeRunSideEffects(ap, null, "manual", admitted.run(), invoker.userId());
         return AutopilotRunView.fromRow(outcome.run(), true, json).withReasonCode(outcome.reasonCode());
     }
@@ -905,6 +907,7 @@ public class AutopilotDispatchService {
         try {
             AdmittedRun admitted = quotaService.createMeteredRun(
                     ap.workspaceId(), "webhook", "webhook:" + deliveryId, createParams);
+            if (!admitted.reused()) recordRunStarted(admitted.run());
             return admitted.run();
         } catch (DataAccessException e) {
             if (AutopilotQuotaService.isUniqueViolation(e)) {
@@ -953,6 +956,7 @@ public class AutopilotDispatchService {
                     "quota_exceeded", plannedAt);
         }
         if (admitted.reused()) return admitted.run();
+        recordRunStarted(admitted.run());
         return executeRunSideEffects(ap, triggerId, "schedule", admitted.run(), null).run();
     }
 
@@ -1125,6 +1129,7 @@ public class AutopilotDispatchService {
             } else {
                 AutopilotRunRow failed = quotaService.finalizeRunTerminal(
                         run.id(), "failed", null, "unknown execution_mode: " + ap.executionMode(), "internal_error", false);
+                recordRunTerminal(failed, "failed");
                 return new DispatchOutcome(failed, "internal_error");
             }
 
@@ -1142,8 +1147,9 @@ public class AutopilotDispatchService {
             return new DispatchOutcome(currentRun, "");
         } catch (Exception e) {
             LOG.error("autopilot run dispatch failed: autopilot_id={}, run_id={}", ap.id(), run.id(), e);
-            quotaService.finalizeRunTerminal(
+            var failed = quotaService.finalizeRunTerminal(
                     run.id(), "failed", null, e.getMessage() == null ? "dispatch failed" : e.getMessage(), "internal_error", false);
+            recordRunTerminal(failed, "failed");
             throw AutopilotApiException.of(500, "failed to trigger autopilot");
         }
     }
@@ -1252,6 +1258,7 @@ public class AutopilotDispatchService {
             return new CreatedIssueResult(issueId, issueNumber, issueMap, linkedRun);
         });
 
+        BusinessEvent.ISSUE_CREATED.record(events, "autopilot", "server");
         events.publishEvent(new WorkspaceEvent(
                 ap.workspaceId(),
                 "issue:created",
@@ -1305,7 +1312,19 @@ public class AutopilotDispatchService {
         return skipped;
     }
 
+    private void recordRunStarted(AutopilotRunRow run) {
+        // Go uses the trigger source for both fields while cadence is not stored on the run.
+        BusinessEvent.AUTOPILOT_RUN_STARTED.record(events, run.source(), run.source());
+    }
+
+    private void recordRunTerminal(AutopilotRunRow run, String status) {
+        if ("completed".equals(status) || "failed".equals(status)) {
+            BusinessEvent.AUTOPILOT_RUN_TERMINAL.record(events, run.source(), run.source(), status);
+        }
+    }
+
     private void publishRunDone(UUID workspaceId, AutopilotRunRow run, String status) {
+        recordRunTerminal(run, status);
         WorkspaceEvent.publish(events, new WorkspaceEvent(
                 workspaceId,
                 "autopilot:run_done",

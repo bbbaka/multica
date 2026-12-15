@@ -119,7 +119,8 @@ class WorkspaceValidatorsAndStoreUnitTest {
     @Test
     void invitationRateLimiterEnforcesThreeIndependentSlidingWindows() {
         AtomicLong nowMs = new AtomicLong(1_000_000L);
-        InvitationRateLimiter limiter = new InvitationRateLimiter(null, false, 2, 3, 2, nowMs::get);
+        var gates = new java.util.ArrayList<String>();
+        InvitationRateLimiter limiter = new InvitationRateLimiter(null, false, 2, 3, 2, nowMs::get, gates::add);
 
         UUID actor1 = UUID.randomUUID();
         UUID actor2 = UUID.randomUUID();
@@ -140,6 +141,10 @@ class WorkspaceValidatorsAndStoreUnitTest {
 
         InvitationRateLimiter.Decision blockedWs = limiter.checkAdmission(actor2, ws, "d@example.test");
         assertThat(blockedWs.allowed()).isFalse();
+        assertThat(gates).containsExactly("actor", "workspace");
+        gates.clear();
+        assertThat(limiter.checkAdmission(actor1, ws, "a@example.test").allowed()).isFalse();
+        assertThat(gates).containsExactly("actor", "workspace", "recipient");
 
         // Advance past 10m -> actor1 unblocked on a different workspace, but recipient a@example.test has 2 in 24h!
         nowMs.addAndGet(Duration.ofMinutes(11).toMillis());

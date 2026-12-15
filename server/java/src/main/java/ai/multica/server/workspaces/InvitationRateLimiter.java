@@ -1,5 +1,6 @@
 package ai.multica.server.workspaces;
 
+import ai.multica.server.ops.BusinessEvent;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -12,10 +13,12 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -71,18 +74,20 @@ class InvitationRateLimiter {
     private final int workspaceLimit;
     private final int recipientLimit;
     private final LongSupplier clockMillis;
+    private final Consumer<String> rateLimited;
     private final AtomicLong seq = new AtomicLong();
     private final Map<String, Deque<Long>> localWindows = new ConcurrentHashMap<>();
 
     @Autowired
-    InvitationRateLimiter(Environment env, StringRedisTemplate redis) {
+    InvitationRateLimiter(Environment env, StringRedisTemplate redis, ApplicationEventPublisher events) {
         this(
                 redis,
                 !env.getProperty("REDIS_URL", "").isBlank(),
                 parseLimit(env.getProperty("RATE_LIMIT_INVITATION_ACTOR_10M"), 10),
                 parseLimit(env.getProperty("RATE_LIMIT_INVITATION_WORKSPACE_24H"), 50),
                 parseLimit(env.getProperty("RATE_LIMIT_INVITATION_RECIPIENT_24H"), 6),
-                System::currentTimeMillis);
+                System::currentTimeMillis,
+                gate -> BusinessEvent.EMAIL_RATE_LIMITED.record(events, "workspace_invitation", gate));
     }
 
     InvitationRateLimiter(
@@ -91,7 +96,9 @@ class InvitationRateLimiter {
             int actorLimit,
             int workspaceLimit,
             int recipientLimit,
-            LongSupplier clockMillis) {
+            LongSupplier clockMillis,
+            Consumer<String> rateLimited) {
+        this.rateLimited = rateLimited;
         this.redis = redis;
         this.redisEnabled = redisEnabled && redis != null;
         this.actorLimit = actorLimit;
@@ -106,18 +113,21 @@ class InvitationRateLimiter {
             Decision d = evaluate(actorKey(actorUserId), TEN_MINUTES, actorLimit, false);
             if (!d.allowed()) {
                 retry = Math.max(retry, d.retryAfterSeconds());
+                rateLimited.accept("actor");
             }
         }
         if (workspaceLimit > 0) {
             Decision d = evaluate(workspaceKey(workspaceId), TWENTY_FOUR_HOURS, workspaceLimit, false);
             if (!d.allowed()) {
                 retry = Math.max(retry, d.retryAfterSeconds());
+                rateLimited.accept("workspace");
             }
         }
         if (recipientLimit > 0) {
             Decision d = evaluate(recipientKey(normalizedEmail), TWENTY_FOUR_HOURS, recipientLimit, false);
             if (!d.allowed()) {
                 retry = Math.max(retry, d.retryAfterSeconds());
+                rateLimited.accept("recipient");
             }
         }
         return retry > 0 ? new Decision(false, retry) : Decision.ALLOWED;

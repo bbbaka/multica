@@ -6,6 +6,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import ai.multica.server.auth.SessionTokens;
+import ai.multica.server.ops.BusinessMetricsProbe;
+import ai.multica.server.ops.IsolatedServer;
 import ai.multica.server.reads.WorkspaceEvent;
 import java.util.Map;
 import java.util.UUID;
@@ -14,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.MockMvcPrint;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -25,12 +28,13 @@ import org.springframework.test.web.servlet.MockMvc;
 
 @SpringBootTest(properties = {
         "DATABASE_URL=${MULTICA_TEST_DATABASE_URL}", "MULTICA_JAVA_DOMAIN_LISTENERS=true",
-        "MULTICA_JAVA_WORKERS=false", "REDIS_URL=", "MULTICA_CLOUD_URL=", "JWT_SECRET=autopilot-test"
+        "MULTICA_JAVA_WORKERS=false", "REDIS_URL=", "METRICS_ADDR=127.0.0.1:0", "MULTICA_CLOUD_URL=", "JWT_SECRET=autopilot-test"
 })
 @EnabledIfEnvironmentVariable(named = "MULTICA_TEST_DATABASE_URL", matches = ".+")
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @RecordApplicationEvents
 class WorkspaceAutopilotIntegrationTest {
+    @Autowired @Qualifier("metricsListener") IsolatedServer metrics;
     @Autowired JdbcTemplate jdbc;
     @Autowired WorkspaceTeardownService teardown;
     @Autowired MockMvc mvc;
@@ -76,6 +80,11 @@ class WorkspaceAutopilotIntegrationTest {
         jdbc.update("DELETE FROM \"user\" WHERE id=?", user);
     }
 
+    private long failedRuns() throws Exception {
+        return BusinessMetricsProbe.counter(metrics, "autopilot_run_terminal",
+                "terminal_status=\"failed\"", "cadence=\"manual\"", "trigger_kind=\"manual\"");
+    }
+
     private void assertDoneEvent(String status) {
         var terminal = events.stream(WorkspaceEvent.class)
                 .filter(event -> workspace.equals(event.workspaceId()) && event.type().startsWith("autopilot:run_"))
@@ -116,8 +125,10 @@ class WorkspaceAutopilotIntegrationTest {
                 .isEqualTo("issue_created");
         jdbc.update("UPDATE agent_task_queue SET status='failed', error='retry failed' WHERE id=?", retry);
         var failed = new WorkspaceEvent(workspace, "task:failed", "system", null, Map.of("task_id", retry.toString()));
+        long before = failedRuns();
         publisher.publishEvent(failed);
         publisher.publishEvent(failed);
+        assertThat(failedRuns()).isEqualTo(before + 1);
         assertThat(jdbc.queryForMap("SELECT status, failure_reason FROM autopilot_run WHERE id=?", run))
                 .containsEntry("status", "failed").containsEntry("failure_reason", "retry failed");
         assertDoneEvent("failed");

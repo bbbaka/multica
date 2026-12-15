@@ -15,6 +15,7 @@ import ai.multica.server.autopilots.AutopilotModels.AutopilotTriggerRow;
 import ai.multica.server.autopilots.AutopilotModels.AutopilotTriggerView;
 import ai.multica.server.autopilots.AutopilotModels.AutopilotView;
 import ai.multica.server.autopilots.AutopilotModels.WebhookEventFilter;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -322,6 +323,7 @@ public class AutopilotService {
                 .query((rs, i) -> AutopilotSubscriberRow.fromResultSet(rs))
                 .list();
         AutopilotView view = AutopilotView.fromRow(created, savedSubs, null, null, null, null, null);
+        BusinessEvent.AUTOPILOT_CREATED.record(events, "manual");
         events.publishEvent(new WorkspaceEvent(
                 ctx.workspaceId(), "autopilot:created", "member", actor.userId(), Map.of("autopilot", view)));
         return view;

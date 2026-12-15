@@ -47,7 +47,7 @@ class DaemonRelayTest {
             mock(ClientRealtimeHub.class), metrics, json, mock(ApplicationEventPublisher.class), env);
     private final DaemonWebSocketHub hub = new DaemonWebSocketHub(mock(JdbcClient.class),
             mock(DaemonAccessService.class), mock(DaemonClaimAndLifecycleService.class),
-            mock(RuntimeRedisStores.class), json, metrics, relay);
+            mock(RuntimeRedisStores.class), json, metrics, relay, mock(ApplicationEventPublisher.class));
 
     private LinkedBlockingQueue<JsonNode> connect() throws Exception {
         var sent = new LinkedBlockingQueue<JsonNode>();

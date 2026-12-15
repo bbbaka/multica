@@ -3,6 +3,7 @@ package ai.multica.server.ops;
 import ai.multica.server.DatabaseReads;
 import ai.multica.server.account.AccountEvent;
 import ai.multica.server.channels.media.ChannelMediaReconciler;
+import ai.multica.server.cloud.CloudClient;
 import ai.multica.server.ws.RealtimeMetrics;
 import com.sun.net.httpserver.HttpExchange;
 import com.zaxxer.hikari.HikariDataSource;
@@ -149,7 +150,11 @@ class MetricsListener {
     }
 
     @Bean
-    IsolatedServer metricsListener() {
+    IsolatedServer metricsListener(CloudClient client) {
+        if (address != null) {
+            client.setRecorder((op, status, seconds) ->
+                    record(BusinessEvent.CLOUDRUNTIME_REQUEST.sample(seconds, op, status)));
+        }
         return new IsolatedServer("metrics", address, this::scrape, 5);
     }
 

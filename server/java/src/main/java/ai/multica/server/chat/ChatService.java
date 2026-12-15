@@ -1,7 +1,7 @@
 package ai.multica.server.chat;
 
-import ai.multica.server.DatabaseReads;
 import ai.multica.server.DatabaseReads.Business;
+import ai.multica.server.DatabaseReads;
 import ai.multica.server.UuidV7;
 import ai.multica.server.channels.SlackChatHistory;
 import ai.multica.server.chat.ChatAccessSupport.GatedSession;
@@ -24,6 +24,7 @@ import ai.multica.server.chat.ChatModels.QueuedChatTaskItemView;
 import ai.multica.server.chat.ChatModels.QuickActionPillView;
 import ai.multica.server.chat.ChatModels.SessionPendingTaskView;
 import ai.multica.server.chat.ChatModels.SessionRow;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -1259,6 +1260,7 @@ public class ChatService {
             return outcome.response();
         }
 
+        BusinessEvent.CHAT_MESSAGE_SENT.record(events, request.getHeader("X-Client-Platform"));
         if (outcome.steered()) {
             wakeupBroadcaster.notifyTaskSupplementAvailable(outcome.runtimeId(), outcome.taskId());
         }

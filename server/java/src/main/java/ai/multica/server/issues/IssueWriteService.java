@@ -4,8 +4,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import ai.multica.server.GoJson;
 import ai.multica.server.RequestJson;
-import ai.multica.server.collab.CollabResponseBody;
 import ai.multica.server.UuidV7;
+import ai.multica.server.collab.CollabResponseBody;
 import ai.multica.server.config.PublicFeatureFlags;
 import ai.multica.server.issues.AttachmentProjection.AttachmentView;
 import ai.multica.server.issues.IssueActorSupport.Actor;
@@ -21,6 +21,7 @@ import ai.multica.server.issues.IssueJsonSupport.ParsedObject;
 import ai.multica.server.issues.IssueJsonSupport.TextEdit;
 import ai.multica.server.issues.IssueWakeupSupport.CancelledWakeupTask;
 import ai.multica.server.issues.IssueWorkflowSupport.ResolvedHandoff;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WakeupWrite;
@@ -77,6 +78,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
@@ -128,6 +130,7 @@ class IssueWriteService {
     private final TransactionTemplate transactions;
     private final ObjectMapper json;
     private final Environment env;
+    private final ApplicationEventPublisher events;
     private final IssueActorSupport actors;
     private final IssueDomainProjection projection;
     private final AttachmentProjection attachmentProjection;
@@ -146,6 +149,7 @@ class IssueWriteService {
             TransactionTemplate transactions,
             ObjectMapper json,
             Environment env,
+            ApplicationEventPublisher events,
             IssueActorSupport actors,
             IssueDomainProjection projection,
             AttachmentProjection attachmentProjection,
@@ -159,6 +163,7 @@ class IssueWriteService {
         this.transactions = transactions;
         this.json = json;
         this.env = env;
+        this.events = events;
         this.actors = actors;
         this.projection = projection;
         this.attachmentProjection = attachmentProjection;
@@ -488,6 +493,7 @@ class IssueWriteService {
             wakeups.processChildEventsPostCommit(ctx.workspaceId(), created.parentIssueId());
         }
 
+        BusinessEvent.ISSUE_CREATED.record(events, "manual", request.getHeader("X-Client-Platform"));
         actors.publishDomainEvent(new WorkspaceEvent(
                 "issue:created",
                 ctx.workspaceId(),

@@ -9,6 +9,7 @@ import ai.multica.server.issues.IssueActorSupport.Actor;
 import ai.multica.server.issues.IssueDomainProjection.CommentRow;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
 import ai.multica.server.issues.IssueDomainProjection.IssueView;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WakeupWrite;
@@ -913,6 +914,7 @@ class SourceContextService {
         List<AttachmentView> files = attachmentProjection.byIssue(ctx.workspaceId(), created.id(), request);
         IssueView view = projection.projectIssue(ctx, created, true, files, null);
 
+        BusinessEvent.ISSUE_CREATED.record(events, "manual", "");
         actors.publishDomainEvent(new WorkspaceEvent(
                 "issue:created",
                 ctx.workspaceId(),

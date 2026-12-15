@@ -57,9 +57,13 @@ public enum BusinessEvent {
     }
 
     public void observe(ApplicationEventPublisher publisher, double seconds, String... values) {
+        publisher.publishEvent(sample(seconds, values));
+    }
+
+    Sample sample(double seconds, String... values) {
         if (values.length != labels.length) throw new IllegalArgumentException("Wrong label count for " + name());
         var normalized = new String[labels.length];
         for (int i = 0; i < labels.length; i++) normalized[i] = labels[i].normalize(values[i]);
-        publisher.publishEvent(new Sample(this, seconds, normalized));
+        return new Sample(this, seconds, normalized);
     }
 }

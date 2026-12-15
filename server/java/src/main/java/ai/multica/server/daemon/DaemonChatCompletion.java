@@ -1,6 +1,7 @@
 package ai.multica.server.daemon;
 
 import ai.multica.server.UuidV7;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.redact.Redact;
@@ -79,6 +80,11 @@ final class DaemonChatCompletion {
     }
 
     private Reply writeReply(TaskRecord task, UUID workspace, String body) {
+        if (body.toLowerCase(java.util.Locale.ROOT).contains("file://")) {
+            BusinessEvent.CHAT_OUTPUT_LOCAL_PATH.record(events, "file_url");
+        } else if (task.workDir() != null && !task.workDir().isEmpty() && body.contains(task.workDir())) {
+            BusinessEvent.CHAT_OUTPUT_LOCAL_PATH.record(events, "workdir_path");
+        }
         boolean attachments = jdbc.sql(ATTACHMENT.statement("CountUnboundChatAttachmentsForTask"))
                 .param("workspace_id", workspace).param("task_id", task.id()).query(Long.class).single() > 0;
         UUID input = task.chatInputTaskId() == null ? task.id() : task.chatInputTaskId();
