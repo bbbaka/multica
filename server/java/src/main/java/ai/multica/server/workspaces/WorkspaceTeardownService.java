@@ -1,6 +1,5 @@
 package ai.multica.server.workspaces;
 
-import ai.multica.server.UuidV7;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.storage.ObjectStorage;
@@ -12,7 +11,6 @@ import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -167,15 +165,13 @@ class WorkspaceTeardownService {
             SEAT_SQL.statement("PrepareSeatCapacityMemberReleasesForWorkspaceDeletion");
 
     private static final String RECORD_OBJECT_PURGE = PURGE_SQL.statement("RecordWorkspaceObjectPurge");
-    private static final String CLAIM_OBJECT_PURGE = PURGE_SQL.statement("ClaimWorkspaceObjectPurge");
-    private static final String ADVANCE_OBJECT_PURGE = PURGE_SQL.statement("AdvanceWorkspaceObjectPurge");
-    private static final String RELEASE_OBJECT_PURGE = PURGE_SQL.statement("ReleaseWorkspaceObjectPurge");
 
     private final JdbcClient jdbc;
     private final TransactionTemplate newTx;
     private final WorkspaceEntitlementService entitlements;
     private final CredentialCacheInvalidator cacheInvalidator;
     private final ObjectStorage objectStorage;
+    private final WorkspaceObjectPurger purger;
     private final CollabRevalidator collab;
     private final ApplicationEventPublisher events;
 
@@ -184,7 +180,8 @@ class WorkspaceTeardownService {
             PlatformTransactionManager txManager,
             WorkspaceEntitlementService entitlements,
             CredentialCacheInvalidator cacheInvalidator,
-            ObjectProvider<ObjectStorage> objectStorage,
+            ObjectStorage objectStorage,
+            WorkspaceObjectPurger purger,
             CollabRevalidator collab,
             ApplicationEventPublisher events) {
         this.jdbc = jdbc;
@@ -193,7 +190,8 @@ class WorkspaceTeardownService {
         this.newTx = independent;
         this.entitlements = entitlements;
         this.cacheInvalidator = cacheInvalidator;
-        this.objectStorage = objectStorage.getIfAvailable();
+        this.objectStorage = objectStorage;
+        this.purger = purger;
         this.collab = collab;
         this.events = events;
     }
@@ -321,7 +319,7 @@ class WorkspaceTeardownService {
                 cacheInvalidator.invalidatePatHashes(outcome.patHashes());
                 deleteObjectsBestEffort(outcome.s3Urls());
             }
-            purgeWorkspaceObjectsNowBestEffort(workspaceId);
+            purger.purgeNow(workspaceId);
             collab.closeWorkspace(workspaceId);
             WorkspaceEvent.publish(
                     events,
@@ -485,7 +483,7 @@ class WorkspaceTeardownService {
     }
 
     private void deleteObjectsBestEffort(List<String> urls) {
-        if (objectStorage == null || urls == null || urls.isEmpty()) {
+        if (urls == null || urls.isEmpty()) {
             return;
         }
         List<String> keys = new ArrayList<>();
@@ -502,48 +500,6 @@ class WorkspaceTeardownService {
             objectStorage.deleteObjects(keys);
         } catch (Exception e) {
             LOG.warn("Best-effort S3 source-context cleanup failed: {}", e.getMessage());
-        }
-    }
-
-    private void purgeWorkspaceObjectsNowBestEffort(UUID workspaceId) {
-        if (objectStorage == null) {
-            return;
-        }
-        UUID leaseToken = UuidV7.next();
-        boolean claimed = false;
-        try {
-            claimed = Boolean.TRUE.equals(newTx.execute(tx -> jdbc.sql(CLAIM_OBJECT_PURGE)
-                    .param("lease_token", leaseToken)
-                    .param("lease", "5 minutes")
-                    .param("workspace_id", workspaceId)
-                    .query((rs, row) -> true)
-                    .optional()
-                    .orElse(false)));
-        } catch (Exception e) {
-            LOG.debug("Could not claim immediate workspace object purge for {}", workspaceId);
-            return;
-        }
-        if (!claimed) {
-            return;
-        }
-        try {
-            objectStorage.deletePrefix(ObjectStorage.workspacePrefix(workspaceId));
-            newTx.executeWithoutResult(tx -> jdbc.sql(ADVANCE_OBJECT_PURGE)
-                    .param("redelete_delay", "1 hour")
-                    .param("workspace_id", workspaceId)
-                    .param("lease_token", leaseToken)
-                    .update());
-        } catch (Exception e) {
-            try {
-                newTx.executeWithoutResult(tx -> jdbc.sql(RELEASE_OBJECT_PURGE)
-                        .param("backoff", "1 minute")
-                        .param("last_error", e.getMessage() == null ? "purge error" : e.getMessage())
-                        .param("workspace_id", workspaceId)
-                        .param("lease_token", leaseToken)
-                        .update());
-            } catch (Exception ignored) {
-                LOG.debug("Failed to release workspace object purge lease for {}", workspaceId);
-            }
         }
     }
 

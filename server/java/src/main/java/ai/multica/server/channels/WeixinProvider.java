@@ -2,6 +2,8 @@ package ai.multica.server.channels;
 
 import ai.multica.server.channels.ChannelTextSender.DeliveryException;
 import ai.multica.server.channels.ChannelTextSender.Kind;
+import ai.multica.server.reads.SqlcQueries;
+import ai.multica.server.workers.ReplicaJob;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.net.URI;
@@ -20,6 +22,8 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
+import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
@@ -36,6 +40,15 @@ final class WeixinProvider implements ChannelProvider {
     }
 
     @Override public String platform() { return "weixin"; }
+
+    @Bean
+    ReplicaJob weixinStateCleanup(Environment environment) {
+        boolean configured = ChannelCryptoSupport.SecretBox.fromEnv(environment, "MULTICA_WEIXIN_SECRET_KEY") != null;
+        String purge = SqlcQueries.load("weixin.sql").statement("PurgeWeixinState");
+        return new ReplicaJob("weixin-state", Duration.ZERO, Duration.ofMinutes(15), Duration.ofMinutes(1), () -> {
+            if (configured) jdbc.sql(purge).update();
+        });
+    }
 
     private JsonNode request(Installation row, String method, Map<String, Object> payload)
             throws DeliveryException, InterruptedException {
