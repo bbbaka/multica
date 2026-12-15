@@ -36,10 +36,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/**
- * Computes and dispatches agent/squad triggers and steering supplements for issue comments, and
- * serves {@code POST /api/issues/{id}/comments/trigger-preview} and {@code POST /api/issues/preview-trigger}.
- */
+/** Resolves comment triggers for previews, writes and completion replay. */
 @Service
 class CommentTriggerService {
     private static final SqlcQueries SUPPLEMENT_SQL = SqlcQueries.load("supplement.sql");
@@ -90,20 +87,13 @@ class CommentTriggerService {
             List<TriggerPreviewAgent> agents,
             @JsonInclude(JsonInclude.Include.NON_EMPTY) List<CommentTriggerOutcome> blocked) {}
 
-    record IssueTriggerPreviewResponse(
-            boolean willTrigger,
-            @JsonInclude(JsonInclude.Include.NON_NULL) TriggerPreviewAgent agent,
-            @JsonInclude(JsonInclude.Include.NON_EMPTY) String blockedReasonCode,
-            @JsonInclude(JsonInclude.Include.NON_EMPTY) String blockedError) {}
-
     record CandidateAgent(
             UUID id,
             String name,
             String avatarUrl,
             UUID runtimeId,
             UUID ownerId,
-            boolean archived,
-            boolean onAssignEnabled) {}
+            boolean archived) {}
 
     private record TriggerActor(String type, UUID id, UUID sourceTaskId, InvokeOriginator originator) {
         static TriggerActor from(Actor actor, InvokeOriginator originator) {
@@ -183,74 +173,6 @@ class CommentTriggerService {
                 .map(t -> new CommentTriggerOutcome(t.targetType(), t.targetId(), "blocked", t.blockedReasonCode()))
                 .toList();
         return new CommentTriggerPreviewResponse(agents, blocked);
-    }
-
-    IssueTriggerPreviewResponse previewIssueTrigger(
-            HttpServletRequest request,
-            ReadContext ctx,
-            String status,
-            String assigneeType,
-            String assigneeIdRaw,
-            String projectIdRaw) {
-        if (assigneeType == null || assigneeType.isBlank() || assigneeIdRaw == null || assigneeIdRaw.isBlank()) {
-            return new IssueTriggerPreviewResponse(false, null, "", "");
-        }
-        if ("member".equals(assigneeType)) {
-            return new IssueTriggerPreviewResponse(false, null, "", "");
-        }
-        UUID assigneeId = IssueJsonSupport.parseUuidOrBadRequest(assigneeIdRaw, "assignee_id");
-        if (projectIdRaw != null && !projectIdRaw.isBlank()) {
-            UUID pid = IssueJsonSupport.parseUuidOrBadRequest(projectIdRaw, "project_id");
-            if (!IssueDomainProjection.isProjectVisible(ctx, pid)) {
-                return new IssueTriggerPreviewResponse(
-                        false, null, "project_access_blocked", "project not found");
-            }
-        }
-        String st = (status == null || status.isBlank()) ? "todo" : status.strip();
-        if ("backlog".equals(st) || "done".equals(st) || "cancelled".equals(st)) {
-            return new IssueTriggerPreviewResponse(false, null, "", "");
-        }
-
-        UUID targetAgentId = assigneeId;
-        if ("squad".equals(assigneeType)) {
-            targetAgentId = jdbc.sql("""
-                    SELECT leader_id FROM squad
-                    WHERE id = ? AND workspace_id = ? AND archived_at IS NULL
-                    """)
-                    .params(assigneeId, ctx.workspaceId())
-                    .query(UUID.class)
-                    .optional()
-                    .orElse(null);
-            if (targetAgentId == null) {
-                return new IssueTriggerPreviewResponse(
-                        false, null, "target_unavailable", "squad not found or archived");
-            }
-        } else if (!"agent".equals(assigneeType)) {
-            throw IssueApiException.badRequest("assignee_type must be member, agent, or squad");
-        }
-
-        CandidateAgent agent = loadCandidateAgent(ctx.workspaceId(), targetAgentId);
-        if (agent == null || agent.archived()) {
-            return new IssueTriggerPreviewResponse(false, null, "target_unavailable", "agent is unavailable");
-        }
-        if (!actors.canInvokeAgent(request, ctx, agent.id())) {
-            return new IssueTriggerPreviewResponse(
-                    false, null, "invocation_not_allowed", "you do not have permission to invoke this agent");
-        }
-        if (agent.runtimeId() == null) {
-            return new IssueTriggerPreviewResponse(
-                    false, null, "runtime_unusable", "agent has no runtime bound");
-        }
-        if (!agent.onAssignEnabled()) {
-            return new IssueTriggerPreviewResponse(false, null, "", "");
-        }
-        TriggerPreviewAgent previewAgent = new TriggerPreviewAgent(
-                agent.id().toString(),
-                agent.name(),
-                avatars.resolve(agent.avatarUrl()),
-                "issue_assignee",
-                reasonForSource("issue_assignee"));
-        return new IssueTriggerPreviewResponse(true, previewAgent, "", "");
     }
 
     List<CommentTriggerOutcome> dispatchForComment(
@@ -731,8 +653,7 @@ class CommentTriggerService {
         try {
             return jdbc.sql("""
                     SELECT a.id, a.name, a.avatar_url, a.runtime_id,
-                           a.owner_id, (a.archived_at IS NOT NULL) AS archived,
-                           COALESCE((a.runtime_config->'triggers'->>'on_assign')::boolean, TRUE) AS on_assign
+                           a.owner_id, (a.archived_at IS NOT NULL) AS archived
                     FROM agent a
                     WHERE a.id = ? AND a.workspace_id = ? AND a.kind = 'user'
                     """)
@@ -743,8 +664,7 @@ class CommentTriggerService {
                             rs.getString("avatar_url"),
                             rs.getObject("runtime_id", UUID.class),
                             rs.getObject("owner_id", UUID.class),
-                            rs.getBoolean("archived"),
-                            rs.getBoolean("on_assign")))
+                            rs.getBoolean("archived")))
                     .optional()
                     .orElse(null);
         } catch (DataAccessException e) {

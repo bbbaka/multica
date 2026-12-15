@@ -28,6 +28,7 @@ class IssueWriteController {
     private final IssueWriteService issueWrites;
     private final CommentWriteService commentWrites;
     private final CommentTriggerService commentTriggers;
+    private final IssueRunService issueRuns;
     private final IssueDomainProjection projection;
     private final IssueWorkflowSupport workflows;
 
@@ -36,18 +37,17 @@ class IssueWriteController {
             IssueWriteService issueWrites,
             CommentWriteService commentWrites,
             CommentTriggerService commentTriggers,
+            IssueRunService issueRuns,
             IssueDomainProjection projection,
             IssueWorkflowSupport workflows) {
         this.access = access;
         this.issueWrites = issueWrites;
         this.commentWrites = commentWrites;
         this.commentTriggers = commentTriggers;
+        this.issueRuns = issueRuns;
         this.projection = projection;
         this.workflows = workflows;
     }
-
-    private record PreviewIssueTriggerInput(
-            String status, String assigneeType, String assigneeId, String projectId) {}
 
     private record PreviewCommentTriggerInput(
             String content, String parentId, String editingCommentId) {}
@@ -136,10 +136,9 @@ class IssueWriteController {
             HttpServletRequest request,
             @RequestAttribute(name = SessionTokens.USER_ID, required = false) UUID userId) {
         return invoke(request, userId, "issues-write", "", ctx -> {
-            PreviewIssueTriggerInput in = IssueJsonSupport.readBody(
-                    request, 16_384, PreviewIssueTriggerInput.class);
-            return ResponseEntity.ok(commentTriggers.previewIssueTrigger(
-                    request, ctx, in.status(), in.assigneeType(), in.assigneeId(), in.projectId()));
+            var input = IssueJsonSupport.readBody(request, 1 << 20, IssueRunService.PreviewInput.class);
+            if (input == null) throw IssueApiException.badRequest("invalid request body");
+            return ResponseEntity.ok(issueRuns.preview(request, ctx, input));
         });
     }
 

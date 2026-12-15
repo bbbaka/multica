@@ -95,7 +95,12 @@ class IssuesWriteIntegrationTest extends IssuesTestFixtureSupport {
         assertThat(created.path("properties").path(prop.toString()).asInt()).isEqualTo(5);
         assertThat(created.path("blocked_by")).hasSize(1);
         assertThat(created.path("run_outcome").path("status").asText()).isEqualTo("queued");
-        assertThat(created.path("run_outcome").path("task_id").asText()).isNotBlank();
+        assertThat(created.path("run_outcome").path("target_type").asText()).isEqualTo("agent");
+        assertThat(created.path("run_outcome").path("target_id").asText()).isEqualTo(agent.toString());
+        assertThat(created.path("run_outcome").path("reason_code").asText()).isEqualTo("queued");
+        assertThat(jdbc.queryForObject("""
+                SELECT id FROM agent_task_queue WHERE issue_id=? AND agent_id=? AND status='queued'
+                """, UUID.class, UUID.fromString(created.path("id").asText()), agent)).isNotNull();
 
         // 5. Active duplicate guard (!allow_duplicate -> 409 active_duplicate_issue; allow_duplicate -> 201)
         JsonNode dupConflict = exchangeJson(
@@ -317,9 +322,13 @@ class IssuesWriteIntegrationTest extends IssuesTestFixtureSupport {
                 post("/api/issues/preview-trigger"),
                 ownerToken,
                 ws,
-                Map.of("assignee_type", "agent", "assignee_id", agent.toString(), "status", "todo"),
+                Map.of("is_create", true, "assignee_type", "agent", "assignee_id", agent.toString(), "status", "todo"),
                 200);
-        assertThat(preview.path("will_trigger").asBoolean()).isTrue();
+        assertThat(preview.path("total_count").asInt()).isEqualTo(1);
+        assertThat(preview.path("triggers")).hasSize(1);
+        assertThat(preview.path("triggers").get(0).path("agent_id").asText()).isEqualTo(agent.toString());
+        assertThat(preview.path("triggers").get(0).path("issue_id").textValue()).isEmpty();
+        assertThat(preview.path("triggers").get(0).path("source").asText()).isEqualTo("assign");
 
         JsonNode handoff = exchangeJson(
                 get("/api/issues/" + parentId + "/workflow-handoff").param("status", "in_review"),

@@ -27,16 +27,7 @@ import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WakeupWrite;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.storage.ObjectStorage;
-import ai.multica.server.tasks.AttributionFailClosedException;
-import ai.multica.server.tasks.DuplicatePendingTaskException;
-import ai.multica.server.tasks.IssueHasBlockersException;
-import ai.multica.server.tasks.IssueInTriageException;
-import ai.multica.server.tasks.IssueTaskEnqueueRequest;
-import ai.multica.server.tasks.ProjectAccessDeniedException;
-import ai.multica.server.tasks.RunOrigin;
-import ai.multica.server.tasks.TaskQueueException;
 import ai.multica.server.tasks.TaskQueueService;
-import ai.multica.server.tasks.TaskRecord;
 import ai.multica.server.tasks.TaskWakeupBroadcaster;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
@@ -132,6 +123,7 @@ class IssueWriteService {
     private final Environment env;
     private final ApplicationEventPublisher events;
     private final IssueActorSupport actors;
+    private final IssueRunService issueRuns;
     private final IssueDomainProjection projection;
     private final AttachmentProjection attachmentProjection;
     private final IssueWorkflowSupport workflows;
@@ -151,6 +143,7 @@ class IssueWriteService {
             Environment env,
             ApplicationEventPublisher events,
             IssueActorSupport actors,
+            IssueRunService issueRuns,
             IssueDomainProjection projection,
             AttachmentProjection attachmentProjection,
             IssueWorkflowSupport workflows,
@@ -165,6 +158,7 @@ class IssueWriteService {
         this.env = env;
         this.events = events;
         this.actors = actors;
+        this.issueRuns = issueRuns;
         this.projection = projection;
         this.attachmentProjection = attachmentProjection;
         this.workflows = workflows;
@@ -505,12 +499,12 @@ class IssueWriteService {
         String handoffNote = body.handoffNote() != null
                 ? body.handoffNote()
                 : (handoff != null ? handoff.brief() : null);
-        IssueRunOutcome runOutcome = maybeDispatchAssigneeRun(
+        IssueRunOutcome runOutcome = issueRuns.dispatch(
                 request,
                 ctx,
                 actor,
                 created,
-                true,
+                null,
                 true,
                 handoff != null,
                 Boolean.TRUE.equals(body.suppressRun()),
@@ -1073,13 +1067,13 @@ class IssueWriteService {
         String handoffNote = body.handoffNote() != null
                 ? body.handoffNote()
                 : (handoff != null ? handoff.brief() : null);
-        IssueRunOutcome runOutcome = maybeDispatchAssigneeRun(
+        IssueRunOutcome runOutcome = issueRuns.dispatch(
                 request,
                 ctx,
                 actor,
                 updated,
+                prev.status(),
                 assigneeChanged || handoff != null,
-                statusChanged,
                 handoff != null,
                 Boolean.TRUE.equals(body.suppressRun()),
                 handoffNote);
@@ -2424,100 +2418,6 @@ class IssueWriteService {
         }
         UUID uid = ReadContext.parseId(ref.substring("member:".length()));
         return uid != null && actors.isActiveNonGuestMember(workspaceId, uid);
-    }
-
-    private IssueRunOutcome maybeDispatchAssigneeRun(
-            HttpServletRequest request,
-            ReadContext ctx,
-            Actor actor,
-            IssueRow issue,
-            boolean assigneeChanged,
-            boolean statusChanged,
-            boolean enteredHandoffStep,
-            boolean suppressRun,
-            String handoffNote) {
-        if (!assigneeChanged && !statusChanged && !enteredHandoffStep) {
-            return null;
-        }
-        if (issue.assigneeType() == null
-                || issue.assigneeId() == null
-                || "member".equals(issue.assigneeType())) {
-            return null;
-        }
-        String effectiveBuiltIn = workflows.effectiveBuiltInStatus(ctx.workspaceId(), issue.status());
-        if ("backlog".equals(effectiveBuiltIn)
-                || "done".equals(effectiveBuiltIn)
-                || "cancelled".equals(effectiveBuiltIn)) {
-            return null;
-        }
-        // Status change alone only wakes an already-assigned agent when moving out of backlog/triage/closed or on handoff.
-        if (!assigneeChanged && !enteredHandoffStep) {
-            return null;
-        }
-        if (suppressRun) {
-            return new IssueRunOutcome("skipped", null, "suppressed");
-        }
-
-        UUID targetAgentId = workflows.resolveAssigneeAgentId(
-                ctx.workspaceId(), issue.assigneeType(), issue.assigneeId());
-        if (targetAgentId == null) {
-            return new IssueRunOutcome("blocked", null, "target_unavailable");
-        }
-        Boolean onAssign = jdbc.sql("""
-                SELECT COALESCE((runtime_config->'triggers'->>'on_assign')::boolean, TRUE)
-                FROM agent WHERE id = ? AND workspace_id = ?
-                """)
-                .params(targetAgentId, ctx.workspaceId())
-                .query(Boolean.class)
-                .optional()
-                .orElse(false);
-        if (!Boolean.TRUE.equals(onAssign)) {
-            return new IssueRunOutcome("skipped", null, "trigger_disabled");
-        }
-        if (!actors.canInvokeAgent(request, ctx, targetAgentId)) {
-            return new IssueRunOutcome("blocked", null, "invocation_not_allowed");
-        }
-
-        boolean isLeader = "squad".equals(issue.assigneeType());
-        UUID squadId = isLeader ? issue.assigneeId() : null;
-        UUID actorUserId = "member".equals(actor.type()) ? actor.userId() : null;
-
-        try {
-            TaskRecord created = taskQueue.enqueueIssueTask(new IssueTaskEnqueueRequest(
-                    ctx.workspaceId(),
-                    issue.id(),
-                    targetAgentId,
-                    issue.priority(),
-                    RunOrigin.DERIVED,
-                    actorUserId,
-                    null,
-                    List.of(),
-                    false,
-                    isLeader,
-                    squadId,
-                    handoffNote,
-                    issue.status(),
-                    enteredHandoffStep ? issue.revision() : null,
-                    false,
-                    false,
-                    null,
-                    null,
-                    false));
-            actors.maybeAutoArchiveActorInboxOnAgentTrigger(ctx.workspaceId(), issue.id(), actor);
-            return new IssueRunOutcome("queued", created.id().toString(), null);
-        } catch (DuplicatePendingTaskException e) {
-            return new IssueRunOutcome("skipped", null, "already_active");
-        } catch (IssueInTriageException e) {
-            return new IssueRunOutcome("blocked", null, "issue_in_triage");
-        } catch (IssueHasBlockersException e) {
-            return new IssueRunOutcome("blocked", null, "issue_blocked");
-        } catch (AttributionFailClosedException e) {
-            return new IssueRunOutcome("blocked", null, "attribution_blocked");
-        } catch (ProjectAccessDeniedException e) {
-            return new IssueRunOutcome("blocked", null, "project_access_blocked");
-        } catch (TaskQueueException e) {
-            return new IssueRunOutcome("blocked", null, "target_unavailable");
-        }
     }
 
     private void stopPreviousAssigneeRuns(UUID workspaceId, IssueRow prev, Actor actor) {

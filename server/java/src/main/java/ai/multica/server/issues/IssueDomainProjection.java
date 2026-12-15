@@ -149,10 +149,7 @@ class IssueDomainProjection {
             String createdAt,
             String updatedAt) {}
 
-    record IssueRunOutcome(
-            String status,
-            @JsonInclude(JsonInclude.Include.NON_NULL) String taskId,
-            @JsonInclude(JsonInclude.Include.NON_NULL) String reasonCode) {}
+    record IssueRunOutcome(String targetType, String targetId, String status, String reasonCode) {}
 
     record IssueView(
             @JsonUnwrapped IssueRow issue,

@@ -333,7 +333,12 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                         "assignee_id", agent1.toString()),
                 201);
         UUID issueId = UUID.fromString(issue.path("id").asText());
-        UUID initialTaskId = UUID.fromString(issue.path("run_outcome").path("task_id").asText());
+        assertThat(issue.path("run_outcome").path("status").asText()).isEqualTo("queued");
+        assertThat(issue.path("run_outcome").path("target_id").asText()).isEqualTo(agent1.toString());
+        UUID initialTaskId = jdbc.queryForObject(
+                "SELECT id FROM agent_task_queue WHERE issue_id=? AND agent_id=? AND status='queued'",
+                UUID.class, issueId, agent1);
+        assertThat(initialTaskId).isNotNull();
 
         // 1. Reassign queued direct-assign task from agent1 to agent2 -> updates issue assignee too
         JsonNode reassigned = exchangeJson(
