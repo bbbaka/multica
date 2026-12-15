@@ -81,6 +81,7 @@ public class DomainEventListeners {
 
     private static final String LOCK_ISSUE_NOTIFY_CURSOR = NOTIFY_CURSOR_SQL.statement("LockIssueNotifyCursor");
     private static final String GET_ISSUE_NOTIFY_CURSOR = NOTIFY_CURSOR_SQL.statement("GetIssueNotifyCursor");
+    private static final String CLEAR_PENDING = NOTIFY_CURSOR_SQL.statement("ClearPendingIssueNotify");
     private static final String RECORD_PENDING_AGENT_COMMENT = NOTIFY_CURSOR_SQL.statement("RecordPendingAgentComment");
     private static final String MARK_ISSUE_COMMENT_SETTLED = NOTIFY_CURSOR_SQL.statement("MarkIssueCommentSettled");
     private static final String ISSUE_HAS_ACTIVE_WORK = NOTIFY_CURSOR_SQL.statement("IssueHasActiveWork");
@@ -1211,85 +1212,75 @@ public class DomainEventListeners {
         if (issueHasActiveWork(issueId, taskId)) {
             return;
         }
-        IssueSnapshot issue = inboxSupport.loadIssueSnapshot(event.workspaceId(), issueId);
-        if (issue == null) {
-            return;
-        }
+        settleTurn(event.workspaceId(), issueId, taskId, task);
+    }
 
+    boolean settlePending(UUID workspaceId, UUID issueId, boolean overdue) {
+        if (!overdue && issueHasActiveWork(issueId, null)) return false;
+        var settled = settleTurn(workspaceId, issueId, null, null);
+        if (settled == null) return false;
+        markIssueUnreadAndBroadcast(issueId, "completed", settled.authorId(), settled.sourceTaskId());
+        return true;
+    }
+
+    private SettledComment settleTurn(UUID workspaceId, UUID issueId, UUID taskId, CompletedTaskMeta task) {
         SettledComment settled = requiresNewTx.execute(tx -> {
             jdbc.sql(LOCK_ISSUE_NOTIFY_CURSOR).param("issue_id", issueId).query((rs, i) -> true).single();
             NotifyCursorRow cursor = jdbc.sql(GET_ISSUE_NOTIFY_CURSOR)
                     .param("issue_id", issueId)
-                    .query((rs, i) -> {
-                        Timestamp settledAt = rs.getTimestamp("settled_at");
-                        return new NotifyCursorRow(
-                                rs.getObject("last_settled_comment_id", UUID.class),
-                                settledAt == null ? null : settledAt.toInstant(),
-                                rs.getObject("pending_comment_id", UUID.class));
-                    })
-                    .optional()
-                    .orElse(null);
+                    .query((rs, i) -> new NotifyCursorRow(rs.getObject("last_settled_comment_id", UUID.class),
+                            rs.getTimestamp("pending_since") != null, rs.getObject("pending_comment_id", UUID.class)))
+                    .optional().orElse(new NotifyCursorRow(null, false, null));
 
             SettledComment candidate = null;
-            if (cursor != null && cursor.pendingCommentId() != null) {
-                candidate = loadCandidateAgentComment(event.workspaceId(), issueId, cursor.pendingCommentId());
-            }
-            if (candidate == null) {
+            if (cursor.pendingCommentId() != null) {
+                // A deleted pending comment must not fall back to an earlier task comment.
+                candidate = loadCandidateAgentComment(workspaceId, issueId, cursor.pendingCommentId());
+            } else if (task != null) {
                 candidate = jdbc.sql(LATEST_LIVE_AGENT_COMMENT_FOR_TASK)
-                        .param("issue_id", issueId)
-                        .param("workspace_id", event.workspaceId())
-                        .param("task_id", taskId)
-                        .query((rs, i) -> new SettledComment(
-                                rs.getObject("id", UUID.class),
-                                rs.getObject("author_id", UUID.class),
-                                rs.getString("content"),
-                                rs.getTimestamp("created_at").toInstant()))
-                        .optional()
-                        .orElse(null);
-            }
-            if (candidate == null && task.isLeaderTask() && task.triggerCommentId() != null) {
-                candidate = loadCandidateAgentComment(event.workspaceId(), issueId, task.triggerCommentId());
-            }
-            if (candidate == null) {
-                return null;
-            }
-            if (cursor != null) {
-                if (candidate.id().equals(cursor.lastSettledCommentId())) {
-                    return null;
-                }
-                if (cursor.settledAt() != null && !candidate.createdAt().isAfter(cursor.settledAt())) {
-                    return null;
+                        .param("issue_id", issueId).param("workspace_id", workspaceId).param("task_id", taskId)
+                        .query(DomainEventListeners::settledComment).optional().orElse(null);
+                if (candidate == null && task.isLeaderTask() && task.triggerCommentId() != null) {
+                    candidate = loadCandidateAgentComment(workspaceId, issueId, task.triggerCommentId());
+                    if (candidate != null && candidate.authorId().equals(task.agentId())) candidate = null;
                 }
             }
-            if (containsHumanMention(candidate.content())) {
-                jdbc.sql(MARK_ISSUE_COMMENT_SETTLED)
-                        .param("issue_id", issueId)
-                        .param("workspace_id", event.workspaceId())
-                        .param("comment_id", candidate.id())
-                        .update();
+            if (candidate == null || containsHumanMention(candidate.content())
+                    || alreadySettled(workspaceId, cursor.lastSettledCommentId(), candidate)) {
+                if (cursor.pending()) jdbc.sql(CLEAR_PENDING).param("issue_id", issueId).update();
                 return null;
             }
             jdbc.sql(MARK_ISSUE_COMMENT_SETTLED)
-                    .param("issue_id", issueId)
-                    .param("workspace_id", event.workspaceId())
-                    .param("comment_id", candidate.id())
+                    .param("issue_id", issueId).param("workspace_id", workspaceId).param("comment_id", candidate.id())
                     .update();
             return candidate;
         });
 
         if (settled != null) {
-            inboxSupport.notifySubscribers(
-                    event.workspaceId(),
-                    issueId,
-                    "agent",
-                    settled.authorId(),
-                    "new_comment",
-                    InboxDeliverySupport.SEVERITY_INFO,
-                    issue.title() != null ? issue.title() : "",
-                    truncateBody(settled.content()),
-                    Map.of("comment_id", settled.id().toString(), "squad_result", "true"),
+            IssueSnapshot issue = inboxSupport.loadIssueSnapshot(workspaceId, issueId);
+            if (issue == null) return null;
+            inboxSupport.notifySubscribers(workspaceId, issueId, "agent", settled.authorId(), "new_comment",
+                    InboxDeliverySupport.SEVERITY_INFO, issue.title() != null ? issue.title() : "",
+                    truncateBody(settled.content()), Map.of("comment_id", settled.id().toString(), "squad_result", "true"),
                     Set.of());
         }
+        return settled;
+    }
+
+    private boolean alreadySettled(UUID workspace, UUID previous, SettledComment candidate) {
+        if (previous == null) return false;
+        if (candidate.id().equals(previous)) return true;
+        // The cursor may have been committed later than the next comment was created.
+        return jdbc.sql("""
+                SELECT (created_at, id) >= (?, ?) FROM comment WHERE workspace_id=? AND id=?
+                """).params(Timestamp.from(candidate.createdAt()), candidate.id(), workspace, previous)
+                .query(Boolean.class).optional().orElse(false);
+    }
+
+    private static SettledComment settledComment(java.sql.ResultSet rs, int index) throws java.sql.SQLException {
+        return new SettledComment(rs.getObject("id", UUID.class), rs.getObject("author_id", UUID.class),
+                rs.getString("content"), rs.getTimestamp("created_at").toInstant(),
+                rs.getObject("source_task_id", UUID.class));
     }
 
     private void onTaskFailedNotifications(WorkspaceEvent event, JsonNode payload) {
@@ -1488,7 +1479,7 @@ public class DomainEventListeners {
 
     private SettledComment loadCandidateAgentComment(UUID workspaceId, UUID issueId, UUID commentId) {
         return jdbc.sql("""
-                SELECT id, author_id, content, created_at
+                SELECT id, author_id, content, created_at, source_task_id
                 FROM comment
                 WHERE id = :id AND workspace_id = :ws AND issue_id = :issue_id
                   AND author_type = 'agent' AND type <> 'system' AND deleted_at IS NULL
@@ -1496,11 +1487,7 @@ public class DomainEventListeners {
                 .param("id", commentId)
                 .param("ws", workspaceId)
                 .param("issue_id", issueId)
-                .query((rs, i) -> new SettledComment(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("author_id", UUID.class),
-                        rs.getString("content"),
-                        rs.getTimestamp("created_at").toInstant()))
+                .query(DomainEventListeners::settledComment)
                 .optional()
                 .orElse(null);
     }
@@ -1664,7 +1651,7 @@ public class DomainEventListeners {
     private record CompletedTaskMeta(
             UUID agentId, boolean isLeaderTask, UUID triggerCommentId, String contextJson) {}
 
-    private record NotifyCursorRow(UUID lastSettledCommentId, Instant settledAt, UUID pendingCommentId) {}
+    private record NotifyCursorRow(UUID lastSettledCommentId, boolean pending, UUID pendingCommentId) {}
 
-    private record SettledComment(UUID id, UUID authorId, String content, Instant createdAt) {}
+    private record SettledComment(UUID id, UUID authorId, String content, Instant createdAt, UUID sourceTaskId) {}
 }

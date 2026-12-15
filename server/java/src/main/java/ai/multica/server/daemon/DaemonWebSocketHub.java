@@ -7,6 +7,7 @@ import ai.multica.server.daemon.DaemonModels.HeartbeatResponse;
 import ai.multica.server.daemon.DaemonModels.RuntimeLease;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.tasks.DaemonWakeupEvent;
+import ai.multica.server.ws.RealtimeMetrics;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -69,6 +70,7 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
     private final DaemonClaimAndLifecycleService claimService;
     private final RuntimeRedisStores stores;
     private final ObjectMapper json;
+    private final RealtimeMetrics metrics;
 
     private volatile HeartbeatProcessor heartbeatProcessor;
 
@@ -91,7 +93,8 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
             DaemonAccessService access,
             @Lazy DaemonClaimAndLifecycleService claimService,
             RuntimeRedisStores stores,
-            ObjectMapper json) {
+            ObjectMapper json, RealtimeMetrics metrics) {
+        this.metrics = metrics;
         this.jdbc = jdbc;
         this.access = access;
         this.claimService = claimService;
@@ -171,6 +174,7 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
         }
         ClientConnection client = new ClientConnection(session, hs);
         connections.put(session.getId(), client);
+        metrics.recordDaemonConnect();
         for (UUID rtId : client.leases.keySet()) {
             byRuntime.computeIfAbsent(rtId, k -> new CopyOnWriteArraySet<>()).add(client);
         }
@@ -495,6 +499,7 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
             return;
         }
         connections.remove(client.session.getId());
+        metrics.recordDaemonDisconnect();
         for (UUID rtId : client.initialRuntimeIds) {
             Set<ClientConnection> s = byRuntime.get(rtId);
             if (s != null) {
@@ -567,6 +572,7 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
                         synchronized (session) {
                             if (session.isOpen()) {
                                 session.sendMessage(new TextMessage(frame));
+                                metrics.recordDaemonMessage();
                             }
                         }
                     }
@@ -592,6 +598,7 @@ public class DaemonWebSocketHub extends TextWebSocketHandler {
         }
 
         private void evictSlowClient() {
+            metrics.recordDaemonEviction();
             unregisterClient(this);
             closeQuietly(session, CloseStatus.SESSION_NOT_RELIABLE);
         }

@@ -23,6 +23,7 @@ import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
 import ai.multica.server.tasks.AutopilotTaskEnqueueRequest;
+import ai.multica.server.tasks.DaemonWakeupEvent;
 import ai.multica.server.tasks.DuplicatePendingTaskException;
 import ai.multica.server.tasks.IssueTaskEnqueueRequest;
 import ai.multica.server.tasks.RunOrigin;
@@ -876,6 +877,68 @@ public class AutopilotDispatchService {
         }
     }
 
+    AutopilotRunRow dispatchForPlan(AutopilotRow ap, UUID triggerId, Instant plannedAt) {
+        var existing = jdbc.sql(AUTOPILOT_SQL.statement("GetAutopilotRunByTriggerAndPlanned", "trigger", "time"))
+                .param("trigger", triggerId).param("time", java.sql.Timestamp.from(plannedAt))
+                .query((rs, i) -> AutopilotRunRow.fromResultSet(rs)).optional();
+        if (existing.isPresent()) {
+            var prior = existing.get();
+            if (isRunComplete(prior)) return prior;
+            if ("run_only".equals(ap.executionMode()) && prior.taskId() == null) {
+                var task = jdbc.sql(AUTOPILOT_SQL.statement("GetAutopilotTaskByRun", "run")).param("run", prior.id())
+                        .query((rs, i) -> TaskRecord.fromResultSet(rs)).optional();
+                if (task.isPresent()) return repairTask(ap, prior, task.get());
+            }
+            long recovered = jdbc.sql(AUTOPILOT_SQL.statement("RecoverPartialAutopilotRun", "id"))
+                    .param("id", prior.id()).query(Long.class).single();
+            if (recovered == 0) throw new IllegalStateException("Autopilot dispatch changed during recovery");
+        }
+        var skip = checkPreFlightSkip(ap, null, triggerId);
+        if (skip.isPresent()) {
+            return recordPreFlightSkippedRun(ap, triggerId, "schedule", null, null, skip.get().reason(),
+                    skip.get().code(), plannedAt);
+        }
+        var params = new CreateRunParams(UuidV7.next(), ap.id(), triggerId, "schedule",
+                "run_only".equals(ap.executionMode()) ? "running" : "issue_created", null,
+                "squad".equals(ap.assigneeType()) ? ap.assigneeId() : null, plannedAt, null, null);
+        AdmittedRun admitted;
+        try {
+            admitted = quotaService.createMeteredRun(ap.workspaceId(), "schedule",
+                    "schedule:" + triggerId + ":" + plannedAt, params);
+        } catch (QuotaExceededException e) {
+            return recordPreFlightSkippedRun(ap, triggerId, "schedule", null, null, e.getMessage(),
+                    "quota_exceeded", plannedAt);
+        }
+        if (admitted.reused()) return admitted.run();
+        return executeRunSideEffects(ap, triggerId, "schedule", admitted.run(), null).run();
+    }
+
+    private AutopilotRunRow repairTask(AutopilotRow ap, AutopilotRunRow prior, TaskRecord task) {
+        var updated = jdbc.sql(AUTOPILOT_SQL.statement("UpdateAutopilotRunRunning", "id", "task"))
+                .param("id", prior.id()).param("task", task.id())
+                .query((rs, i) -> AutopilotRunRow.fromResultSet(rs)).single();
+        if (List.of("completed", "failed", "cancelled").contains(task.status())) {
+            return syncRunFromTask(ap.workspaceId(), task);
+        }
+        if (task.runtimeId() != null) {
+            events.publishEvent(new DaemonWakeupEvent(task.runtimeId(), task.agentId(), task.id(),
+                    DaemonWakeupEvent.KIND_TASK_AVAILABLE));
+        }
+        return updated;
+    }
+
+    AutopilotRunRow syncRunFromTask(UUID workspace, TaskRecord task) {
+        boolean completed = "completed".equals(task.status());
+        String failure = task.error();
+        if (failure == null || failure.isBlank()) failure = task.failureReason();
+        if (failure == null || failure.isBlank()) failure = "task failed";
+        String status = completed ? "completed" : "failed";
+        var updated = quotaService.finalizeRunTerminal(task.autopilotRunId(), status,
+                completed ? task.resultJson() : null, completed ? null : failure, null, completed);
+        publishRunDone(workspace, updated, status);
+        return updated;
+    }
+
     private static boolean isRunComplete(AutopilotRunRow run) {
         return switch (run.status()) {
             case "completed", "failed", "skipped" -> true;
@@ -919,6 +982,12 @@ public class AutopilotDispatchService {
             UUID deliveryId,
             String reason,
             String reasonCode) {
+        return recordPreFlightSkippedRun(ap, triggerId, source, payloadJson, deliveryId, reason, reasonCode, null);
+    }
+
+    private AutopilotRunRow recordPreFlightSkippedRun(
+            AutopilotRow ap, UUID triggerId, String source, String payloadJson, UUID deliveryId,
+            String reason, String reasonCode, Instant plannedAt) {
         UUID squadId = "squad".equals(ap.assigneeType()) ? ap.assigneeId() : null;
         AutopilotRunRow created = quotaService.insertDirectRun(new CreateRunParams(
                 UuidV7.next(),
@@ -928,7 +997,7 @@ public class AutopilotDispatchService {
                 "skipped",
                 payloadJson,
                 squadId,
-                null,
+                plannedAt,
                 deliveryId,
                 reasonCode));
         AutopilotRunRow updated = jdbc.sql(UPDATE_RUN_SKIPPED)

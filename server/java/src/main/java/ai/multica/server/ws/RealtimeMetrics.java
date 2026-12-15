@@ -25,6 +25,11 @@ public class RealtimeMetrics {
         }
     }
 
+    private final AtomicLong daemonConnects = new AtomicLong();
+    private final AtomicLong daemonDisconnects = new AtomicLong();
+    private final AtomicLong daemonActive = new AtomicLong();
+    private final AtomicLong daemonSent = new AtomicLong();
+    private final AtomicLong daemonEvictions = new AtomicLong();
     private final AtomicLong connectsTotal = new AtomicLong();
     private final AtomicLong disconnectsTotal = new AtomicLong();
     private final AtomicLong activeConnections = new AtomicLong();
@@ -62,6 +67,30 @@ public class RealtimeMetrics {
     private final AtomicLong redisEvictedKeys = new AtomicLong();
     private final ConcurrentHashMap<String, StreamObservation> redisStreams = new ConcurrentHashMap<>();
     private final AtomicReference<String> redisLastError = new AtomicReference<>("");
+
+    public void recordDaemonConnect() {
+        daemonConnects.incrementAndGet();
+        daemonActive.incrementAndGet();
+    }
+
+    public void recordDaemonDisconnect() {
+        daemonDisconnects.incrementAndGet();
+        daemonActive.decrementAndGet();
+    }
+
+    public void recordDaemonMessage() {
+        daemonSent.incrementAndGet();
+    }
+
+    public void recordDaemonEviction() {
+        daemonEvictions.incrementAndGet();
+    }
+
+    public Map<String, Long> daemonSnapshot() {
+        return Map.of("connects_total", daemonConnects.get(), "disconnects_total", daemonDisconnects.get(),
+                "active_connections", daemonActive.get(), "messages_sent_total", daemonSent.get(),
+                "slow_evictions_total", daemonEvictions.get());
+    }
 
     public void recordConnect() {
         connectsTotal.incrementAndGet();
@@ -246,12 +275,7 @@ public class RealtimeMetrics {
         redis.put("last_error", redisLastError.get());
         root.put("redis", redis);
 
-        Map<String, Object> daemonws = new LinkedHashMap<>();
-        daemonws.put("connects_total", 0L);
-        daemonws.put("disconnects_total", 0L);
-        daemonws.put("active_connections", 0L);
-        daemonws.put("messages_sent_total", 0L);
-        root.put("daemonws", daemonws);
+        root.put("daemonws", daemonSnapshot());
         return root;
     }
 

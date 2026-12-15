@@ -172,6 +172,51 @@ class DomainEventListenersTest {
     }
 
     @Test
+    void sweepSettlesOnlyDueTurnsAndCannotReplayADeletedOrOlderComment() {
+        UUID issue = jdbc.queryForObject("""
+                INSERT INTO issue (workspace_id,title,status,priority,number,position,creator_type,creator_id)
+                VALUES (?,'Sweep','in_progress','medium',33,33,'member',?) RETURNING id
+                """, UUID.class, workspace, creatorUser);
+        jdbc.update("INSERT INTO issue_subscriber (issue_id,user_type,user_id,reason) VALUES (?,'member',?,'creator')",
+                issue, creatorUser);
+        UUID task = jdbc.queryForObject("""
+                INSERT INTO agent_task_queue (agent_id,runtime_id,issue_id,status) VALUES (?,?,?,'running') RETURNING id
+                """, UUID.class, workerAgent, runtime, issue);
+        UUID comment = jdbc.queryForObject("""
+                INSERT INTO comment(workspace_id,issue_id,author_type,author_id,content,source_task_id)
+                VALUES (?,?,'agent',?,'Ready',?) RETURNING id
+                """, UUID.class, workspace, issue, workerAgent, task);
+        jdbc.update("""
+                INSERT INTO issue_notify_cursor (workspace_id,issue_id,pending_comment_id,pending_since)
+                VALUES (?,?,?,now())
+                """, workspace, issue, comment);
+        assertThat(listeners.settlePending(workspace, issue, false)).isFalse();
+        assertThat(listeners.settlePending(workspace, issue, true)).isTrue();
+        assertThat(listeners.settlePending(workspace, issue, true)).isFalse();
+        assertThat(jdbc.queryForObject("""
+                SELECT task_id FROM issue_unread WHERE workspace_id=? AND issue_id=? AND user_id=?
+                """, UUID.class, workspace, issue, creatorUser)).isEqualTo(task);
+        for (String timestamp : List.of("now() - interval '5 minutes'", "now()")) {
+            UUID rejected = jdbc.queryForObject("""
+                    INSERT INTO comment(workspace_id,issue_id,author_type,author_id,content,source_task_id,created_at)
+                    VALUES (?,?,'agent',?,'Old',?,%s) RETURNING id
+                    """.formatted(timestamp), UUID.class, workspace, issue, workerAgent, task);
+            if (timestamp.equals("now()")) {
+                jdbc.update("UPDATE comment SET deleted_at=now() WHERE id=?", rejected);
+            }
+            jdbc.update("UPDATE issue_notify_cursor SET pending_since=now(), pending_comment_id=? WHERE issue_id=?",
+                    rejected, issue);
+            assertThat(listeners.settlePending(workspace, issue, true)).isFalse();
+            assertThat(jdbc.queryForObject("""
+                    SELECT last_settled_comment_id FROM issue_notify_cursor WHERE issue_id=? AND pending_since IS NULL
+                    """, UUID.class, issue)).isEqualTo(comment);
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM inbox_item WHERE workspace_id=? AND issue_id=? AND recipient_id=? AND type='new_comment'
+                """, Integer.class, workspace, issue, creatorUser)).isOne();
+    }
+
+    @Test
     void mentionParserIgnoresCodeBlocksImagesAndInvisibleLabels() {
         UUID u1 = UUID.randomUUID();
         UUID u2 = UUID.randomUUID();

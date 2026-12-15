@@ -13,18 +13,16 @@ Compare each group with Go before routing traffic. Send each mutation to one wri
 Branch `feature/java21-server` contains the incremental port. See [the module guide](README.md) for routes, settings and rollback.
 Go entry points are [the router](../cmd/server/router.go) and [the signed adapter](../internal/handler/java_backend.go).
 Java starts in [ServerApplication](src/main/java/ai/multica/server/ServerApplication.java).
-Spring maps 289 of 708 Go method and path pairs, counting seven OPTIONS routes, six extension routes and nine self-hosted dashboard routes.
-Fifteen agent and MCP routes require unsealed storage. Keep cloud entitlement checks and encrypted settings on Go.
-Only 23 reads and two preference writes support delegation. Direct Java routes remain under comparison.
-Java serves issue lists, table queries, groups, saved views, details, task history, comments, timeline and properties.
-OAuth, agents, versioned skills, squads, quick actions, documents, search sync and project membership have partial coverage.
-Task message access checks project, chat and document ownership. Tool details follow the agent's audience policy.
-Java can send selected private updates through Redis. Go owns WebSockets, collaboration callbacks and workers.
+The previous snapshot mapped 594 of 708 Go method and path pairs, including the six optional project folder endpoints.
+The remaining groups are plugins, the MCP gateway and connected apps. Run the real HTTP parity tests before counting these routes.
+Tomcat blocks TRACE and CONNECT before MVC. Keep these eight method and path pairs separate from public protocol checks.
+The module now includes KMS, storage, entitlements, tasks, agents, issues, chat, daemon protocol and WebSocket code.
+Only 23 reads and two preference writes support signed Go delegation. Native Java endpoints are exercised directly.
+[Workers](src/main/java/ai/multica/server/workers) share PostgreSQL leases with Go. Leave MULTICA_JAVA_WORKERS unset during comparison.
+The active lease token fences every heartbeat and terminal write. Job-level recovery still needs real multi-process acceptance.
 
 ## Next steps
-Run both Maven profiles and [the HTTP comparisons](../cmd/server/java_backend_test.go) against isolated services as described in the guide.
-Check task participants, hidden projects, guest access, transaction rollback and delivery after commit for each new route.
-Continue with attachments, workspace settings, invites, wakeups, workflow actions, issue and comment editing.
-Verify project and comment notifications on real WebSockets before enabling these writers for clients.
-Cover integrations, storage, identity providers, daemon protocols and the remaining workers before changing the default server.
-Verify client compatibility, concurrency, recovery and single ownership of background jobs before cutover.
+Check authentication, tenant isolation, payload and event parity for new endpoints with the Go router.
+Exercise the separate maintenance, metrics and collaboration listeners, scheduled jobs and shutdown under load.
+Run both Maven profiles with PostgreSQL and Redis, Go race tests, the packaged Java server and the script regression suite.
+Reconcile mapping inventory with real HTTP, WebSocket, provider and scheduler coverage before selecting a production writer.
