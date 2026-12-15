@@ -76,6 +76,12 @@ final class QoderApi {
         return copy;
     }
 
+    QoderApi limitedTo(Duration duration) {
+        var copy = withToken(token);
+        copy.deadline = System.nanoTime() + remaining(duration).toNanos();
+        return copy;
+    }
+
     private Duration remaining(Duration limit) {
         if (deadline == 0) return limit;
         return Duration.ofNanos(Math.min(limit.toNanos(), deadline - System.nanoTime()));
@@ -123,6 +129,62 @@ final class QoderApi {
             }
             if (response.body().length == 0) return NullNode.getInstance();
             return json.readTree(response.body());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new Failure(0, "");
+        } catch (IOException | IllegalArgumentException e) {
+            throw new Failure(0, e.getMessage() != null && e.getMessage().contains("response too large")
+                    ? "response_too_large" : "");
+        }
+    }
+
+    JsonNode upload(String path, String name, byte[] bytes, Map<String, String> fields) {
+        String boundary = "multica-" + UUID.randomUUID();
+        String quoted = name.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace('\r', '_').replace('\n', '_');
+        String header = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
+                + quoted + "\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+        StringBuilder tail = new StringBuilder();
+        var form = new java.util.LinkedHashMap<String, String>();
+        form.put("name", name);
+        form.putAll(fields);
+        form.forEach((key, value) -> tail.append("\r\n--").append(boundary)
+                .append("\r\nContent-Disposition: form-data; name=\"").append(key)
+                .append("\"\r\n\r\n").append(value));
+        tail.append("\r\n--").append(boundary).append("--\r\n");
+        var body = HttpRequest.BodyPublishers.concat(HttpRequest.BodyPublishers.ofString(header),
+                HttpRequest.BodyPublishers.ofByteArray(bytes), HttpRequest.BodyPublishers.ofString(tail.toString()));
+        return exchange("POST", path, "multipart/form-data; boundary=" + boundary, body, Duration.ofSeconds(30));
+    }
+
+    byte[] download(String url, int limit) {
+        boolean authenticated = url.startsWith("/") && !url.startsWith("//");
+        try {
+            URI target = URI.create(authenticated ? base + url : url);
+            for (int redirects = 0; redirects < 10; redirects++) {
+                Duration timeout = remaining(Duration.ofMinutes(2));
+                if (timeout.isNegative() || timeout.isZero()) throw new Failure(0, "");
+                boolean local = "http".equals(target.getScheme()) && base.startsWith("http://")
+                        && target.getHost() != null && Set.of("localhost", "127.0.0.1", "[::1]").contains(target.getHost());
+                if (target.getHost() == null || target.getRawUserInfo() != null
+                        || (!local && !"https".equals(target.getScheme()))) {
+                    throw new Failure(0, "invalid_download_url");
+                }
+                var request = HttpRequest.newBuilder(target).timeout(timeout).GET();
+                if (authenticated) {
+                    request.header("Authorization", "Bearer " + token);
+                    if (workspace != null) request.header("X-Workspace-ID", workspace.toString());
+                }
+                var response = http.send(request.build(), ProviderResponses.bounded(limit, timeout));
+                int status = response.statusCode();
+                if (status >= 200 && status < 300) return response.body();
+                if (!Set.of(301, 302, 303, 307, 308).contains(status)) throw new Failure(status, "");
+                // A storage redirect or signed URL must never receive task or provider credentials.
+                authenticated = false;
+                target = target.resolve(response.headers().firstValue("Location")
+                        .orElseThrow(() -> new Failure(status, "")));
+            }
+            throw new Failure(0, "too_many_redirects");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new Failure(0, "");
