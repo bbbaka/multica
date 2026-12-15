@@ -29,17 +29,23 @@ class ServerApplicationTest {
             assertThat(env.getProperty("MULTICA_JAVA_DOMAIN_LISTENERS", Boolean.class)).isFalse();
             assertThat(ShardedRedisRealtimeRelay.fullHub(env)).isFalse();
             assertThat(env.getProperty("multica.commit")).isEqualTo("unknown");
+            assertThat(env.getProperty("multica.version")).isEqualTo("dev");
+            assertThat(env.getProperty("server.address")).isEqualTo("127.0.0.1");
+            assertThat(env.getProperty("server.port")).isEqualTo("8081");
+            assertThat(env.getProperty("server.tomcat.keep-alive-timeout")).isEqualTo("120s");
+            assertThat(env.getProperty("spring.lifecycle.timeout-per-shutdown-phase")).isEqualTo("10s");
         });
     }
 
     @Test
     void primaryOwnsBackgroundWorkAndUsesTheBuildCommit() {
-        settings.withPropertyValues("MULTICA_JAVA_PRIMARY=true", "COMMIT=abc1234").run(context -> {
+        settings.withPropertyValues("MULTICA_JAVA_PRIMARY=true", "COMMIT=abc1234", "VERSION=v0.9.1").run(context -> {
             var env = context.getEnvironment();
             assertThat(env.getProperty("MULTICA_JAVA_WORKERS", Boolean.class)).isTrue();
             assertThat(env.getProperty("MULTICA_JAVA_DOMAIN_LISTENERS", Boolean.class)).isTrue();
             assertThat(ShardedRedisRealtimeRelay.fullHub(env)).isTrue();
             assertThat(env.getProperty("multica.commit")).isEqualTo("abc1234");
+            assertThat(env.getProperty("multica.version")).isEqualTo("v0.9.1");
         });
     }
 

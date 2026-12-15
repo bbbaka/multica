@@ -1,6 +1,7 @@
 package ai.multica.server.tasks;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -113,6 +114,8 @@ class TaskQueueConcurrencyTest {
         newTx.executeWithoutResult(tx -> {
             jdbc.execute("SET LOCAL multica.workspace_teardown = 'on'");
             jdbc.update("DELETE FROM agent_task_queue WHERE agent_id = ?", agent);
+            jdbc.update("DELETE FROM issue WHERE workspace_id = ?", workspace);
+            jdbc.update("DELETE FROM squad WHERE workspace_id = ?", workspace);
             jdbc.update("DELETE FROM chat_session WHERE workspace_id = ?", workspace);
             jdbc.update("DELETE FROM agent WHERE workspace_id = ?", workspace);
             jdbc.update("DELETE FROM agent_runtime WHERE workspace_id = ?", workspace);
@@ -121,6 +124,66 @@ class TaskQueueConcurrencyTest {
             jdbc.update("DELETE FROM workspace WHERE id = ?", workspace);
             jdbc.update("DELETE FROM \"user\" WHERE id = ?", ownerUser);
         });
+    }
+
+    @Test
+    void workflowRevisionSurvivesConcurrentReplayAndAnOccupiedSlot() throws Exception {
+        UUID squad = jdbc.queryForObject("""
+                INSERT INTO squad (workspace_id, name, leader_id, creator_id) VALUES (?, 'Team', ?, ?) RETURNING id
+                """, UUID.class, workspace, agent, ownerUser);
+        UUID issue = jdbc.queryForObject("""
+                INSERT INTO issue (workspace_id, title, status, number, creator_type, creator_id, assignee_type, assignee_id)
+                VALUES (?, 'Next step', 'in_review', 1, 'member', ?, 'squad', ?) RETURNING id
+                """, UUID.class, workspace, ownerUser, squad);
+        var pending = taskQueueService.enqueueIssueTask(
+                IssueTaskEnqueueRequest.directAssign(workspace, issue, agent, "none", ownerUser));
+        var request = new IssueTaskEnqueueRequest(workspace, issue, agent, "none", RunOrigin.DERIVED,
+                ownerUser, null, List.of(), false, true, squad, "Check the result.", "in_review", 2L,
+                false, false, null, null, false);
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<Boolean>> attempts = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                attempts.add(pool.submit(() -> {
+                    start.await();
+                    try {
+                        taskQueueService.enqueueIssueTask(request);
+                        return true;
+                    } catch (DuplicatePendingTaskException replay) {
+                        return false;
+                    }
+                }));
+            }
+            start.countDown();
+            int accepted = 0;
+            for (Future<Boolean> attempt : attempts) {
+                if (attempt.get()) accepted++;
+            }
+            assertThat(accepted).isOne();
+        }
+
+        String stage = """
+                SELECT status FROM agent_task_queue WHERE issue_id=? AND is_leader_task AND squad_id=?
+                  AND workflow_step='in_review' AND context->>'workflow_handoff_revision'='2'
+                  AND handoff_note='Check the result.' AND fire_at<=now()
+                """;
+        assertThat(jdbc.queryForList(stage, String.class, issue, squad)).containsExactly("deferred");
+        jdbc.update("UPDATE agent_task_queue SET status='completed' WHERE id=?", pending.id());
+        assertThat(taskQueueService.promoteDueTasks(runtime)).extracting(TaskRecord::workflowStep)
+                .containsExactly("in_review");
+        assertThat(jdbc.queryForList(stage, String.class, issue, squad)).containsExactly("queued");
+
+        jdbc.update("UPDATE agent_task_queue SET status='completed', workflow_step='done' WHERE issue_id=?", issue);
+        assertThatThrownBy(() -> taskQueueService.enqueueIssueTask(request))
+                .isInstanceOf(DuplicatePendingTaskException.class);
+        var revisit = new IssueTaskEnqueueRequest(workspace, issue, agent, "none", RunOrigin.DERIVED,
+                ownerUser, null, List.of(), false, true, squad, null, "in_review", 4L,
+                false, false, null, null, false);
+        taskQueueService.enqueueIssueTask(revisit);
+        assertThat(jdbc.queryForList("""
+                SELECT context->>'workflow_handoff_revision' FROM agent_task_queue
+                WHERE issue_id=? AND status='queued' AND squad_id=?
+                """, String.class, issue, squad)).containsExactly("4");
     }
 
     @Test

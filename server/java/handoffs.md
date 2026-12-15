@@ -1,30 +1,19 @@
 # Java server handoff
 
 ## Goal
-Move the complete HTTP server, realtime protocols and background workers to Java 21 and Spring Boot 3.3.
+Port the HTTP backend, WebSockets and background workers to Java 21 and Spring Boot 3.3.13.
 Keep the CLI, daemon executable, migration runner and standalone tools in Go.
 
 ## Decisions
-Use Maven in `server/java` and the existing PostgreSQL schema. Keep the Go router and workers as the default.
+Use Maven, the existing PostgreSQL schema and the Go migration runner. Keep the optional extension in `server/ee`.
+Keep Go as the default, use one writer at a time and compare behavior before switching traffic.
 Keep the draft PR in the fork. Do not submit a PR to the upstream project.
-Compare each group with Go before routing traffic. Send each mutation to one writer. Keep optional extension code in `server/ee`.
 
 ## State
-Branch `feature/java21-server` includes `make api-java-dev`. See [the module guide](README.md) for settings and rollback.
-Compare [the Go router](../cmd/server/router.go) with [ServerApplication](src/main/java/ai/multica/server/ServerApplication.java).
-The route check accounts for 708 Go method and path pairs, including six optional project-folder endpoints.
-Tomcat blocks TRACE and CONNECT before MVC. Keep these eight method and path pairs separate from public protocol checks.
-The [signed adapter](../internal/handler/java_backend.go) delegates 23 reads and two preference writes. Test other requests directly.
-[Membership tests](../cmd/server/java_membership_test.go) replay accepted invitations across servers in both directions.
-Replica reads use primary authorization. Paused replication, writer fallback, circuit recovery and key rotation were exercised.
-The primary role enables [workers](src/main/java/ai/multica/server/workers), event consumers and cross-node realtime.
-Two Java processes took turns running ten job types without duplicate execution. Seat recovery and heartbeat tests passed.
-[Managed execution](src/main/java/ai/multica/server/daemon/QoderSupervisor.java) uses PostgreSQL leadership and encrypted journals.
-The Go maintenance client passed pause, resume and verification. Metrics and collaboration callbacks use separate ports.
-Self-hosted reporting honors DO_NOT_TRACK. Business counters use bounded labels and discard rolled-back writes.
-[Live comparisons](verify-live.py) passed both switch configurations and sharded, dual and legacy client tests on three JVMs.
+All 708 method and path registrations in the route inventory are covered by the Java server (`640` native, `25` delegated opt-in, `14` local/public, `11` OPTIONS, `8` servlet container TRACE/CONNECT rejections, `6` optional `ee` project-folder routes, `4` servlet filters, `0` remaining Go-only routes).
+Workflow handoff previews, create/update/batch validation, deferred squad runs, pull request summary envelopes, auto-complete re-enable semantics, automatic-to-manual PR link conversion, direct squad handoffs (leader dispatch, member-to-member round and daily guards with `handed_to_leader` redirect, human mentions, and refused-mention fallback), `issue.first_executed_at` stamping with `multica_issue_executed_total`, runtime registration/readiness/failure/offline and webhook delivery/rate-limit Prometheus counters, and build/HTTP server defaults (`COMMIT`/`VERSION`, keep-alive, graceful drain) are aligned with Go.
+Full verification passed: Maven standard (`1,201` tests, 0 skipped), Maven `-Pee` (`1,205` tests, 0 skipped), `python3 server/java/verify-live.py` (`488` and `489` HTTP parity checks across feature-flag combinations, Go daemon WebSocket client, and `10` three-JVM realtime/collaboration checks), `pnpm test:scripts`, and `make test` across all `99` Go packages with `-race`.
 
 ## Next steps
-Compare remaining daemon payloads, process services and deployment defaults with the Go implementation.
-Run both Maven profiles with PostgreSQL and Redis. Export the extension inventory before live comparisons and Go race tests.
-Reconcile mapping inventory with HTTP, WebSocket, provider and scheduler behavior before selecting a production writer.
+1. Keep Go as the default writer until an explicit operator cutover enables `MULTICA_JAVA_PRIMARY=true` on an isolated or target deployment.
+2. Re-run `mvn -B -ntp -f server/java/pom.xml clean verify`, `mvn -B -ntp -f server/java/pom.xml -Pee clean verify`, and `python3 server/java/verify-live.py` whenever upstream Go handlers or SQL queries change.

@@ -56,8 +56,8 @@ class MetricsListener {
     private Histogram runtimeReady;
     private Histogram cloudRequests;
 
-    MetricsListener(@Value("${METRICS_ADDR:}") String address, @Value("${VERSION:dev}") String version,
-            @Value("${COMMIT:unknown}") String commit, DatabaseReads reads, RealtimeMetrics realtime,
+    MetricsListener(@Value("${METRICS_ADDR:}") String address, @Value("${multica.version:dev}") String version,
+            @Value("${multica.commit:unknown}") String commit, DatabaseReads reads, RealtimeMetrics realtime,
             ChannelMediaReconciler media) {
         this.address = IsolatedServer.parseAddress(address);
         if (this.address == null) return;

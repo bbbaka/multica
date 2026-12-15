@@ -5,6 +5,7 @@ import ai.multica.server.auth.TaskPermission;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.WorkspaceAccess;
 import jakarta.servlet.http.HttpServletRequest;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
 import org.springframework.http.ResponseEntity;
@@ -51,7 +52,7 @@ class IssueExtensionController {
                 userId,
                 "issue-prs",
                 "",
-                ctx -> ResponseEntity.ok(pullRequests.listPullRequestSummaries(ctx)));
+                ctx -> ResponseEntity.ok(Map.of("pull_requests", pullRequests.listPullRequestSummaries(ctx))));
     }
 
     @TaskPermission(TaskPermission.Mode.READ)

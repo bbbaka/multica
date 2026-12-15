@@ -20,8 +20,13 @@ import ai.multica.server.tasks.TaskQueueException;
 import ai.multica.server.tasks.TaskQueueService;
 import ai.multica.server.tasks.TaskWakeupBroadcaster;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import java.sql.Types;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -31,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -48,8 +54,19 @@ class CommentTriggerService {
             SqlcQueries.load("agent.sql").statement("GetLatestTaskRoleForIssueAndAgent", "issue_id", "agent_id");
     private static final String CONVERSATION_OWNERS =
             SqlcQueries.load("conversation_root.sql").statement("ListConversationRootOwners");
+    private static final SqlcQueries ACTIVITY_SQL = SqlcQueries.load("activity.sql");
+    private static final String LIST_RECENT_SQUAD_HANDOFFS =
+            ACTIVITY_SQL.statement("ListRecentSquadHandoffs");
+    private static final String COUNT_SQUAD_MEMBER_HANDOFFS_SINCE =
+            ACTIVITY_SQL.statement("CountSquadMemberHandoffsSince");
+    private static final String IS_SQUAD_MEMBER =
+            SqlcQueries.load("squad.sql").statement("IsSquadMember", "squad_id", "member_type", "member_id");
     private static final int MAX_AGENT_BINDINGS_PER_TURN = 6;
     private static final int MAX_BINDINGS_PER_AGENT = 3;
+    private static final int SQUAD_HANDOFF_HISTORY_LIMIT = 50;
+    private static final int SQUAD_HANDOFF_ROUND_LIMIT = 3;
+    private static final int SQUAD_HANDOFF_DAILY_LIMIT = 20;
+    private static final String SQUAD_HANDOFF_ACTION = "squad_handoff";
 
     private final JdbcClient jdbc;
     private final TransactionTemplate transactions;
@@ -59,6 +76,7 @@ class CommentTriggerService {
     private final AgentRuntimeReadiness readiness;
     private final TriggerNotices notices;
     private final AvatarUrls avatars;
+    private final ObjectMapper json;
 
     CommentTriggerService(
             JdbcClient jdbc,
@@ -69,6 +87,20 @@ class CommentTriggerService {
             AgentRuntimeReadiness readiness,
             TriggerNotices notices,
             AvatarUrls avatars) {
+        this(jdbc, transactions, actors, taskQueue, wakeupBroadcaster, readiness, notices, avatars, new ObjectMapper());
+    }
+
+    @Autowired
+    CommentTriggerService(
+            JdbcClient jdbc,
+            TransactionTemplate transactions,
+            IssueActorSupport actors,
+            TaskQueueService taskQueue,
+            TaskWakeupBroadcaster wakeupBroadcaster,
+            AgentRuntimeReadiness readiness,
+            TriggerNotices notices,
+            AvatarUrls avatars,
+            ObjectMapper json) {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.actors = actors;
@@ -77,6 +109,7 @@ class CommentTriggerService {
         this.readiness = readiness;
         this.notices = notices;
         this.avatars = avatars;
+        this.json = json;
     }
 
     record TriggerPreviewAgent(
@@ -113,9 +146,22 @@ class CommentTriggerService {
     record MentionTarget(
             String targetType, String targetId, UUID execAgentId, String blockedStatus, String blockedReasonCode) {}
 
-    record ComputedPlan(List<TriggerCandidate> triggers, List<MentionTarget> explicitTargets, Map<UUID, String> notices) {
+    record SquadHandoffAuthor(UUID squadId, UUID leaderId, UUID agentId, boolean isLeader) {}
+
+    record SquadHandoffRecord(String kind, String toType, UUID toId, int round, String reason, UUID agentId) {}
+
+    record ComputedPlan(
+            List<TriggerCandidate> triggers,
+            List<MentionTarget> explicitTargets,
+            Map<UUID, String> notices,
+            SquadHandoffAuthor handoffAuthor,
+            List<SquadHandoffRecord> handoffRecords) {
         ComputedPlan(List<TriggerCandidate> triggers, List<MentionTarget> explicitTargets) {
-            this(triggers, explicitTargets, Map.of());
+            this(triggers, explicitTargets, Map.of(), null, new ArrayList<>());
+        }
+
+        ComputedPlan(List<TriggerCandidate> triggers, List<MentionTarget> explicitTargets, Map<UUID, String> notices) {
+            this(triggers, explicitTargets, notices, null, new ArrayList<>());
         }
     }
 
@@ -243,6 +289,39 @@ class CommentTriggerService {
                         mt.targetType(), mt.targetId(), exec.status(), exec.reasonCode()));
             }
         }
+
+        if (commentMentionsAllRefused(plan.explicitTargets(), outcomes, resultsByAgent)) {
+            List<Mention> mentions = MentionParser.parse(comment.content() == null ? "" : comment.content());
+            List<SquadHandoffRecord> fallbackRecords = new ArrayList<>();
+            TriggerActor triggerActor = TriggerActor.from(actor, originator);
+            List<TriggerCandidate> fallback = agentCommentFallbackTriggers(
+                    triggerActor, issue, parent, mentions, plan.handoffAuthor(), fallbackRecords);
+            plan.handoffRecords().addAll(fallbackRecords);
+            List<TriggerCandidate> filteredFallback = fallback.stream()
+                    .filter(t -> !resultsByAgent.containsKey(t.agent().id()))
+                    .filter(t -> suppressAgentIds == null || !suppressAgentIds.contains(t.agent().id()))
+                    .toList();
+            boolean fallbackSteered = false;
+            List<TriggerCandidate> fallbackToEnqueue = new ArrayList<>();
+            for (TriggerCandidate candidate : filteredFallback) {
+                DispatchResult steered = trySteerRunningTask(
+                        ctx, issue, comment, actor, candidate, steerTaskIds, steerAll);
+                if (steered != null) {
+                    resultsByAgent.put(candidate.agent().id(), steered);
+                    fallbackSteered = true;
+                } else {
+                    fallbackToEnqueue.add(candidate);
+                }
+            }
+            if (fallbackSteered) {
+                actors.publishTaskSupplementChange(ctx.workspaceId(), comment.id());
+            }
+            for (TriggerCandidate candidate : fallbackToEnqueue) {
+                resultsByAgent.put(candidate.agent().id(), enqueueOrCoalesceCommentTask(issue, comment, candidate));
+            }
+        }
+
+        recordSquadHandoffs(issue, comment, plan.handoffAuthor(), plan.handoffRecords(), resultsByAgent);
 
         boolean anyTriggered = resultsByAgent.values().stream()
                 .anyMatch(r -> !"blocked".equals(r.status()));
@@ -386,7 +465,10 @@ class CommentTriggerService {
                 .findFirst().orElse(null);
         // An accepted worker-to-leader reply may also mention a different agent.
         if (candidate == null && accepted && actor.isAgent() && !plan.explicitTargets().isEmpty()) {
-            candidate = fallbackTriggers(actor, issue, parent, comment.id(), List.of()).triggers().stream()
+            List<Mention> mentions = MentionParser.parse(comment.content() == null ? "" : comment.content());
+            SquadHandoffAuthor handoffAuthor = directSquadHandoffAuthor(actor, issue);
+            candidate = agentCommentFallbackTriggers(actor, issue, parent, mentions, handoffAuthor, new ArrayList<>())
+                    .stream()
                     .filter(c -> agent.equals(c.agent().id()) && nonLeaderReply(comment, c))
                     .findFirst().orElse(null);
         }
@@ -408,6 +490,8 @@ class CommentTriggerService {
             CommentRow parent,
             UUID currentCommentId) {
         List<Mention> mentions = MentionParser.parse(content == null ? "" : content);
+        SquadHandoffAuthor handoffAuthor = directSquadHandoffAuthor(actor, issue);
+        List<SquadHandoffRecord> handoffRecords = new ArrayList<>();
         Map<UUID, TriggerCandidate> byAgentId = new LinkedHashMap<>();
         List<MentionTarget> explicitTargets = new ArrayList<>();
         Map<UUID, String> runtimeNotices = new LinkedHashMap<>();
@@ -473,13 +557,375 @@ class CommentTriggerService {
 
         // @all is a notification. Only explicit agent and squad mentions schedule work.
         if (hasExplicitAgentOrSquad) {
-            return new ComputedPlan(new ArrayList<>(byAgentId.values()), explicitTargets, runtimeNotices);
+            List<TriggerCandidate> resolved = new ArrayList<>(byAgentId.values());
+            if (handoffAuthor != null) {
+                resolved = applyDirectSquadHandoff(
+                        actor, issue, handoffAuthor, resolved, explicitTargets, handoffRecords);
+            }
+            return new ComputedPlan(resolved, explicitTargets, runtimeNotices, handoffAuthor, handoffRecords);
         }
         if ("member".equals(actor.type())
                 && mentions.stream().anyMatch(m -> "member".equals(m.type()) || "all".equals(m.type()))) {
-            return new ComputedPlan(List.of(), explicitTargets);
+            return new ComputedPlan(List.of(), explicitTargets, Map.of(), handoffAuthor, handoffRecords);
+        }
+        if (!"member".equals(actor.type())) {
+            List<TriggerCandidate> agentFallback = agentCommentFallbackTriggers(
+                    actor, issue, parent, mentions, handoffAuthor, handoffRecords);
+            return new ComputedPlan(agentFallback, explicitTargets, Map.of(), handoffAuthor, handoffRecords);
         }
         return fallbackTriggers(actor, issue, parent, currentCommentId, explicitTargets);
+    }
+
+    private List<TriggerCandidate> agentCommentFallbackTriggers(
+            TriggerActor actor,
+            IssueRow issue,
+            CommentRow parent,
+            List<Mention> mentions,
+            SquadHandoffAuthor handoffAuthor,
+            List<SquadHandoffRecord> handoffRecords) {
+        if ("member".equals(actor.type())) {
+            return List.of();
+        }
+        UUID workspace = issue.workspaceId();
+        if (actor.isAgent() && parent != null && "agent".equals(parent.authorType()) && parent.deletedAt() == null) {
+            UUID historicalSquad = historicalLeaderSquadFromTask(parent.sourceTaskId(), parent.authorId());
+            if (isGuestLeaderReply(actor, issue, parent, historicalSquad)) {
+                UUID activeGuestSquad = resolveLeaderSquadFromTask(workspace, parent.sourceTaskId(), parent.authorId());
+                if (activeGuestSquad == null) {
+                    return List.of();
+                }
+                CandidateAgent guestLeader = loadCandidateAgent(workspace, parent.authorId());
+                return isFallbackRunnable(actor, workspace, guestLeader)
+                        ? List.of(new TriggerCandidate(guestLeader, "thread_parent", activeGuestSquad, false))
+                        : List.of();
+            }
+        }
+        boolean memberHandoff = handoffAuthor != null && !handoffAuthor.isLeader();
+        if (memberHandoff) {
+            UUID humanId = firstMemberMention(mentions);
+            if (humanId != null) {
+                handoffRecords.add(new SquadHandoffRecord("human", "member", humanId, 0, "", null));
+                return List.of();
+            }
+        }
+        TriggerCandidate assignedLeader = routeAssignedSquadLeaderFallback(actor, issue);
+        if (assignedLeader != null) {
+            if (memberHandoff) {
+                handoffRecords.add(new SquadHandoffRecord(
+                        "leader", "agent", assignedLeader.agent().id(), 0, "", assignedLeader.agent().id()));
+            }
+            return List.of(assignedLeader);
+        }
+        return List.of();
+    }
+
+    private TriggerCandidate routeAssignedSquadLeaderFallback(TriggerActor actor, IssueRow issue) {
+        if (issue.triageState() != null || issue.assigneeId() == null || !"squad".equals(issue.assigneeType())) {
+            return null;
+        }
+        UUID workspace = issue.workspaceId();
+        UUID squad = issue.assigneeId();
+        UUID agentId = squadLeader(workspace, squad);
+        if (actor.isAgent() && actor.id().equals(agentId) && suppressLeader(issue.id(), agentId, squad)) {
+            return null;
+        }
+        CandidateAgent agent = loadCandidateAgent(workspace, agentId);
+        return isFallbackRunnable(actor, workspace, agent)
+                ? new TriggerCandidate(agent, "issue_assignee", squad, false)
+                : null;
+    }
+
+    private SquadHandoffAuthor directSquadHandoffAuthor(TriggerActor actor, IssueRow issue) {
+        if (!actor.isAgent()
+                || actor.sourceTaskId() == null
+                || !"squad".equals(issue.assigneeType())
+                || issue.assigneeId() == null) {
+            return null;
+        }
+        record SquadContext(UUID id, UUID leaderId, String handoffMode, boolean archived) {}
+        SquadContext squad = jdbc.sql("""
+                SELECT id, leader_id, handoff_mode, (archived_at IS NOT NULL) AS archived
+                FROM squad
+                WHERE id = ? AND workspace_id = ?
+                """)
+                .params(issue.assigneeId(), issue.workspaceId())
+                .query((rs, i) -> new SquadContext(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("leader_id", UUID.class),
+                        rs.getString("handoff_mode"),
+                        rs.getBoolean("archived")))
+                .optional()
+                .orElse(null);
+        if (squad == null || squad.archived() || !"direct".equals(squad.handoffMode())) {
+            return null;
+        }
+        record AuthorTask(UUID agentId, UUID issueId, boolean isLeaderTask, UUID squadId) {}
+        AuthorTask task = jdbc.sql("""
+                SELECT agent_id, issue_id, is_leader_task, squad_id
+                FROM agent_task_queue
+                WHERE id = ?
+                """)
+                .param(actor.sourceTaskId())
+                .query((rs, i) -> new AuthorTask(
+                        rs.getObject("agent_id", UUID.class),
+                        rs.getObject("issue_id", UUID.class),
+                        rs.getBoolean("is_leader_task"),
+                        rs.getObject("squad_id", UUID.class)))
+                .optional()
+                .orElse(null);
+        if (task == null
+                || task.agentId() == null
+                || !task.agentId().equals(actor.id())
+                || !issue.id().equals(task.issueId())) {
+            return null;
+        }
+        if (task.agentId().equals(squad.leaderId())) {
+            if (!task.isLeaderTask() || !squad.id().equals(task.squadId())) {
+                return null;
+            }
+            return new SquadHandoffAuthor(squad.id(), squad.leaderId(), task.agentId(), true);
+        }
+        if (task.isLeaderTask() || !isSquadAgentMember(squad.id(), squad.leaderId(), task.agentId())) {
+            return null;
+        }
+        return new SquadHandoffAuthor(squad.id(), squad.leaderId(), task.agentId(), false);
+    }
+
+    private boolean isSquadAgentMember(UUID squadId, UUID leaderId, UUID agentId) {
+        if (agentId == null || agentId.equals(leaderId)) {
+            return false;
+        }
+        return Boolean.TRUE.equals(jdbc.sql(IS_SQUAD_MEMBER)
+                .param("squad_id", squadId)
+                .param("member_type", "agent")
+                .param("member_id", agentId)
+                .query(Boolean.class)
+                .optional()
+                .orElse(false));
+    }
+
+    private record HandoffHistoryRow(UUID actorId, String detailsJson) {}
+
+    private List<HandoffHistoryRow> loadRecentSquadHandoffs(UUID issueId) {
+        return jdbc.sql(LIST_RECENT_SQUAD_HANDOFFS)
+                .param("issue_id", issueId)
+                .param("row_limit", SQUAD_HANDOFF_HISTORY_LIMIT)
+                .query((rs, i) -> new HandoffHistoryRow(
+                        rs.getObject("actor_id", UUID.class),
+                        rs.getString("details")))
+                .list();
+    }
+
+    private List<TriggerCandidate> applyDirectSquadHandoff(
+            TriggerActor actor,
+            IssueRow issue,
+            SquadHandoffAuthor author,
+            List<TriggerCandidate> triggers,
+            List<MentionTarget> targets,
+            List<SquadHandoffRecord> handoffRecords) {
+        if (author.isLeader()) {
+            for (TriggerCandidate trigger : triggers) {
+                if (isSquadAgentMember(author.squadId(), author.leaderId(), trigger.agent().id())) {
+                    handoffRecords.add(new SquadHandoffRecord(
+                            "dispatch", "agent", trigger.agent().id(), 0, "", trigger.agent().id()));
+                }
+            }
+            return triggers;
+        }
+
+        List<HandoffHistoryRow> history = null;
+        long memberHandoffsToday = -1L;
+        String redirect = "";
+        List<TriggerCandidate> kept = new ArrayList<>(triggers.size());
+
+        for (TriggerCandidate trigger : triggers) {
+            if (!"mention_agent".equals(trigger.source())
+                    || trigger.agent().id().equals(author.agentId())
+                    || !isSquadAgentMember(author.squadId(), author.leaderId(), trigger.agent().id())) {
+                kept.add(trigger);
+                continue;
+            }
+            if (history == null) {
+                history = loadRecentSquadHandoffs(issue.id());
+            }
+            int round = squadHandoffRound(history, author.agentId(), trigger.agent().id());
+            String reason = "";
+            if (round > SQUAD_HANDOFF_ROUND_LIMIT) {
+                reason = "round_limit";
+            } else {
+                if (memberHandoffsToday < 0L) {
+                    memberHandoffsToday = jdbc.sql(COUNT_SQUAD_MEMBER_HANDOFFS_SINCE)
+                            .param(
+                                    "since",
+                                    Instant.now().minus(Duration.ofHours(24)).atOffset(ZoneOffset.UTC),
+                                    Types.TIMESTAMP_WITH_TIMEZONE)
+                            .param("issue_id", issue.id())
+                            .query(Long.class)
+                            .optional()
+                            .orElse(0L);
+                }
+                if (memberHandoffsToday >= SQUAD_HANDOFF_DAILY_LIMIT) {
+                    reason = "daily_limit";
+                }
+            }
+            if (reason.isEmpty()) {
+                handoffRecords.add(new SquadHandoffRecord(
+                        "member", "agent", trigger.agent().id(), round, "", trigger.agent().id()));
+                kept.add(trigger);
+                memberHandoffsToday++;
+                continue;
+            }
+            if (redirect.isEmpty()) {
+                redirect = reason;
+            }
+            UUID blockedAgentId = trigger.agent().id();
+            for (int i = 0; i < targets.size(); i++) {
+                MentionTarget t = targets.get(i);
+                if (blockedAgentId.equals(t.execAgentId())) {
+                    targets.set(i, new MentionTarget(
+                            t.targetType(), t.targetId(), null, "blocked", "handed_to_leader"));
+                }
+            }
+        }
+
+        if (redirect.isEmpty()) {
+            for (TriggerCandidate trigger : kept) {
+                if ("mention_agent".equals(trigger.source()) && author.leaderId().equals(trigger.agent().id())) {
+                    handoffRecords.add(new SquadHandoffRecord(
+                            "leader", "agent", author.leaderId(), 0, "", author.leaderId()));
+                    break;
+                }
+            }
+            return kept;
+        }
+
+        for (TriggerCandidate trigger : kept) {
+            if (author.leaderId().equals(trigger.agent().id())) {
+                handoffRecords.add(new SquadHandoffRecord(
+                        "leader", "agent", author.leaderId(), 0, redirect, author.leaderId()));
+                return kept;
+            }
+        }
+
+        TriggerCandidate leader = routeAssignedSquadLeaderFallback(actor, issue);
+        if (leader != null) {
+            kept.add(leader);
+            handoffRecords.add(new SquadHandoffRecord(
+                    "leader", "agent", author.leaderId(), 0, redirect, author.leaderId()));
+        }
+        return kept;
+    }
+
+    private int squadHandoffRound(List<HandoffHistoryRow> history, UUID from, UUID to) {
+        int round = 1;
+        String fromStr = from.toString();
+        String toStr = to.toString();
+        for (HandoffHistoryRow row : history) {
+            if (row.detailsJson() == null) {
+                break;
+            }
+            try {
+                JsonNode details = json.readTree(row.detailsJson());
+                if (!"member".equals(details.path("kind").asText(""))) {
+                    break;
+                }
+                String rowFrom = row.actorId() == null ? "" : row.actorId().toString();
+                String rowTo = details.path("to_id").asText("");
+                if (fromStr.equals(rowFrom) && toStr.equals(rowTo)) {
+                    round++;
+                } else if (!toStr.equals(rowFrom) || !fromStr.equals(rowTo)) {
+                    return round;
+                }
+            } catch (Exception e) {
+                break;
+            }
+        }
+        return round;
+    }
+
+    private void recordSquadHandoffs(
+            IssueRow issue,
+            CommentRow comment,
+            SquadHandoffAuthor author,
+            List<SquadHandoffRecord> records,
+            Map<UUID, DispatchResult> enqueued) {
+        if (author == null || records == null || records.isEmpty()) {
+            return;
+        }
+        List<HandoffHistoryRow> history;
+        try {
+            history = loadRecentSquadHandoffs(issue.id());
+        } catch (DataAccessException e) {
+            return;
+        }
+        String commentId = comment.id().toString();
+        for (HandoffHistoryRow row : history) {
+            if (row.detailsJson() == null) {
+                continue;
+            }
+            try {
+                JsonNode d = json.readTree(row.detailsJson());
+                if (commentId.equals(d.path("comment_id").asText(""))) {
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        for (SquadHandoffRecord rec : records) {
+            if (rec.agentId() != null) {
+                DispatchResult res = enqueued.get(rec.agentId());
+                if (res == null || "blocked".equals(res.status())) {
+                    continue;
+                }
+            }
+            Map<String, String> details = new LinkedHashMap<>();
+            details.put("squad_id", author.squadId().toString());
+            details.put("comment_id", commentId);
+            details.put("kind", rec.kind());
+            details.put("to_type", rec.toType());
+            details.put("to_id", rec.toId().toString());
+            if (rec.round() > 1) {
+                details.put("round", Integer.toString(rec.round()));
+            }
+            if (rec.reason() != null && !rec.reason().isEmpty()) {
+                details.put("reason", rec.reason());
+            }
+            actors.recordActivity(
+                    issue.workspaceId(), issue.id(), "agent", author.agentId(), SQUAD_HANDOFF_ACTION, details);
+        }
+    }
+
+    private static UUID firstMemberMention(List<Mention> mentions) {
+        for (Mention m : mentions) {
+            if (!"member".equals(m.type())) {
+                continue;
+            }
+            UUID parsed = ReadContext.parseId(m.id());
+            if (parsed != null) {
+                return parsed;
+            }
+        }
+        return null;
+    }
+
+    private static boolean commentMentionsAllRefused(
+            List<MentionTarget> targets,
+            List<CommentTriggerOutcome> outcomes,
+            Map<UUID, DispatchResult> enqueued) {
+        if (targets.isEmpty() || outcomes.size() != targets.size()) {
+            return false;
+        }
+        for (DispatchResult res : enqueued.values()) {
+            if (!"blocked".equals(res.status())) {
+                return false;
+            }
+        }
+        for (CommentTriggerOutcome outcome : outcomes) {
+            if (!"blocked".equals(outcome.status())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private ComputedPlan fallbackTriggers(
@@ -611,6 +1057,21 @@ class CommentTriggerService {
                 .optional()
                 .orElse(null);
         return agentId.equals(leader) ? issue.assigneeId() : null;
+    }
+
+    private UUID historicalLeaderSquadFromTask(UUID sourceTaskId, UUID authorId) {
+        if (sourceTaskId == null || authorId == null) {
+            return null;
+        }
+        return jdbc.sql("""
+                SELECT squad_id
+                FROM agent_task_queue
+                WHERE id = ? AND is_leader_task = TRUE AND squad_id IS NOT NULL AND agent_id = ?
+                """)
+                .params(sourceTaskId, authorId)
+                .query(UUID.class)
+                .optional()
+                .orElse(null);
     }
 
     private UUID resolveLeaderSquadFromTask(UUID workspaceId, UUID sourceTaskId, UUID agentId) {

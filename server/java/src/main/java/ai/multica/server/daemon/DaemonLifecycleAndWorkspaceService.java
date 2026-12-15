@@ -15,6 +15,7 @@ import ai.multica.server.daemon.RuntimeRedisStores.LocalSkillImportEnvelope;
 import ai.multica.server.daemon.RuntimeRedisStores.LocalSkillImportView;
 import ai.multica.server.daemon.RuntimeRedisStores.SkillImportConflictView;
 import ai.multica.server.daemon.RuntimeRedisStores.UpdateView;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -250,41 +251,11 @@ public class DaemonLifecycleAndWorkspaceService {
             }
             String metaJson = meta.toString();
 
-            RuntimeRow upserted;
+            record UpsertedRuntime(RuntimeRow row, boolean inserted) {}
+            UpsertedRuntime upsertOutcome;
             if (entry.profile_id() == null || entry.profile_id().isBlank()) {
-                upserted = jdbc.sql(UPSERT_RUNTIME)
-                        .param("workspace_id", workspaceId)
-                        .param("daemon_id", daemonId)
-                        .param("name", name)
-                        .param("runtime_mode", mode)
-                        .param("provider", provider)
-                        .param("status", status)
-                        .param("device_info", deviceInfo)
-                        .param("metadata", metaJson, Types.OTHER)
-                        .param("owner_id", ownerId, Types.OTHER)
-                        .param("required_owner_id", requiredOwnerId, Types.OTHER)
-                        .query((rs, i) -> RuntimeRow.fromResultSet(rs))
-                        .optional()
-                        .orElse(null);
-                if (upserted == null) {
-                    throw new DaemonApiException(409, "daemon_id belongs to another workspace member");
-                }
-            } else {
-                UUID profileId = UUID.fromString(entry.profile_id().strip());
-                upserted = requiresNewTx.execute(tx -> {
-                    RuntimeProfileRow profile = jdbc.sql(LOCK_PROFILE_FOR_REG)
-                            .param("id", profileId)
-                            .param("workspace_id", workspaceId)
-                            .query((rs, i) -> RuntimeProfileRow.fromResultSet(rs))
-                            .optional()
-                            .orElse(null);
-                    if (profile == null || !profile.enabled()) {
-                        return null;
-                    }
-                    if (!profileAllowsDaemon(workspaceId, profile, daemonId)) {
-                        return null;
-                    }
-                    RuntimeRow row = jdbc.sql(UPSERT_RUNTIME_WITH_PROFILE)
+                try {
+                    upsertOutcome = jdbc.sql(UPSERT_RUNTIME)
                             .param("workspace_id", workspaceId)
                             .param("daemon_id", daemonId)
                             .param("name", name)
@@ -294,24 +265,75 @@ public class DaemonLifecycleAndWorkspaceService {
                             .param("device_info", deviceInfo)
                             .param("metadata", metaJson, Types.OTHER)
                             .param("owner_id", ownerId, Types.OTHER)
-                            .param("profile_id", profileId)
                             .param("required_owner_id", requiredOwnerId, Types.OTHER)
-                            .query((rs, i) -> RuntimeRow.fromResultSet(rs))
+                            .query((rs, i) -> new UpsertedRuntime(RuntimeRow.fromResultSet(rs), rs.getBoolean("inserted")))
                             .optional()
                             .orElse(null);
-                    if (row == null) {
-                        throw new DaemonApiException(409, "daemon_id belongs to another workspace member");
-                    }
-                    return row;
-                });
-                if (upserted == null) {
+                } catch (DataAccessException e) {
+                    BusinessEvent.RUNTIME_FAILED.record(events, "local", provider, "registration_failed", "true");
+                    throw e;
+                }
+                if (upsertOutcome == null) {
+                    throw new DaemonApiException(409, "daemon_id belongs to another workspace member");
+                }
+            } else {
+                UUID profileId = UUID.fromString(entry.profile_id().strip());
+                try {
+                    upsertOutcome = requiresNewTx.execute(tx -> {
+                        RuntimeProfileRow profile = jdbc.sql(LOCK_PROFILE_FOR_REG)
+                                .param("id", profileId)
+                                .param("workspace_id", workspaceId)
+                                .query((rs, i) -> RuntimeProfileRow.fromResultSet(rs))
+                                .optional()
+                                .orElse(null);
+                        if (profile == null || !profile.enabled()) {
+                            return null;
+                        }
+                        if (!profileAllowsDaemon(workspaceId, profile, daemonId)) {
+                            return null;
+                        }
+                        UpsertedRuntime row = jdbc.sql(UPSERT_RUNTIME_WITH_PROFILE)
+                                .param("workspace_id", workspaceId)
+                                .param("daemon_id", daemonId)
+                                .param("name", name)
+                                .param("runtime_mode", mode)
+                                .param("provider", provider)
+                                .param("status", status)
+                                .param("device_info", deviceInfo)
+                                .param("metadata", metaJson, Types.OTHER)
+                                .param("owner_id", ownerId, Types.OTHER)
+                                .param("profile_id", profileId)
+                                .param("required_owner_id", requiredOwnerId, Types.OTHER)
+                                .query((rs, i) -> new UpsertedRuntime(RuntimeRow.fromResultSet(rs), rs.getBoolean("inserted")))
+                                .optional()
+                                .orElse(null);
+                        if (row == null) {
+                            throw new DaemonApiException(409, "daemon_id belongs to another workspace member");
+                        }
+                        return row;
+                    });
+                } catch (DataAccessException e) {
+                    BusinessEvent.RUNTIME_FAILED.record(events, "local", provider, "registration_failed", "true");
+                    throw e;
+                }
+                if (upsertOutcome == null) {
                     continue;
                 }
             }
 
+            RuntimeRow upserted = upsertOutcome.row();
+            boolean inserted = upsertOutcome.inserted();
+
             // Inherit shared machine custom_name if not yet named
             if (upserted.customName() == null || upserted.customName().isEmpty()) {
                 upserted = maybeInheritMachineCustomName(upserted);
+            }
+
+            if (inserted) {
+                BusinessEvent.RUNTIME_REGISTERED.record(events, "local", upserted.provider());
+                if ("online".equals(upserted.status())) {
+                    BusinessEvent.RUNTIME_READY.record(events, "local", upserted.provider());
+                }
             }
 
             // Merge legacy daemon IDs if supplied (built-in runtimes)
@@ -582,6 +604,7 @@ public class DaemonLifecycleAndWorkspaceService {
                             .param("offline_reason", reason.toString(), Types.OTHER).update();
                 }
                 stores.forgetLiveness(rt.id());
+                BusinessEvent.RUNTIME_OFFLINE.record(events, "local", rt.provider());
                 affected.add(rt.workspaceId());
             } catch (DataAccessException error) {
                 org.slf4j.LoggerFactory.getLogger(DaemonLifecycleAndWorkspaceService.class)

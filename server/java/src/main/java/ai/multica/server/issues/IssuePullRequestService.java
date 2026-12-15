@@ -4,7 +4,6 @@ import ai.multica.server.channels.GitHubSnapshotRefresh;
 import ai.multica.server.issues.IssueActorSupport.Actor;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
 import ai.multica.server.issues.IssueWakeupSupport.CancelledWakeupTask;
-import ai.multica.server.issues.IssueWorkflowSupport.WorkflowDefinition;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.reads.WorkspaceEvent;
@@ -13,6 +12,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
 import java.net.URI;
 import java.sql.Array;
 import java.sql.ResultSet;
@@ -28,10 +28,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.springframework.core.env.Environment;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Service;
@@ -54,7 +57,11 @@ class IssuePullRequestService {
 
     private static final String LIST_PR_SUMMARIES = GITHUB_SQL.statement("ListIssuePullRequestSummaries");
     private static final String LIST_PRS_BY_ISSUE = GITHUB_SQL.statement("ListPullRequestsByIssue");
+    private static final String LINK_PR_MANUALLY =
+            GITHUB_SQL.statement("LinkIssueToPullRequestManually", "issue_id", "pull_request_id");
     private static final String LIST_VCS_PRS_BY_ISSUE = VCS_SQL.statement("ListVCSPullRequestsByIssue", "issue_id");
+    private static final String LINK_VCS_PR_MANUALLY =
+            VCS_SQL.statement("LinkIssueToVCSPullRequestManually", "issue_id", "pull_request_id");
     private static final String GET_PR_AUTO_DISABLED =
             PR_AUTO_SQL.statement("GetIssuePRAutoCompleteDisabled", "issue_id");
     private static final String SET_PR_AUTO_DISABLED = PR_AUTO_SQL.statement(
@@ -86,6 +93,7 @@ class IssuePullRequestService {
     private final IssueWorkflowSupport workflows;
     private final IssueWakeupSupport wakeups;
     private final GitHubSnapshotRefresh snapshots;
+    private final boolean vcsEnabled;
 
     IssuePullRequestService(
             JdbcClient jdbc,
@@ -95,7 +103,8 @@ class IssuePullRequestService {
             IssueDomainProjection projection,
             IssueWorkflowSupport workflows,
             IssueWakeupSupport wakeups,
-            GitHubSnapshotRefresh snapshots) {
+            GitHubSnapshotRefresh snapshots,
+            Environment env) {
         this.jdbc = jdbc;
         this.transactions = transactions;
         this.json = json;
@@ -104,6 +113,7 @@ class IssuePullRequestService {
         this.workflows = workflows;
         this.wakeups = wakeups;
         this.snapshots = snapshots;
+        this.vcsEnabled = "true".equalsIgnoreCase(env.getProperty("MULTICA_VCS_INTEGRATION_ENABLED", "").strip());
     }
 
     record IssuePullRequestSummaryView(
@@ -135,10 +145,10 @@ class IssuePullRequestService {
             String prCreatedAt,
             String prUpdatedAt,
             String mergeableState,
-            Boolean snapshotAvailable,
-            @JsonInclude(JsonInclude.Include.NON_NULL) String mergeable,
-            @JsonInclude(JsonInclude.Include.NON_NULL) String mergeStateStatus,
-            @JsonInclude(JsonInclude.Include.NON_NULL) String checksRollup,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean snapshotAvailable,
+            String mergeable,
+            String mergeStateStatus,
+            String checksRollup,
             String checksConclusion,
             long checksTotal,
             long checksPassed,
@@ -146,7 +156,7 @@ class IssuePullRequestService {
             long checksRunning,
             long checksPending,
             List<String> failedCheckNames,
-            @JsonInclude(JsonInclude.Include.NON_NULL) String snapshotFetchedAt,
+            String snapshotFetchedAt,
             boolean snapshotStale,
             long additions,
             long deletions,
@@ -160,7 +170,7 @@ class IssuePullRequestService {
             boolean workspaceEnabled,
             String targetStatus) {}
 
-    record PrAutoLinkResponse(boolean connected, String prefix) {}
+    record PrAutoLinkResponse(boolean active, @JsonInclude(JsonInclude.Include.NON_EMPTY) String reason) {}
 
     record IssuePullRequestsEnvelope(
             List<PullRequestCardView> pullRequests,
@@ -219,7 +229,8 @@ class IssuePullRequestService {
                 .list());
         cards.sort(Comparator.comparing(PullRequestCardView::prCreatedAt, Comparator.nullsLast(Comparator.reverseOrder())));
 
-        AutoCompleteDecision decision = decideAutoComplete(issue);
+        JsonNode settings = workspaceSettings(issue.workspaceId());
+        AutoCompleteDecision decision = decideAutoComplete(issue, settings);
         PrAutoCompleteResponse autoComplete = new PrAutoCompleteResponse(
                 decision.state(),
                 decision.prs().stream().map(p -> p.id().toString()).toList(),
@@ -227,16 +238,28 @@ class IssuePullRequestService {
                 !decision.targetStatus().isEmpty(),
                 decision.targetStatus().isEmpty() ? "none" : decision.targetStatus());
 
-        boolean connected = Boolean.TRUE.equals(jdbc.sql("""
-                SELECT EXISTS (SELECT 1 FROM github_installation WHERE workspace_id = ?)
-                    OR EXISTS (SELECT 1 FROM vcs_connection WHERE workspace_id = ?)
-                """)
-                .params(issue.workspaceId(), issue.workspaceId())
-                .query(Boolean.class)
-                .single());
-        PrAutoLinkResponse autoLink = new PrAutoLinkResponse(connected, prefix);
-
+        PrAutoLinkResponse autoLink;
+        try {
+            autoLink = autoLinkStatus(issue.workspaceId(), settings);
+        } catch (DataAccessException failure) {
+            // Connection status is informational. The cards and decision remain usable.
+            autoLink = null;
+        }
         return new IssuePullRequestsEnvelope(cards, autoComplete, autoLink);
+    }
+
+    private PrAutoLinkResponse autoLinkStatus(UUID workspace, JsonNode settings) {
+        if (vcsEnabled && jdbc.sql("SELECT EXISTS (SELECT 1 FROM vcs_connection WHERE workspace_id=?)")
+                .param(workspace).query(Boolean.class).single()) {
+            return new PrAutoLinkResponse(true, "");
+        }
+        if (!jdbc.sql("SELECT EXISTS (SELECT 1 FROM github_installation WHERE workspace_id=?)")
+                .param(workspace).query(Boolean.class).single()) {
+            return new PrAutoLinkResponse(false, "no_integration");
+        }
+        boolean enabled = settings.path("github_enabled").asBoolean(true)
+                && settings.path("github_auto_link_prs_enabled").asBoolean(true);
+        return new PrAutoLinkResponse(enabled, enabled ? "" : "disabled");
     }
 
     // =========================================================================
@@ -260,24 +283,11 @@ class IssuePullRequestService {
         }
 
         Actor actor = actors.resolveActor(request, ctx);
-        int inserted;
-        if (pr.github()) {
-            inserted = jdbc.sql("""
-                    INSERT INTO issue_pull_request (issue_id, pull_request_id, linked_by_type, linked_by_id)
-                    VALUES (?, ?, 'member', ?)
-                    ON CONFLICT (issue_id, pull_request_id) DO NOTHING
-                    """)
-                    .params(issue.id(), pr.id(), actor.id())
-                    .update();
-        } else {
-            inserted = jdbc.sql("""
-                    INSERT INTO issue_vcs_pull_request (issue_id, pull_request_id, linked_by_type, linked_by_id)
-                    VALUES (?, ?, 'member', ?)
-                    ON CONFLICT (issue_id, pull_request_id) DO NOTHING
-                    """)
-                    .params(issue.id(), pr.id(), actor.id())
-                    .update();
-        }
+        int inserted = jdbc.sql(pr.github() ? LINK_PR_MANUALLY : LINK_VCS_PR_MANUALLY)
+                .param("issue_id", issue.id())
+                .param("pull_request_id", pr.id())
+                .param("linked_by_id", actor.id(), Types.OTHER)
+                .update();
         jdbc.sql(DELETE_PR_EXCLUSION)
                 .param("issue_id", issue.id())
                 .param("pull_request_id", pr.id())
@@ -355,9 +365,18 @@ class IssuePullRequestService {
     IssuePullRequestsEnvelope setIssuePrAutoComplete(
             HttpServletRequest request, ReadContext ctx, String issueKey) {
         IssueRow issue = projection.loadIssueOrThrow(ctx, issueKey);
-        SetPrAutoCompleteInput in =
-                IssueJsonSupport.readBody(request, 4_096, SetPrAutoCompleteInput.class);
-        if (in.disabled() == null) {
+        byte[] raw = IssueJsonSupport.readBoundedBytes(
+                request, 4_096, "request body too large; put long content in an attachment");
+        if (raw.length == 0) {
+            throw IssueApiException.badRequest("disabled is required");
+        }
+        SetPrAutoCompleteInput in;
+        try {
+            in = IssueJsonSupport.STRICT_MAPPER.readerFor(SetPrAutoCompleteInput.class).readValue(raw);
+        } catch (IOException e) {
+            throw IssueApiException.badRequest("disabled is required");
+        }
+        if (in == null || in.disabled() == null) {
             throw IssueApiException.badRequest("disabled is required");
         }
         Actor actor = actors.resolveActor(request, ctx);
@@ -384,13 +403,6 @@ class IssuePullRequestService {
                     Map.of("disabled", in.disabled()));
         }
         publishPullRequestsChanged(issue.workspaceId(), issue.id());
-        if (!in.disabled()) {
-            maybeAutoCompleteIssue(issue.workspaceId(), issue.id());
-            IssueRow refreshed = projection.loadRawIssueInWorkspace(issue.workspaceId(), issue.id());
-            if (refreshed != null) {
-                issue = refreshed;
-            }
-        }
         return buildIssuePullRequestsEnvelope(ctx, issue);
     }
 
@@ -408,7 +420,7 @@ class IssuePullRequestService {
         if (issue == null) {
             return;
         }
-        AutoCompleteDecision d = decideAutoComplete(issue);
+        AutoCompleteDecision d = decideAutoComplete(issue, workspaceSettings(issue.workspaceId()));
         if (!"all_merged".equals(d.state()) || d.targetStatus().isEmpty()) {
             return;
         }
@@ -459,12 +471,12 @@ class IssuePullRequestService {
                 new WorkspaceEvent("issue:updated", workspaceId, "system", null, payload, null));
     }
 
-    private AutoCompleteDecision decideAutoComplete(IssueRow issue) {
+    private AutoCompleteDecision decideAutoComplete(IssueRow issue, JsonNode settings) {
         boolean issueDisabled = Boolean.TRUE.equals(jdbc.sql(GET_PR_AUTO_DISABLED)
                 .param("issue_id", issue.id())
                 .query(Boolean.class)
                 .single());
-        String target = resolveWorkspacePrMergeStatus(issue.workspaceId());
+        String target = resolveWorkspacePrMergeStatus(issue.workspaceId(), settings);
 
         List<LinkedPrState> linked = jdbc.sql(LIST_LINKED_PR_STATES)
                 .param("issue_id", issue.id())
@@ -478,24 +490,25 @@ class IssuePullRequestService {
         if (linked.isEmpty()) {
             return new AutoCompleteDecision("none", target, List.of(), issueDisabled);
         }
+        if (workflows.isTerminalStatus(issue.workspaceId(), issue.status())) {
+            return new AutoCompleteDecision("terminal", target, List.of(), issueDisabled);
+        }
+        if (issue.triageState() != null) {
+            return new AutoCompleteDecision("triage", target, List.of(), issueDisabled);
+        }
         if (target.isEmpty()) {
             return new AutoCompleteDecision("workspace_disabled", "", List.of(), issueDisabled);
         }
         if (issueDisabled) {
             return new AutoCompleteDecision("issue_disabled", target, List.of(), true);
         }
-        if (issue.triageState() != null && !issue.triageState().isEmpty()) {
-            return new AutoCompleteDecision("triage", target, List.of(), false);
+
+        var wf = issue.projectId() == null ? null : workflows.loadProjectWorkflow(issue.workspaceId(), issue.projectId());
+        if (wf != null && !wf.hasStatus(target)) {
+            return new AutoCompleteDecision("not_in_workflow", target, List.of(), false);
         }
         if (target.equals(issue.status())) {
             return new AutoCompleteDecision("at_target", target, List.of(), false);
-        }
-        if (workflows.isTerminalStatus(issue.workspaceId(), issue.status())) {
-            return new AutoCompleteDecision("terminal", target, List.of(), false);
-        }
-        WorkflowDefinition wf = workflows.loadProjectWorkflow(issue.workspaceId(), issue.projectId());
-        if (wf != null && !wf.isDefault() && !wf.steps().isEmpty() && !wf.hasStatus(target)) {
-            return new AutoCompleteDecision("not_in_workflow", target, List.of(), false);
         }
 
         List<LinkedPrState> waiting = new ArrayList<>();
@@ -503,7 +516,7 @@ class IssuePullRequestService {
         for (LinkedPrState pr : linked) {
             if ("open".equals(pr.state()) || "draft".equals(pr.state())) {
                 waiting.add(pr);
-            } else if (!"merged".equals(pr.state())) {
+            } else if ("closed".equals(pr.state())) {
                 closedUnmerged.add(pr);
             }
         }
@@ -516,39 +529,30 @@ class IssuePullRequestService {
         return new AutoCompleteDecision("all_merged", target, linked, false);
     }
 
-    private String resolveWorkspacePrMergeStatus(UUID workspaceId) {
+    private JsonNode workspaceSettings(UUID workspaceId) {
         String raw = jdbc.sql("SELECT settings::text FROM workspace WHERE id = ?")
-                .param(workspaceId)
-                .query(String.class)
-                .optional()
-                .orElse(null);
-        if (raw == null || raw.isBlank()) {
-            return "done";
-        }
+                .param(workspaceId).query(String.class).optional().orElse("{}");
         try {
-            JsonNode s = json.readTree(raw);
-            if (!s.isObject()) {
-                return "";
-            }
-            if (s.hasNonNull("pr_merge_status")) {
-                String val = s.get("pr_merge_status").asText("").strip().toLowerCase(Locale.ROOT);
-                if (val.isEmpty() || "none".equals(val)) {
-                    return "";
-                }
-                try {
-                    return workflows.resolveActiveStatusOrThrow(workspaceId, val).key();
-                } catch (IssueApiException e) {
-                    return "";
-                }
-            }
-            if (s.has("pr_auto_complete_enabled") && !s.get("pr_auto_complete_enabled").isNull()) {
-                JsonNode legacy = s.get("pr_auto_complete_enabled");
-                return (legacy.isBoolean() && legacy.booleanValue()) ? "done" : "";
-            }
-            return "done";
-        } catch (JsonProcessingException e) {
-            return "";
+            return json.readTree(raw);
+        } catch (JsonProcessingException ignored) {
+            return json.createObjectNode();
         }
+    }
+
+    private String resolveWorkspacePrMergeStatus(UUID workspaceId, JsonNode settings) {
+        if (!settings.hasNonNull("pr_merge_status")) {
+            JsonNode legacy = settings.get("pr_auto_complete_enabled");
+            return legacy == null || legacy.isNull() || legacy.booleanValue() ? "done" : "";
+        }
+        String key = settings.path("pr_merge_status").asText("").strip().toLowerCase(Locale.ROOT);
+        if (key.isEmpty() || key.equals("none") || key.equals("blocked")) return "";
+        if (IssueWorkflowSupport.CANONICAL_STATUSES.contains(key)) {
+            return Set.of("done", "in_progress", "in_review").contains(key) ? key : "";
+        }
+        // Settings store stable keys. A display name must not silently select a different status.
+        var status = workflows.loadStatusCatalog(workspaceId, false).get(key);
+        if (status == null || status.archived()) return "";
+        return Set.of("started", "done").contains(status.category()) ? key : "";
     }
 
     private record ResolvedPr(
@@ -716,14 +720,14 @@ class IssuePullRequestService {
                 title,
                 state,
                 rs.getString("html_url"),
-                emptyToNull(branch),
-                emptyToNull(rs.getString("author_login")),
-                emptyToNull(rs.getString("author_avatar_url")),
+                branch,
+                rs.getString("author_login"),
+                rs.getString("author_avatar_url"),
                 ReadContext.timestamp(rs.getTimestamp("merged_at")),
                 ReadContext.timestamp(rs.getTimestamp("closed_at")),
                 ReadContext.timestamp(rs.getTimestamp("pr_created_at")),
                 ReadContext.timestamp(rs.getTimestamp("pr_updated_at")),
-                emptyToNull(rs.getString("mergeable_state")),
+                rs.getString("mergeable_state"),
                 snapshotAvailable,
                 snapshotAvailable ? lowerOrNull(rs.getString("api_mergeable")) : null,
                 snapshotAvailable ? lowerOrNull(rs.getString("api_merge_state_status")) : null,
@@ -762,15 +766,15 @@ class IssuePullRequestService {
                 title,
                 rs.getString("state"),
                 rs.getString("html_url"),
-                emptyToNull(branch),
-                emptyToNull(rs.getString("author_login")),
-                emptyToNull(rs.getString("author_avatar_url")),
+                branch,
+                rs.getString("author_login"),
+                rs.getString("author_avatar_url"),
                 ReadContext.timestamp(rs.getTimestamp("merged_at")),
                 ReadContext.timestamp(rs.getTimestamp("closed_at")),
                 ReadContext.timestamp(rs.getTimestamp("pr_created_at")),
                 ReadContext.timestamp(rs.getTimestamp("pr_updated_at")),
-                emptyToNull(rs.getString("mergeable_state")),
-                false,
+                null,
+                null,
                 null,
                 null,
                 null,
@@ -806,7 +810,7 @@ class IssuePullRequestService {
         if (text == null || identifier == null || identifier.isEmpty()) {
             return false;
         }
-        Pattern p = Pattern.compile("(?i)(?<![A-Z0-9])" + Pattern.quote(identifier) + "(?![0-9])");
+        Pattern p = Pattern.compile("(?i)(?<![A-Z0-9_])" + Pattern.quote(identifier) + "(?![A-Z0-9_])");
         return p.matcher(text).find();
     }
 
@@ -832,10 +836,6 @@ class IssuePullRequestService {
 
     private static String lowerOrNull(String s) {
         return (s == null || s.isEmpty()) ? null : s.toLowerCase(Locale.ROOT);
-    }
-
-    private static String emptyToNull(String s) {
-        return (s == null || s.isEmpty()) ? null : s;
     }
 
     private static List<String> readTextArray(Array arr) throws SQLException {

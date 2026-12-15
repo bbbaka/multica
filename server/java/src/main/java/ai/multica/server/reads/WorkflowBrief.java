@@ -96,7 +96,7 @@ record WorkflowBrief(
         return "";
     }
 
-    private String label(String status) {
+    String label(String status) {
         String name = name(status);
         return quote(name) + (name.equals(status) ? "" : " (" + status + ")");
     }

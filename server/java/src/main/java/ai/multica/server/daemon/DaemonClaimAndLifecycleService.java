@@ -15,6 +15,7 @@ import ai.multica.server.issues.CommentReconciliation;
 import ai.multica.server.issues.IssueWakeupDispatcher;
 import ai.multica.server.issues.QoderIssueLifecycle;
 import ai.multica.server.issues.TaskSupplementChanged;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.plugins.PluginActionService;
 import ai.multica.server.plugins.PluginException;
 import ai.multica.server.plugins.PluginManagementService;
@@ -81,6 +82,9 @@ public class DaemonClaimAndLifecycleService {
     private static final SqlcQueries CHAT_SUPP_SQL = SqlcQueries.load("chat_supplement.sql");
     private static final SqlcQueries ENV_SQL = SqlcQueries.load("issue_environment.sql");
     private static final SqlcQueries CHAT_SQL = SqlcQueries.load("chat.sql");
+    private static final SqlcQueries ISSUE_SQL = SqlcQueries.load("issue.sql");
+    private static final String MARK_ISSUE_FIRST_EXECUTED =
+            ISSUE_SQL.statement("MarkIssueFirstExecuted", "id");
 
     private static final String GET_AGENT_RUNTIMES = RUNTIME_SQL.statement("GetAgentRuntimes");
     private static final String GET_RUNTIME = RUNTIME_SQL.statement("GetAgentRuntime", "id");
@@ -94,8 +98,6 @@ public class DaemonClaimAndLifecycleService {
             AGENT_SQL.statement("CancelSupersededDeferredRetriesForRuntimes");
     private static final String PROMOTE_DEFERRED_FOR_RUNTIMES =
             AGENT_SQL.statement("PromoteDueDeferredTasksForRuntimes");
-    private static final String PROMOTE_DEFERRED_FOR_RUNTIME =
-            AGENT_SQL.statement("PromoteDueDeferredTasksForRuntime");
     private static final String RECOVER_UNDELIVERED_DISPATCHED =
             AGENT_SQL.statement("RecoverUndeliveredDispatchedTasks");
     private static final String RECLAIM_STALE_FOR_RUNTIMES =
@@ -904,15 +906,7 @@ public class DaemonClaimAndLifecycleService {
     }
 
     private void promoteDueDeferredForRuntime(RuntimeRow rt) {
-        jdbc.sql(CANCEL_SUPERSEDED_DEFERRED)
-                .param("runtime_ids", new SqlArrayValue("uuid", new Object[]{rt.id()}))
-                .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                .list();
-        List<TaskRecord> promoted = jdbc.sql(PROMOTE_DEFERRED_FOR_RUNTIME)
-                .param("runtime_id", rt.id())
-                .query((rs, i) -> TaskRecord.fromResultSet(rs))
-                .list();
-        for (TaskRecord p : promoted) {
+        for (TaskRecord p : taskQueueService.promoteDueTasks(rt.id())) {
             stores.bumpClaimVersion(rt.id());
             publishTaskLifecycleEvent(rt.workspaceId(), "task:queued", p, Map.of());
             wakeupBroadcaster.notifyTaskAvailable(rt.id(), p.agentId(), p.id());
@@ -2094,6 +2088,9 @@ public class DaemonClaimAndLifecycleService {
         stores.forgetReclaimHint(auth.runtime().id(), completed.id());
         stores.bumpClaimVersion(auth.runtime().id());
 
+        if (completed.issueId() != null) {
+            emitIssueExecutedOnFirstCompletion(completed);
+        }
         if (completed.issueId() != null && !outputText.isBlank()) {
             maybeSynthesizeFallbackAgentComment(auth.workspaceId(), completed, outputText);
         }
@@ -2106,6 +2103,34 @@ public class DaemonClaimAndLifecycleService {
         wakeupBroadcaster.notifyRuntimeMayHaveWork(auth.runtime().id());
 
         return hydrator.hydrateStatusResponse(completed, auth.workspaceId());
+    }
+
+    private void emitIssueExecutedOnFirstCompletion(TaskRecord completed) {
+        try {
+            boolean firstExecuted = jdbc.sql(MARK_ISSUE_FIRST_EXECUTED)
+                    .param("id", completed.issueId())
+                    .query((rs, i) -> true)
+                    .optional()
+                    .isPresent();
+            if (!firstExecuted) {
+                return;
+            }
+            String source = completed.autopilotRunId() != null ? "autopilot" : "manual";
+            if (!"autopilot".equals(source)) {
+                String originType = jdbc.sql("SELECT origin_type FROM issue WHERE id = ?")
+                        .param(completed.issueId())
+                        .query((rs, i) -> rs.getString("origin_type"))
+                        .optional()
+                        .orElse(null);
+                if ("autopilot".equals(originType)) {
+                    source = "autopilot";
+                }
+            }
+            BusinessEvent.ISSUE_EXECUTED.record(events, source);
+        } catch (DataAccessException e) {
+            org.slf4j.LoggerFactory.getLogger(DaemonClaimAndLifecycleService.class)
+                    .warn("Mark issue first executed failed for {} ({})", completed.issueId(), e.getClass().getSimpleName());
+        }
     }
 
     private void maybeSynthesizeFallbackAgentComment(UUID workspaceId, TaskRecord completed, String outputText) {

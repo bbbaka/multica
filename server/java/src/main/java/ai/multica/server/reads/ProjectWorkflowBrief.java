@@ -1,5 +1,6 @@
 package ai.multica.server.reads;
 
+import static ai.multica.server.reads.IssueWorkflowMutationsRules.quote;
 import static ai.multica.server.reads.IssueWorkflowMutationsRules.text;
 
 import ai.multica.server.reads.IssueWorkflowReads.Handler;
@@ -28,7 +29,7 @@ public final class ProjectWorkflowBrief {
 
     public record Result(String brief, boolean statusMap, boolean legacy, boolean stepMoved) {}
 
-    private record Actor(String type, UUID id) {
+    public record Actor(String type, UUID id) {
         boolean assigned() {
             return id != null && !text(type).isEmpty();
         }
@@ -39,62 +40,151 @@ public final class ProjectWorkflowBrief {
         }
     }
 
-    private record Project(String title, String workflow, boolean isDefault, String steps, String status,
-            String identifier, Actor assignee, Actor lead, Actor creator) {}
+    /** Only persisted workflows restrict the statuses an issue may take. */
+    public static final class Definition {
+        private final String name;
+        private final boolean isDefault;
+        private final List<Step> steps;
+        private final String project;
+        private final Actor lead;
+
+        Definition(String name, boolean isDefault, List<Step> steps, String project, Actor lead) {
+            this.name = name;
+            this.isDefault = isDefault;
+            this.steps = steps;
+            this.project = project;
+            this.lead = lead;
+        }
+
+        public String name() {
+            return name;
+        }
+
+        public boolean isDefault() {
+            return isDefault;
+        }
+
+        public List<String> statusKeys() {
+            return steps.stream().map(Step::statusKey).toList();
+        }
+
+        public boolean hasStatus(String key) {
+            return steps.stream().anyMatch(s -> s.statusKey().equals(key));
+        }
+
+        public boolean bindsRuns() {
+            return !isDefault || steps.stream().anyMatch(IssueWorkflowMutationsRules::handsOff);
+        }
+
+        public String invalidStatus(String key, boolean outside) {
+            String where = outside ? "the workflow " + quote(name) + " that issues outside a project use"
+                    : "this project's workflow " + quote(name);
+            return "status " + quote(key) + " is not part of " + where + "; use one of: " + String.join(", ", statusKeys());
+        }
+
+        public Actor target(String key, String creatorType, UUID creatorId) {
+            for (Step step : steps) {
+                if (step.statusKey().equals(key) && IssueWorkflowMutationsRules.handsOff(step)) {
+                    Actor target = resolve(step.handler(), new Actor(creatorType, creatorId));
+                    return target.assigned() ? target : null;
+                }
+            }
+            return null;
+        }
+
+        private Actor resolve(Handler handler, Actor creator) {
+            return switch (handler.type()) {
+                case "project_lead" -> lead;
+                case "creator" -> creator;
+                default -> new Actor(handler.type(), ReadContext.parseId(handler.id()));
+            };
+        }
+    }
+
+    private record Issue(String identifier, UUID project, String status, Actor assignee, Actor creator) {}
+
+    public Definition forProject(UUID workspace, UUID project) {
+        // A missing or deleted explicit workflow falls back to the workspace default.
+        record Row(String name, boolean isDefault, String steps, String title, Actor lead) {}
+        var row = jdbc.sql("""
+                SELECT f.name, f.steps, f.is_default, p.title, p.lead_type, p.lead_id
+                FROM issue_workflow f LEFT JOIN project p ON p.workspace_id=f.workspace_id AND p.id=:project
+                WHERE f.workspace_id=:workspace AND (f.id=p.workflow_id OR f.is_default)
+                ORDER BY (f.id=p.workflow_id) DESC LIMIT 1
+                """).param("workspace", workspace).param("project", project)
+                .query((rs, i) -> new Row(rs.getString("name"), rs.getBoolean("is_default"),
+                        rs.getString("steps"), rs.getString("title"),
+                        new Actor(rs.getString("lead_type"), rs.getObject("lead_id", UUID.class))))
+                .optional().orElse(null);
+        if (row == null) return null;
+        try {
+            return new Definition(row.name(), row.isDefault(), workflows.decode(row.steps()), row.title(), row.lead());
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("failed to resolve project workflow", e);
+        }
+    }
 
     public Result forClaim(UUID workspace, TaskRecord task, boolean statusRules, boolean statusMap) {
-        Project row = load(workspace, task.issueId());
-        if (row == null) return null;
-        List<Step> steps;
+        Issue issue = loadIssue(workspace, task.issueId());
+        if (issue == null || issue.project() == null) return null;
+        Definition def;
         try {
-            steps = workflows.decode(row.steps());
-        } catch (JsonProcessingException e) {
+            def = forProject(workspace, issue.project());
+        } catch (IllegalStateException e) {
             // A malformed stored workflow must not prevent a daemon from claiming its task.
             return null;
         }
-        if (row.isDefault() && steps.stream().noneMatch(IssueWorkflowMutationsRules::handsOff)) return null;
-
+        if (def == null || !def.bindsRuns()) return null;
         var names = new Names(workspace);
         Role role = Role.ASSIGNEE;
-        if (!text(task.workflowStep()).isEmpty() && !task.workflowStep().equals(row.status())) {
-            var last = jdbc.sql(ACTIVITY.statement("GetLastIssueStatusChange")).param("issue_id", task.issueId())
-                    .query((rs, i) -> new Actor(rs.getString("actor_type"), rs.getObject("actor_id", UUID.class)))
-                    .optional();
-            role = new Role(task.workflowStep(), last.map(names::name).orElse(""), null);
-        } else if (!row.assignee().runs(task)) {
-            role = new Role("", "", names.name(row.assignee()));
+        if (!text(task.workflowStep()).isEmpty() && !task.workflowStep().equals(issue.status())) {
+            role = new Role(task.workflowStep(), names.lastMover(task.issueId()), null);
+        } else if (!issue.assignee().runs(task)) {
+            role = new Role("", "", names.name(issue.assignee()));
         }
+        Format format = !statusRules ? Format.LEGACY : statusMap ? Format.STATUS_MAP : Format.COMMANDS;
+        var brief = brief(workspace, def, issue, issue.status(), names);
+        return new Result(brief.render(format, role), format == Format.STATUS_MAP, !statusRules, role.moved());
+    }
 
+    public String forHandoff(UUID workspace, UUID id, Definition def, String status) {
+        Issue issue = loadIssue(workspace, id);
+        if (issue == null) return "";
+        return brief(workspace, def, issue, status, new Names(workspace)).render(Format.STATUS_MAP, Role.ASSIGNEE);
+    }
+
+    public String movedMessage(UUID workspace, UUID id, Definition def, String step, String current) {
+        var names = new Names(workspace);
+        Issue issue = loadIssue(workspace, id);
+        String mover = names.lastMover(id);
+        if (mover.isEmpty()) mover = "someone else";
+        var brief = brief(workspace, def, issue, current, names);
+        return issue.identifier() + " is no longer at " + brief.label(step) + ": " + mover + " moved it to "
+                + brief.label(current) + " while this run was working, so this status change was not applied. "
+                + "Do not change the status again in this run; leave a comment if something still needs attention.";
+    }
+
+    private WorkflowBrief brief(UUID workspace, Definition def, Issue issue, String status, Names names) {
         var catalog = new HashMap<String, IssueStatusMutations.Entry>();
         for (var entry : IssueStatusMutations.entries(jdbc, workspace, true)) {
             catalog.put(entry.status().key(), entry);
         }
-        var brief = new WorkflowBrief(row.identifier(), row.workflow(), row.title(), steps, row.status(),
-                catalog, handler -> names.handler(row, handler));
-        Format format = !statusRules ? Format.LEGACY : statusMap ? Format.STATUS_MAP : Format.COMMANDS;
-        return new Result(brief.render(format, role), format == Format.STATUS_MAP, !statusRules, role.moved());
+        return new WorkflowBrief(issue.identifier(), def.name, def.project, def.steps, status,
+                catalog, handler -> names.handler(def, issue.creator(), handler));
     }
 
-    private Project load(UUID workspace, UUID issue) {
-        // A missing or deleted explicit workflow falls back to the workspace default.
+    private Issue loadIssue(UUID workspace, UUID issue) {
         return jdbc.sql("""
-                SELECT p.title, p.lead_type, p.lead_id, f.name, f.steps, f.is_default,
-                       i.status, i.assignee_type, i.assignee_id, i.creator_type, i.creator_id,
+                SELECT i.project_id, i.status, i.assignee_type, i.assignee_id, i.creator_type, i.creator_id,
                        w.issue_prefix, w.name AS workspace_name, i.number
                 FROM issue i JOIN workspace w ON w.id=i.workspace_id
-                JOIN project p ON p.id=i.project_id AND p.workspace_id=i.workspace_id
-                JOIN LATERAL (
-                    SELECT name, steps, is_default FROM issue_workflow
-                    WHERE workspace_id=p.workspace_id AND (id=p.workflow_id OR is_default)
-                    ORDER BY (id=p.workflow_id) DESC LIMIT 1
-                ) f ON true WHERE i.workspace_id=? AND i.id=?
+                WHERE i.workspace_id=? AND i.id=?
                 """).params(workspace, issue)
-                .query((rs, i) -> new Project(rs.getString("title"), rs.getString("name"),
-                        rs.getBoolean("is_default"), rs.getString("steps"), rs.getString("status"),
+                .query((rs, i) -> new Issue(
                         ReadContext.issuePrefix(rs.getString("issue_prefix"), rs.getString("workspace_name"))
                                 + "-" + rs.getInt("number"),
+                        rs.getObject("project_id", UUID.class), rs.getString("status"),
                         new Actor(rs.getString("assignee_type"), rs.getObject("assignee_id", UUID.class)),
-                        new Actor(rs.getString("lead_type"), rs.getObject("lead_id", UUID.class)),
                         new Actor(rs.getString("creator_type"), rs.getObject("creator_id", UUID.class))))
                 .optional().orElse(null);
     }
@@ -107,14 +197,19 @@ public final class ProjectWorkflowBrief {
             this.workspace = workspace;
         }
 
-        String handler(Project row, Handler handler) {
+        String handler(Definition def, Actor creator, Handler handler) {
+            var target = def.resolve(handler, creator);
             return switch (handler.type()) {
-                case "project_lead" -> row.lead().assigned()
-                        ? name(row.lead()) + " (project lead)" : "the project lead (none set)";
-                case "creator" -> row.creator().assigned()
-                        ? name(row.creator()) + " (issue creator)" : "the issue creator";
-                default -> name(new Actor(handler.type(), ReadContext.parseId(handler.id())));
+                case "project_lead" -> target.assigned() ? name(target) + " (project lead)" : "the project lead (none set)";
+                case "creator" -> target.assigned() ? name(target) + " (issue creator)" : "the issue creator";
+                default -> name(target);
             };
+        }
+
+        String lastMover(UUID issue) {
+            return jdbc.sql(ACTIVITY.statement("GetLastIssueStatusChange")).param("issue_id", issue)
+                    .query((rs, i) -> new Actor(rs.getString("actor_type"), rs.getObject("actor_id", UUID.class)))
+                    .optional().map(this::name).orElse("");
         }
 
         String name(Actor actor) {

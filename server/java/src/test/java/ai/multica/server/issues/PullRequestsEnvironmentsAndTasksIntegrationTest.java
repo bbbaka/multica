@@ -104,7 +104,16 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                 installId,
                 pr2Url);
 
-        // 1. Toggle PR auto-complete disabled first, link merged PR -> does NOT auto-complete while disabled
+        // 1. Invalid auto-complete switch payload returns 400 "disabled is required".
+        JsonNode badSwitch = exchangeJson(
+                put("/api/issues/" + publicIssueId + "/pr-auto-complete"),
+                ownerToken,
+                ws,
+                Map.of("disabled", "on"),
+                400);
+        assertThat(badSwitch.path("error").asText()).isEqualTo("disabled is required");
+
+        // Toggle PR auto-complete disabled first, link merged PR -> does NOT auto-complete while disabled.
         JsonNode disabledEnv = exchangeJson(
                 put("/api/issues/" + publicIssueId + "/pr-auto-complete"),
                 ownerToken,
@@ -126,7 +135,7 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                 UUID.fromString(publicIssueId));
         assertThat(statusWhileDisabled).isEqualTo("in_progress");
 
-        // 2. Re-enable PR auto-complete -> merged PR auto-completes issue to done!
+        // 2. Re-enable PR auto-complete -> stays in_progress until the next PR event!
         JsonNode enabledEnv = exchangeJson(
                 put("/api/issues/" + publicIssueId + "/pr-auto-complete"),
                 ownerToken,
@@ -134,19 +143,48 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                 Map.of("disabled", false),
                 200);
         assertThat(enabledEnv.path("auto_complete").path("issue_disabled").asBoolean()).isFalse();
+        assertThat(enabledEnv.path("auto_complete").path("state").asText()).isEqualTo("all_merged");
         String statusAfterEnable = jdbc.queryForObject(
                 "SELECT status FROM issue WHERE id = ?",
                 String.class,
                 UUID.fromString(publicIssueId));
-        assertThat(statusAfterEnable).isEqualTo("done");
+        assertThat(statusAfterEnable).isEqualTo("in_progress");
 
-        // 3. Link PR2 to private issue; verify guest sees only public PR in workspace summaries & 404 on private issue PRs
+        // Link open PR2 to publicIssueId -> still waiting (in_progress).
+        JsonNode linkedOpen = exchangeJson(
+                post("/api/issues/" + publicIssueId + "/pull-requests"),
+                ownerToken,
+                ws,
+                Map.of("url", pr2Url),
+                200);
+        assertThat(linkedOpen.path("auto_complete").path("state").asText()).isEqualTo("waiting");
+
+        // 3. Link PR2 to private issue; verify guest sees only public PRs in workspace summaries & 404 on private issue PRs.
+        // Start with an automatic link on privateIssueId, then claim it manually and verify idempotent replay.
+        jdbc.update(
+                "INSERT INTO issue_pull_request (issue_id, pull_request_id, linked_by_type) VALUES (?, ?, 'system')",
+                UUID.fromString(privateIssueId),
+                pr2);
         exchangeJson(
                 post("/api/issues/" + privateIssueId + "/pull-requests"),
                 ownerToken,
                 ws,
                 Map.of("url", pr2Url),
                 200);
+        exchangeJson(
+                post("/api/issues/" + privateIssueId + "/pull-requests"),
+                ownerToken,
+                ws,
+                Map.of("url", pr2Url),
+                200);
+        Integer manualLinksAndActivities = jdbc.queryForObject(
+                """
+                SELECT count(*) FROM activity_log
+                WHERE issue_id = ? AND action = 'pr_linked'
+                """,
+                Integer.class,
+                UUID.fromString(privateIssueId));
+        assertThat(manualLinksAndActivities).isEqualTo(1);
 
         JsonNode ownerSummaries = exchangeJson(
                 get("/api/issues/pull-requests"),
@@ -154,7 +192,7 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                 ws,
                 null,
                 200);
-        assertThat(ownerSummaries).hasSize(2);
+        assertThat(ownerSummaries.path("pull_requests")).hasSize(3);
 
         JsonNode guestSummaries = exchangeJson(
                 get("/api/issues/pull-requests"),
@@ -162,8 +200,9 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                 ws,
                 null,
                 200);
-        assertThat(guestSummaries).hasSize(1);
-        assertThat(guestSummaries.get(0).path("issue_id").asText()).isEqualTo(publicIssueId);
+        assertThat(guestSummaries.path("pull_requests")).hasSize(2);
+        assertThat(guestSummaries.path("pull_requests").get(0).path("issue_id").asText())
+                .isEqualTo(publicIssueId);
 
         JsonNode guestPublicPrs = exchangeJson(
                 get("/api/issues/" + publicIssueId + "/pull-requests"),
@@ -171,7 +210,7 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                 ws,
                 null,
                 200);
-        assertThat(guestPublicPrs.path("pull_requests")).hasSize(1);
+        assertThat(guestPublicPrs.path("pull_requests")).hasSize(2);
 
         exchangeJson(
                 get("/api/issues/" + privateIssueId + "/pull-requests"),
@@ -180,7 +219,28 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
                 null,
                 404);
 
-        // 4. Unlink PR1 -> empty pull_requests
+        // 4. Unlink open PR2 from publicIssueId -> records exclusion and completes issue to done because remaining PR1 is merged!
+        JsonNode afterUnlinkOpen = exchangeJson(
+                delete("/api/issues/" + publicIssueId + "/pull-requests/" + pr2),
+                ownerToken,
+                ws,
+                null,
+                200);
+        assertThat(afterUnlinkOpen.path("pull_requests")).hasSize(1);
+        assertThat(afterUnlinkOpen.path("auto_complete").path("state").asText()).isEqualTo("terminal");
+        String statusAfterPrEvent = jdbc.queryForObject(
+                "SELECT status FROM issue WHERE id = ?",
+                String.class,
+                UUID.fromString(publicIssueId));
+        assertThat(statusAfterPrEvent).isEqualTo("done");
+        Integer exclusionCount = jdbc.queryForObject(
+                "SELECT count(*) FROM issue_pull_request_exclusion WHERE issue_id = ? AND pull_request_id = ?",
+                Integer.class,
+                UUID.fromString(publicIssueId),
+                pr2);
+        assertThat(exclusionCount).isEqualTo(1);
+
+        // 5. Unlink PR1 -> empty pull_requests
         JsonNode unlinked = exchangeJson(
                 delete("/api/issues/" + publicIssueId + "/pull-requests/" + pr1),
                 ownerToken,
@@ -322,17 +382,13 @@ class PullRequestsEnvironmentsAndTasksIntegrationTest extends IssuesTestFixtureS
         UUID squad = createSquad(ws, agent2, owner, "BackendSquad");
 
         // Create issue assigned to agent1 (enqueues direct-assign task)
+        JsonNode created = exchangeJson(
+                post("/api/issues"), token, ws, Map.of("title", "Task Operations Issue", "status", "todo"), 201);
+        assertThat(created.has("run_outcome")).isFalse();
+        UUID issueId = UUID.fromString(created.path("id").asText());
         JsonNode issue = exchangeJson(
-                post("/api/issues"),
-                token,
-                ws,
-                Map.of(
-                        "title", "Task Operations Issue",
-                        "status", "todo",
-                        "assignee_type", "agent",
-                        "assignee_id", agent1.toString()),
-                201);
-        UUID issueId = UUID.fromString(issue.path("id").asText());
+                put("/api/issues/" + issueId), token, ws,
+                Map.of("assignee_type", "agent", "assignee_id", agent1.toString()), 200);
         assertThat(issue.path("run_outcome").path("status").asText()).isEqualTo("queued");
         assertThat(issue.path("run_outcome").path("target_id").asText()).isEqualTo(agent1.toString());
         UUID initialTaskId = jdbc.queryForObject(

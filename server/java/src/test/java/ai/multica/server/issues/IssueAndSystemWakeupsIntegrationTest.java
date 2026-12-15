@@ -252,14 +252,16 @@ class IssueAndSystemWakeupsIntegrationTest extends IssuesTestFixtureSupport {
                 post("/api/issues"),
                 ownerToken,
                 ws,
-                Map.of(
-                        "title", "Parent Feature",
-                        "status", "in_progress",
-                        "assignee_type", "agent",
-                        "assignee_id", parentAgent.toString(),
-                        "suppress_run", true),
+                Map.of("title", "Parent Feature", "status", "in_progress"),
                 201);
         String parentId = parent.path("id").asText();
+        JsonNode assigned = exchangeJson(
+                put("/api/issues/" + parentId), ownerToken, ws,
+                Map.of("assignee_type", "agent", "assignee_id", parentAgent.toString(), "suppress_run", true),
+                200);
+        assertThat(assigned.path("run_outcome").path("reason_code").asText()).isEqualTo("run_suppressed");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_task_queue WHERE issue_id=?",
+                Integer.class, UUID.fromString(parentId))).isZero();
 
         JsonNode child = exchangeJson(
                 post("/api/issues"),

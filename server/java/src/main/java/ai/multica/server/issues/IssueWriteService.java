@@ -211,13 +211,11 @@ class IssueWriteService {
             JsonNode metadata,
             JsonNode properties,
             Boolean allowDuplicate,
-            Boolean suppressRun,
-            Boolean prAutoCompleteDisabled,
-            String handoffNote) {}
+            Boolean prAutoCompleteDisabled) {}
 
     record CreateIssueResponse(
             @JsonUnwrapped IssueView issue,
-            @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean prAutoCompleteDisabled) {}
+            boolean prAutoCompleteDisabled) {}
 
     record UpdateIssueRequest(
             String title,
@@ -245,6 +243,7 @@ class IssueWriteService {
             Long expectedRevision,
             Boolean suppressRun,
             Boolean stopPreviousAssigneeRuns,
+            Boolean enterWorkflowStep,
             String handoffNote) {}
 
     record BatchLabelOps(List<String> add, List<String> remove, boolean clear) {}
@@ -342,27 +341,17 @@ class IssueWriteService {
         LocalDate startDate = parseOptionalDate(body.startDate(), "start_date");
         LocalDate dueDate = parseOptionalDate(body.dueDate(), "due_date");
 
-        boolean explicitAssignee = (body.assigneeType() != null && !body.assigneeType().isBlank())
-                || (body.assigneeId() != null && !body.assigneeId().isBlank());
+        boolean explicitAssignee = body.assigneeType() != null || body.assigneeId() != null;
         String assigneeType =
                 (body.assigneeType() == null || body.assigneeType().isBlank()) ? null : body.assigneeType().strip();
         UUID assigneeId = IssueJsonSupport.parseOptionalUuid(body.assigneeId(), "assignee_id");
-        validateAssigneePair(request, ctx, assigneeType, assigneeId);
-
-        ResolvedHandoff handoff = workflows.applyProjectWorkflow(
-                ctx.workspaceId(),
-                projectId,
-                null,
-                statusKey,
-                true,
-                explicitAssignee,
-                true,
-                actor.type(),
-                actor.id());
-        if (handoff != null && !explicitAssignee) {
+        ResolvedHandoff handoff = workflows.startingStep(
+                ctx.workspaceId(), projectId, statusKey, explicitAssignee, actor.type(), actor.id());
+        if (handoff != null) {
             assigneeType = handoff.assigneeType();
             assigneeId = handoff.assigneeId();
         }
+        validateAssigneePair(request, ctx, assigneeType, assigneeId);
 
         List<UUID> labelIds = parseUuidList(body.labelIds(), "label_ids");
         if (!labelIds.isEmpty()) {
@@ -502,22 +491,11 @@ class IssueWriteService {
                 Map.of("issue", projection.projectIssueUnfiltered(ctx.workspaceId(), created)),
                 null));
 
-        String handoffNote = body.handoffNote() != null
-                ? body.handoffNote()
-                : (handoff != null ? handoff.brief() : null);
-        IssueRunOutcome runOutcome = issueRuns.dispatch(
-                request,
-                ctx,
-                actor,
-                created,
-                null,
-                true,
-                handoff != null,
-                Boolean.TRUE.equals(body.suppressRun()),
-                handoffNote);
+        var decision = issueRuns.plan(request, ctx, actor, created, null, true, false);
+        issueRuns.dispatch(request, ctx, actor, created, decision, false, false, null);
 
         List<AttachmentView> files = attachmentProjection.byIssue(ctx.workspaceId(), created.id(), request);
-        IssueView view = projection.projectIssue(ctx, created, true, files, runOutcome);
+        IssueView view = projection.projectIssue(ctx, created, true, files, null);
         return new CreateIssueResponse(view, Boolean.TRUE.equals(body.prAutoCompleteDisabled()));
     }
 
@@ -530,9 +508,15 @@ class IssueWriteService {
         return updateIssueFromParsed(request, ctx, issueKey, parsed);
     }
 
-    IssueView updateIssueFromParsed(
+    private enum UpdateMode { SINGLE, BATCH, DRY_RUN }
+
+    private IssueView updateIssueFromParsed(
             HttpServletRequest request, ReadContext ctx, String issueKey, ParsedObject parsed) {
-        IssueRow initial = projection.loadIssueOrThrow(ctx, issueKey);
+        return applyUpdate(request, ctx, projection.loadIssueOrThrow(ctx, issueKey), parsed, UpdateMode.SINGLE);
+    }
+
+    private IssueView applyUpdate(
+            HttpServletRequest request, ReadContext ctx, IssueRow initial, ParsedObject parsed, UpdateMode mode) {
         UpdateIssueRequest body = parsed.bind(UpdateIssueRequest.class);
         Actor actor = actors.resolveActor(request, ctx);
 
@@ -564,7 +548,6 @@ class IssueWriteService {
             if (parsed.isNull("status") || body.status() == null || body.status().isBlank()) {
                 throw IssueApiException.badRequest("status cannot be empty");
             }
-            workflows.guardAgentWorkflowStepFence(actor, initial);
             preResolvedStatus = workflows.resolveActiveStatusOrThrow(ctx.workspaceId(), body.status()).key();
         }
 
@@ -655,25 +638,18 @@ class IssueWriteService {
             explicitAssigneeId = parsed.has("assignee_id") && !parsed.isNull("assignee_id")
                     ? IssueJsonSupport.parseOptionalUuid(body.assigneeId(), "assignee_id")
                     : (parsed.has("assignee_id") ? null : initial.assigneeId());
-            validateAssigneePair(request, ctx, explicitAssigneeType, explicitAssigneeId);
         }
 
-        String effectiveTargetStatus = preResolvedStatus != null ? preResolvedStatus : initial.status();
-        boolean enterOnProjectMove = projectTouched && !Objects.equals(targetProjectId, initial.projectId());
-        ResolvedHandoff handoff = workflows.applyProjectWorkflow(
-                ctx.workspaceId(),
-                targetProjectId,
-                initial.status(),
-                effectiveTargetStatus,
-                preResolvedStatus != null,
-                assigneeTouched,
-                enterOnProjectMove,
-                initial.creatorType(),
-                initial.creatorId());
-
-        if (handoff != null && !assigneeTouched) {
+        var transition = workflows.transition(initial, targetProjectId, preResolvedStatus, parsed.has("status"),
+                assigneeTouched, mode == UpdateMode.SINGLE && Boolean.TRUE.equals(body.enterWorkflowStep()), actor);
+        if (!transition.status().equals(initial.status())) preResolvedStatus = transition.status();
+        ResolvedHandoff handoff = transition.handoff();
+        if (handoff != null) {
             explicitAssigneeType = handoff.assigneeType();
             explicitAssigneeId = handoff.assigneeId();
+        }
+        if (assigneeTouched || handoff != null) {
+            validateAssigneePair(request, ctx, explicitAssigneeType, explicitAssigneeId);
         }
 
         boolean blockersReplace = parsed.has("blocked_by") || parsed.has("blocked_by_ids");
@@ -691,6 +667,9 @@ class IssueWriteService {
         List<UUID> attachmentIds = parseUuidList(body.attachmentIds(), "attachment_ids");
 
         // Live collab fast-path when description is the sole collaborative write and service is enabled.
+        // Batch dry runs validate the same workflow and assignee before any write or dispatch.
+        if (mode == UpdateMode.DRY_RUN) return null;
+
         if (isLiveCollabActive()
                 && parsed.has("description")
                 && !parsed.isNull("description")
@@ -1014,7 +993,7 @@ class IssueWriteService {
             jdbc.sql("""
                     UPDATE agent_task_queue
                     SET workflow_step = ?
-                    WHERE id = ? AND issue_id = ?
+                    WHERE id = ? AND issue_id = ? AND workflow_step IS NOT NULL
                     """)
                     .params(updated.status(), actor.sourceTaskId(), updated.id())
                     .update();
@@ -1036,10 +1015,10 @@ class IssueWriteService {
         boolean dueDateChanged = !Objects.equals(prev.dueDate(), updated.dueDate());
 
 
-        if (handoff != null && Boolean.TRUE.equals(body.stopPreviousAssigneeRuns()) && assigneeChanged) {
-            stopPreviousAssigneeRuns(ctx.workspaceId(), prev, actor);
-        }
-
+        boolean suppressRun = Boolean.TRUE.equals(body.suppressRun());
+        var decision = issueRuns.plan(request, ctx, actor, updated, prev.status(),
+                assigneeChanged || handoff != null, handoff != null);
+        boolean willRun = !suppressRun && decision != null && decision.decline() == null;
         Map<String, Object> updatedPayload = buildIssueUpdatedEventPayload(
                 ctx.workspaceId(),
                 prev,
@@ -1056,7 +1035,8 @@ class IssueWriteService {
                 stageChanged,
                 txResult.addedBlockers(),
                 txResult.removedBlockers(),
-                handoff);
+                handoff,
+                willRun);
         actors.publishDomainEvent(new WorkspaceEvent(
                 "issue:updated", ctx.workspaceId(), actor.type(), actor.id(), updatedPayload, null));
 
@@ -1070,19 +1050,11 @@ class IssueWriteService {
                     null));
         }
 
-        String handoffNote = body.handoffNote() != null
-                ? body.handoffNote()
-                : (handoff != null ? handoff.brief() : null);
+        if (handoff != null && Boolean.TRUE.equals(body.stopPreviousAssigneeRuns()) && assigneeChanged) {
+            stopPreviousAssigneeRuns(prev, actor);
+        }
         IssueRunOutcome runOutcome = issueRuns.dispatch(
-                request,
-                ctx,
-                actor,
-                updated,
-                prev.status(),
-                assigneeChanged || handoff != null,
-                handoff != null,
-                Boolean.TRUE.equals(body.suppressRun()),
-                handoffNote);
+                request, ctx, actor, updated, decision, handoff != null, suppressRun, body.handoffNote());
 
         if (statusChanged || parentChanged || stageChanged) {
             if (updated.parentIssueId() != null) {
@@ -1378,11 +1350,6 @@ class IssueWriteService {
             }
             String identifier = prefix + existing.number();
 
-            if (req.dryRun()) {
-                results.add(new BatchIssueResult(
-                        existing.id().toString(), identifier, "would_update", "", "", null));
-                continue;
-            }
 
             try {
                 IssueRunOutcome runOutcome = null;
@@ -1391,10 +1358,17 @@ class IssueWriteService {
 
                 if (hasFieldUpdate && updatesBytes != null) {
                     ParsedObject itemParsed = IssueJsonSupport.parseObjectBytes(updatesBytes, false);
-                    IssueView updatedView =
-                            updateIssueFromParsed(request, ctx, existing.id().toString(), itemParsed);
-                    latestRow = updatedView.issue();
-                    runOutcome = updatedView.runOutcome();
+                    IssueView updatedView = applyUpdate(request, ctx, existing, itemParsed,
+                            req.dryRun() ? UpdateMode.DRY_RUN : UpdateMode.BATCH);
+                    if (!req.dryRun()) {
+                        latestRow = updatedView.issue();
+                        runOutcome = updatedView.runOutcome();
+                    }
+                }
+                if (req.dryRun()) {
+                    results.add(new BatchIssueResult(
+                            existing.id().toString(), identifier, "would_update", "", "", null));
+                    continue;
                 }
 
                 if (hasLabelOps || hasPropertyOps) {
@@ -1408,13 +1382,12 @@ class IssueWriteService {
                         existing.id().toString(), identifier, outcome, "", "", runOutcome));
                 updatedCount++;
             } catch (IssueApiException itemErr) {
+                String code = itemErr.body().getOrDefault("code", "write_failed").toString();
+                if (code.equals("status_not_in_workflow") || code.equals("workflow_step_moved")) {
+                    code = "workflow_rejected";
+                }
                 results.add(new BatchIssueResult(
-                        existing.id().toString(),
-                        identifier,
-                        "skipped",
-                        itemErr.body().getOrDefault("code", "write_failed").toString(),
-                        itemErr.getMessage(),
-                        null));
+                        existing.id().toString(), identifier, "skipped", code, itemErr.getMessage(), null));
             }
         }
 
@@ -1933,7 +1906,7 @@ class IssueWriteService {
                                   Map<String, Object> extra) {
         var payload = buildIssueUpdatedEventPayload(updated.workspaceId(), previous, updated,
                 false, false, false, false, false, false, true, false, false, false,
-                List.of(), List.of(), null);
+                List.of(), List.of(), null, false);
         payload.putAll(extra);
         actors.publishDomainEvent(new WorkspaceEvent("issue:updated", updated.workspaceId(), type, actor, payload, null));
     }
@@ -2357,23 +2330,12 @@ class IssueWriteService {
         return uid != null && actors.isActiveNonGuestMember(workspaceId, uid);
     }
 
-    private void stopPreviousAssigneeRuns(UUID workspaceId, IssueRow prev, Actor actor) {
-        UUID prevAgent = workflows.resolveAssigneeAgentId(workspaceId, prev.assigneeType(), prev.assigneeId());
-        if (prevAgent == null) {
-            return;
-        }
-        List<UUID> activeTaskIds = jdbc.sql("""
-                SELECT id FROM agent_task_queue
-                WHERE issue_id = ? AND agent_id = ?
-                  AND status IN ('queued', 'deferred', 'dispatched', 'running', 'waiting_local_directory')
-                """)
-                .params(prev.id(), prevAgent)
-                .query(UUID.class)
-                .list();
+    private void stopPreviousAssigneeRuns(IssueRow prev, Actor actor) {
         var cancelActor = actors.toCancellationActor(actor);
-        for (UUID tid : activeTaskIds) {
+        for (var run : workflows.findAssigneeActiveRuns(prev)) {
+            if (actor.isAgent() && actor.id().toString().equals(run.agentId())) continue;
             try {
-                taskQueue.cancelTask(tid, cancelActor);
+                taskQueue.cancelTask(UUID.fromString(run.taskId()), cancelActor);
             } catch (Exception ignored) {
                 // Best-effort cancellation on handoff.
             }
@@ -2396,7 +2358,8 @@ class IssueWriteService {
             boolean stageChanged,
             List<UUID> addedBlockers,
             List<UUID> removedBlockers,
-            ResolvedHandoff handoff) {
+            ResolvedHandoff handoff,
+            boolean willRun) {
         Map<String, Object> p = new LinkedHashMap<>();
         p.put("issue", projection.projectIssueUnfiltered(workspaceId, updated));
         p.put("assignee_changed", assigneeChanged);
@@ -2434,13 +2397,15 @@ class IssueWriteService {
             p.put("blockers_removed", removedBlockers.stream().map(UUID::toString).toList());
         }
         if (handoff != null) {
-            Map<String, Object> wf = new LinkedHashMap<>();
-            wf.put("workflow_id", handoff.workflow().id().toString());
-            wf.put("workflow_name", handoff.workflow().name());
-            wf.put("status_key", handoff.step().statusKey());
-            wf.put("handler_type", handoff.assigneeType());
-            wf.put("handler_id", handoff.assigneeId().toString());
-            wf.put("brief", handoff.brief());
+            Map<String, String> wf = new LinkedHashMap<>();
+            wf.put("workflow", handoff.workflow().name());
+            wf.put("to_type", handoff.assigneeType());
+            wf.put("to_id", handoff.assigneeId().toString());
+            wf.put("run", Boolean.toString(willRun));
+            if (willRun) {
+                String note = workflows.handoffBrief(updated, handoff);
+                if (!note.isEmpty()) wf.put("note", note);
+            }
             p.put("workflow_handoff", wf);
         }
         return p;

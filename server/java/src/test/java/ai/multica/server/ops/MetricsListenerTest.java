@@ -59,8 +59,14 @@ class MetricsListenerTest {
             reads.read(DatabaseReads.Business.ISSUE_LIST, ignored -> 1);
             BusinessEvent.SIGNUP.record(events, "{\"referrer\":\"https://x.com/custom-private-value\"}");
             BusinessEvent.ISSUE_CREATED.record(events, "manual", "custom-private-value");
+            BusinessEvent.ISSUE_EXECUTED.record(events, "autopilot");
             BusinessEvent.SQUAD_CREATED.record(events);
+            BusinessEvent.RUNTIME_REGISTERED.record(events, "local", "codex");
             BusinessEvent.RUNTIME_READY.observe(events, 1.5, "local", "custom-private-value");
+            BusinessEvent.RUNTIME_FAILED.record(events, "local", "codex", "registration_failed", "true");
+            BusinessEvent.RUNTIME_OFFLINE.record(events, "local", "codex");
+            BusinessEvent.WEBHOOK_DELIVERY.record(events, "github", "dispatched");
+            BusinessEvent.WEBHOOK_RATE_LIMITED.record(events, "worker_trigger");
             realtime.recordConnect();
             realtime.recordDaemonConnect();
             try {
@@ -78,8 +84,15 @@ class MetricsListenerTest {
                 for (String body : java.util.List.of(result.body(), open.body())) {
                     assertThat(body).contains("multica_signup_total{signup_source=\"twitter\"}",
                             "multica_squad_created_total 1", "multica_issue_created_total{",
-                            "source=\"manual\"", "platform=\"unknown\"", "multica_runtime_ready_seconds_bucket{",
-                            "provider=\"other\"", "multica_runtime_ready_seconds_count{")
+                            "source=\"manual\"", "platform=\"unknown\"",
+                            "multica_issue_executed_total{source=\"autopilot\"}",
+                            "multica_runtime_registered_total{provider=\"codex\",runtime_mode=\"local\"}",
+                            "multica_runtime_ready_seconds_bucket{",
+                            "provider=\"other\"", "multica_runtime_ready_seconds_count{",
+                            "multica_runtime_failed_total{failure_reason=\"agent_error.unknown\",provider=\"codex\",recoverable=\"true\",runtime_mode=\"local\"}",
+                            "multica_runtime_offline_total{provider=\"codex\",runtime_mode=\"local\"}",
+                            "multica_webhook_delivery_total{provider=\"github\",status=\"dispatched\"}",
+                            "multica_webhook_rate_limited_total{gate=\"worker_trigger\"}")
                             .doesNotContain("_created_events", "custom-private-value");
                 }
                 assertThat(open.body().stripTrailing()).endsWith("# EOF");

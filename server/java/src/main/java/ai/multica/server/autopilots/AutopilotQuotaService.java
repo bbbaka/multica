@@ -8,6 +8,7 @@ import ai.multica.server.cloud.EntitlementClient;
 import ai.multica.server.cloud.EntitlementGate;
 import ai.multica.server.cloud.GateDecision;
 import ai.multica.server.cloud.GateName;
+import ai.multica.server.ops.BusinessEvent;
 import ai.multica.server.reads.SqlcQueries;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -33,6 +34,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -92,6 +95,7 @@ public class AutopilotQuotaService {
     private final EntitlementClient entitlements;
     private final StringRedisTemplate redis;
     private final ObjectMapper json;
+    private final ApplicationEventPublisher events;
     private final int absoluteIpLimitPerMin;
     private final int badCredentialIpLimitPerMin;
     private final List<CidrBlock> trustedProxies;
@@ -104,6 +108,18 @@ public class AutopilotQuotaService {
             ObjectProvider<StringRedisTemplate> redisProvider,
             ObjectMapper json,
             Environment env) {
+        this(jdbc, txManager, entitlements, redisProvider, json, env, null);
+    }
+
+    @Autowired
+    public AutopilotQuotaService(
+            JdbcClient jdbc,
+            PlatformTransactionManager txManager,
+            EntitlementClient entitlements,
+            ObjectProvider<StringRedisTemplate> redisProvider,
+            ObjectMapper json,
+            Environment env,
+            ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         TransactionTemplate tx = new TransactionTemplate(txManager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -111,6 +127,7 @@ public class AutopilotQuotaService {
         this.entitlements = entitlements;
         this.redis = env.getProperty("REDIS_URL", "").isBlank() ? null : redisProvider.getIfAvailable();
         this.json = json;
+        this.events = events;
         this.absoluteIpLimitPerMin = parsePositiveInt(
                 env.getProperty("WEBHOOK_ABSOLUTE_IP_RATE_LIMIT_PER_MIN"), 600);
         this.badCredentialIpLimitPerMin = parsePositiveInt(
@@ -573,10 +590,16 @@ public class AutopilotQuotaService {
         }
         RateCheckResult abs = slidingWindowAllow("mul:webhook:absolute-ip:" + ipBucket, absoluteIpLimitPerMin, true);
         if (!abs.allowed()) {
+            if (events != null) {
+                BusinessEvent.WEBHOOK_RATE_LIMITED.record(events, "absolute_ip");
+            }
             throw AutopilotApiException.rateLimited(abs.retryAfterSeconds());
         }
         RateCheckResult debt = slidingWindowAllow("mul:webhook:ip:" + ipBucket, badCredentialIpLimitPerMin, false);
         if (!debt.allowed()) {
+            if (events != null) {
+                BusinessEvent.WEBHOOK_RATE_LIMITED.record(events, "bad_credential_ip");
+            }
             throw AutopilotApiException.rateLimited(debt.retryAfterSeconds());
         }
     }

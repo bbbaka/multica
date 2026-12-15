@@ -684,6 +684,20 @@ public class AutopilotDispatchService {
         } catch (Exception e) {
             LOG.warn("webhook finalize terminal failed: delivery_id={}", deliveryId, e);
         }
+        BusinessEvent.WEBHOOK_DELIVERY.record(events, deliveryProvider(deliveryId), status);
+    }
+
+    private String deliveryProvider(UUID deliveryId) {
+        try {
+            return jdbc.sql("SELECT provider FROM webhook_delivery WHERE id = ?")
+                    .param(deliveryId)
+                    .query(String.class)
+                    .optional()
+                    .filter(p -> !p.isBlank())
+                    .orElse("generic");
+        } catch (DataAccessException e) {
+            return "generic";
+        }
     }
 
     // =========================================================================
@@ -724,6 +738,7 @@ public class AutopilotDispatchService {
         if (delivery == null) return false;
         long delay = quotaService.webhookTriggerDelay(delivery.triggerId());
         if (delay > 0) {
+            BusinessEvent.WEBHOOK_RATE_LIMITED.record(events, "worker_trigger");
             jdbc.sql(DEFER_CLAIMED_DELIVERY).param("id", delivery.id()).param("lease_token", delivery.leaseToken())
                     .param("available_at", java.sql.Timestamp.from(Instant.now().plusSeconds(delay)))
                     .query((rs, i) -> true).optional();
@@ -751,7 +766,7 @@ public class AutopilotDispatchService {
             AutopilotRow ap = apOpt.get();
             AutopilotTriggerRow trigger = trigOpt.get();
             if (!ap.id().equals(trigger.autopilotId()) || !ap.workspaceId().equals(delivery.workspaceId())) {
-                completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED,
+                completeClaimedDelivery(delivery.id(), delivery.provider(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED,
                         null, "delivery ownership mismatch", null);
                 return;
             }
@@ -762,7 +777,7 @@ public class AutopilotDispatchService {
                         name.equalsIgnoreCase("Content-Type") && delivery.contentType() != null
                                 ? delivery.contentType() : stored.apply(name), json);
             } catch (IllegalArgumentException e) {
-                completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED,
+                completeClaimedDelivery(delivery.id(), delivery.provider(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED,
                         null, "normalize stored body: " + e.getMessage(), null);
                 return;
             }
@@ -779,7 +794,7 @@ public class AutopilotDispatchService {
                 if (!trigger.enabled() || !"active".equals(ap.status())) {
                     String code = !trigger.enabled() ? "trigger_disabled"
                             : "archived".equals(ap.status()) ? "autopilot_archived" : "autopilot_paused";
-                    completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_IGNORED,
+                    completeClaimedDelivery(delivery.id(), delivery.provider(), leaseToken, WebhookPayloadSupport.DELIVERY_IGNORED,
                             null, code, null);
                     return;
                 }
@@ -788,6 +803,7 @@ public class AutopilotDispatchService {
                 if (!filterDecision.allowed()) {
                     completeClaimedDelivery(
                             delivery.id(),
+                            delivery.provider(),
                             leaseToken,
                             WebhookPayloadSupport.DELIVERY_IGNORED,
                             null,
@@ -804,6 +820,7 @@ public class AutopilotDispatchService {
             } catch (QuotaExceededException qe) {
                 completeClaimedDelivery(
                         delivery.id(),
+                        delivery.provider(),
                         leaseToken,
                         WebhookPayloadSupport.DELIVERY_IGNORED,
                         null,
@@ -817,13 +834,14 @@ public class AutopilotDispatchService {
                 run = outcome.run();
             }
             if ("failed".equals(run.status())) {
-                completeClaimedDelivery(delivery.id(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED, run.id(),
+                completeClaimedDelivery(delivery.id(), delivery.provider(), leaseToken, WebhookPayloadSupport.DELIVERY_FAILED, run.id(),
                         run.failureReason() == null ? "autopilot run failed" : run.failureReason(), null);
                 return;
             }
             jdbc.sql(TOUCH_TRIGGER_FIRED).param("id", trigger.id()).update();
             completeClaimedDelivery(
                     delivery.id(),
+                    delivery.provider(),
                     leaseToken,
                     WebhookPayloadSupport.DELIVERY_DISPATCHED,
                     run.id(),
@@ -835,6 +853,7 @@ public class AutopilotDispatchService {
             if (nextAttempts >= 5) {
                 completeClaimedDelivery(
                         delivery.id(),
+                        delivery.provider(),
                         leaseToken,
                         WebhookPayloadSupport.DELIVERY_FAILED,
                         delivery.autopilotRunId(),
@@ -855,12 +874,13 @@ public class AutopilotDispatchService {
 
     private void completeClaimedDelivery(
             UUID deliveryId,
+            String provider,
             UUID leaseToken,
             String status,
             UUID runId,
             String errorText,
             String reasonCode) {
-        jdbc.sql(COMPLETE_CLAIMED_DELIVERY)
+        boolean completed = jdbc.sql(COMPLETE_CLAIMED_DELIVERY)
                 .param("id", deliveryId)
                 .param("lease_token", leaseToken)
                 .param("status", status)
@@ -868,7 +888,12 @@ public class AutopilotDispatchService {
                 .param("error", errorText, Types.VARCHAR)
                 .param("reason_code", reasonCode, Types.VARCHAR)
                 .query((rs, i) -> rs.getObject("id", UUID.class))
-                .optional();
+                .optional()
+                .isPresent();
+        if (completed) {
+            BusinessEvent.WEBHOOK_DELIVERY.record(
+                    events, (provider == null || provider.isBlank()) ? "generic" : provider, status);
+        }
     }
 
     private AutopilotRunRow admitWebhookDeliveryRun(

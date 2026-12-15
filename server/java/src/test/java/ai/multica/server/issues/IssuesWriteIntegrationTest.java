@@ -94,10 +94,7 @@ class IssuesWriteIntegrationTest extends IssuesTestFixtureSupport {
         assertThat(created.path("attachments").get(0).path("filename").asText()).isEqualTo("spec.txt");
         assertThat(created.path("properties").path(prop.toString()).asInt()).isEqualTo(5);
         assertThat(created.path("blocked_by")).hasSize(1);
-        assertThat(created.path("run_outcome").path("status").asText()).isEqualTo("queued");
-        assertThat(created.path("run_outcome").path("target_type").asText()).isEqualTo("agent");
-        assertThat(created.path("run_outcome").path("target_id").asText()).isEqualTo(agent.toString());
-        assertThat(created.path("run_outcome").path("reason_code").asText()).isEqualTo("queued");
+        assertThat(created.has("run_outcome")).isFalse();
         assertThat(jdbc.queryForObject("""
                 SELECT id FROM agent_task_queue WHERE issue_id=? AND agent_id=? AND status='queued'
                 """, UUID.class, UUID.fromString(created.path("id").asText()), agent)).isNotNull();
@@ -119,6 +116,18 @@ class IssuesWriteIntegrationTest extends IssuesTestFixtureSupport {
                 Map.of("title", "Implement API", "allow_duplicate", true),
                 201);
         assertThat(allowedDup.path("identifier").asText()).isEqualTo("ISS-3");
+        assertThat(allowedDup.path("pr_auto_complete_disabled").isBoolean()).isTrue();
+        assertThat(allowedDup.path("pr_auto_complete_disabled").asBoolean()).isFalse();
+        JsonNode assigned = exchangeJson(
+                put("/api/issues/" + allowedDup.path("id").asText()),
+                token,
+                ws,
+                Map.of("assignee_type", "agent", "assignee_id", agent.toString()),
+                200);
+        assertThat(assigned.path("run_outcome").path("status").asText()).isEqualTo("queued");
+        assertThat(assigned.path("run_outcome").path("target_type").asText()).isEqualTo("agent");
+        assertThat(assigned.path("run_outcome").path("target_id").asText()).isEqualTo(agent.toString());
+        assertThat(assigned.path("run_outcome").path("reason_code").asText()).isEqualTo("queued");
     }
 
     @Test

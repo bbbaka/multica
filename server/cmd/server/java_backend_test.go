@@ -417,6 +417,15 @@ func TestJavaBackendParity(t *testing.T) {
 	t.Run("source-capture", func(t *testing.T) {
 		compareSourceCapture(t, original, direct)
 	})
+	t.Run("issue-pull-requests", func(t *testing.T) {
+		compareIssuePullRequests(t, original, direct)
+	})
+	t.Run("workflow-handoff", func(t *testing.T) {
+		compareWorkflowHandoff(t, original, direct)
+	})
+	t.Run("direct-squad-handoff", func(t *testing.T) {
+		compareDirectSquadHandoff(t, original, direct)
+	})
 	t.Run("squad-briefing", func(t *testing.T) {
 		compareSquadBriefing(t, original, direct)
 	})

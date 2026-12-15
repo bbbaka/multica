@@ -57,7 +57,6 @@ class IssueWakeupDispatcherTest extends IssuesTestFixtureSupport {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("title", title);
         body.put("status", "in_progress");
-        body.put("suppress_run", true);
         body.putAll(fields);
         return UUID.fromString(exchangeJson(post("/api/issues"), token, workspace, body, 201).path("id").asText());
     }

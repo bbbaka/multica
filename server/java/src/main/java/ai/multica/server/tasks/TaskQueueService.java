@@ -78,6 +78,13 @@ public class TaskQueueService {
     private static final String MERGE_COMMENT_INTO_PENDING_TASK = AGENT_SQL.statement("MergeCommentIntoPendingTask");
     private static final String REGISTER_PLANNED_COMMENT = AGENT_SQL.statement("RegisterPlannedCommentForActiveTask");
     private static final String CREATE_AGENT_TASK = AGENT_SQL.statement("CreateAgentTask");
+    private static final SqlcQueries HANDOFF_SQL = SqlcQueries.load("workflow_handoff.sql");
+    private static final String LOCK_HANDOFF = HANDOFF_SQL.statement("LockWorkflowSquadHandoff");
+    private static final String GET_HANDOFF = HANDOFF_SQL.statement("GetWorkflowSquadHandoffTask");
+    private static final String CANCEL_SUPERSEDED_DEFERRED =
+            AGENT_SQL.statement("CancelSupersededDeferredRetriesForRuntimes");
+    private static final String PROMOTE_DEFERRED_FOR_RUNTIME =
+            AGENT_SQL.statement("PromoteDueDeferredTasksForRuntime");
     private static final String CREATE_DEFERRED_CHANNEL_ISSUE_TASK =
             AGENT_SQL.statement("CreateDeferredChannelIssueTask");
     private static final String CANCEL_AGENT_TASK = AGENT_SQL.statement("CancelAgentTask", "id");
@@ -511,6 +518,7 @@ public class TaskQueueService {
         try {
             created = transactions.execute(tx -> {
                 // MUL-9501: lock agent row BEFORE lock_task_owner_rows takes FOR KEY SHARE on workspace/issue/runtime.
+                OffsetDateTime workflowDue = req.workflowHandoffRevision() == null ? null : reserveWorkflowHandoff(req);
                 AgentRow lockedAgent = lockAvailableAgentForEnqueue(agent.id(), req.workspaceId());
                 TaskRecord row;
                 if (req.deferredChannelMedia()) {
@@ -534,7 +542,7 @@ public class TaskQueueService {
                             .orElseThrow(() -> new TaskNotFoundException("issue, agent, or workspace is gone"));
                 } else {
                     OffsetDateTime fireAt = req.fireAt() == null
-                            ? null
+                            ? workflowDue
                             : OffsetDateTime.ofInstant(req.fireAt(), ZoneOffset.UTC);
                     row = bindIssueEnqueueParams(
                                     jdbc.sql(CREATE_AGENT_TASK),
@@ -571,10 +579,56 @@ public class TaskQueueService {
         }
 
         recordHumanDelegation(attribution);
-        if ("queued".equals(created.status())) {
+        if (req.workflowHandoffRevision() != null) {
+            publishWorkflowHandoff(req.workspaceId(), created);
+        } else if ("queued".equals(created.status())) {
             publishQueuedTaskPostCommit(req.workspaceId(), created);
         }
         return created;
+    }
+
+    private OffsetDateTime reserveWorkflowHandoff(IssueTaskEnqueueRequest req) {
+        if (!req.isLeaderTask() || req.squadId() == null || req.workflowStep() == null || req.deferredChannelMedia()) {
+            throw new TaskValidationException("a workflow squad handoff requires a leader and a step");
+        }
+        // Serialize one issue before taking the regular enqueue locks. A replay is covered
+        // even after the original run completes or advances its own bound step.
+        OffsetDateTime due = jdbc.sql(LOCK_HANDOFF).param("issue_id", req.issueId())
+                .query((rs, i) -> rs.getObject("locked_at", OffsetDateTime.class)).single();
+        if (jdbc.sql(GET_HANDOFF).param("issue_id", req.issueId()).param("agent_id", req.agentId())
+                .param("squad_id", req.squadId()).param("issue_revision", req.workflowHandoffRevision())
+                .query(UUID.class).optional().isPresent()) {
+            throw new DuplicatePendingTaskException();
+        }
+        return due;
+    }
+
+    public List<TaskRecord> promoteDueTasks(UUID runtime) {
+        jdbc.sql(CANCEL_SUPERSEDED_DEFERRED)
+                .param("runtime_ids", new SqlArrayValue("uuid", new Object[]{runtime}))
+                .query((rs, i) -> rs.getObject("id", UUID.class)).list();
+        try {
+            return jdbc.sql(PROMOTE_DEFERRED_FOR_RUNTIME).param("runtime_id", runtime)
+                    .query((rs, i) -> TaskRecord.fromResultSet(rs)).list();
+        } catch (DataAccessException e) {
+            if (isPendingSlotUniqueViolation(e)) return List.of();
+            throw e;
+        }
+    }
+
+    private void publishWorkflowHandoff(UUID workspace, TaskRecord created) {
+        publishQueuedTaskPostCommit(workspace, created);
+        runPostCommit(() -> {
+            try {
+                for (TaskRecord promoted : promoteDueTasks(created.runtimeId())) {
+                    publishQueuedTaskPostCommit(workspace, promoted);
+                }
+            } catch (DataAccessException e) {
+                // The next daemon claim also promotes due stages, including after restarts.
+                System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,
+                        "Deferred workflow task promotion pending for " + created.id(), e);
+            }
+        });
     }
 
     public TaskRecord enqueueQuickCreateTask(QuickCreateTaskEnqueueRequest req) {

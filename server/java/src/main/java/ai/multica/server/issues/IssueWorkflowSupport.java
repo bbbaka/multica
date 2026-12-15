@@ -2,14 +2,12 @@ package ai.multica.server.issues;
 
 import ai.multica.server.issues.IssueActorSupport.Actor;
 import ai.multica.server.issues.IssueDomainProjection.IssueRow;
+import ai.multica.server.reads.ProjectWorkflowBrief;
+import ai.multica.server.reads.ProjectWorkflowBrief.Definition;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Timestamp;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -38,14 +36,15 @@ class IssueWorkflowSupport {
             STATUS_SQL.statement("LockIssueStatusCatalogShared", "workspace_id");
     private static final String LIST_STATUS_ENTRIES = STATUS_SQL.statement("ListIssueStatusEntries");
 
-    private final JdbcClient jdbc;
-    private final ObjectMapper json;
-    private final IssueActorSupport actors;
+    private static final String ASSIGNEE_RUNS =
+            SqlcQueries.load("workflow_handoff.sql").statement("ListAssigneeRunsForHandoff");
 
-    IssueWorkflowSupport(JdbcClient jdbc, ObjectMapper json, IssueActorSupport actors) {
+    private final JdbcClient jdbc;
+    private final ProjectWorkflowBrief workflows;
+
+    IssueWorkflowSupport(JdbcClient jdbc, ProjectWorkflowBrief workflows) {
         this.jdbc = jdbc;
-        this.json = json;
-        this.actors = actors;
+        this.workflows = workflows;
     }
 
     record StatusEntry(String key, String name, String category, boolean isSystem, boolean archived) {
@@ -54,47 +53,11 @@ class IssueWorkflowSupport {
         }
     }
 
-    record WorkflowHandler(String type, String id) {}
-
-    record WorkflowStep(
-            String statusKey,
-            WorkflowHandler handler,
-            String instructions,
-            String nextStatusKey,
-            String backStatusKey) {
-
-        boolean handsOff() {
-            String t = handler == null || handler.type() == null ? "none" : handler.type();
-            return "agent".equals(t)
-                    || "squad".equals(t)
-                    || "member".equals(t)
-                    || "project_lead".equals(t)
-                    || "creator".equals(t);
+    record ResolvedHandoff(Definition workflow, String status, String assigneeType, UUID assigneeId) {
+        boolean startsTask() {
+            return "agent".equals(assigneeType) || "squad".equals(assigneeType);
         }
     }
-
-    record WorkflowDefinition(
-            UUID id, String name, String description, boolean isDefault, List<WorkflowStep> steps) {
-        WorkflowStep step(String statusKey) {
-            for (WorkflowStep s : steps) {
-                if (s.statusKey().equals(statusKey)) {
-                    return s;
-                }
-            }
-            return null;
-        }
-
-        boolean hasStatus(String statusKey) {
-            return step(statusKey) != null;
-        }
-    }
-
-    record ResolvedHandoff(
-            WorkflowDefinition workflow,
-            WorkflowStep step,
-            String assigneeType,
-            UUID assigneeId,
-            String brief) {}
 
     record WorkflowHandoffRun(String taskId, String agentId, String status, String startedAt) {}
 
@@ -256,250 +219,105 @@ class IssueWorkflowSupport {
                 "invalid status \"" + invalidInput + "\"; valid values: " + String.join(", ", labels));
     }
 
-    /**
-     * Checks whether the calling agent run is fenced to an earlier workflow step. If the run had
-     * {@code workflow_step} recorded and the issue has already moved off that step, refuses the
-     * status transition with {@code 409 workflow_step_changed}.
-     */
-    void guardAgentWorkflowStepFence(Actor actor, IssueRow currentIssue) {
-        if (!actor.isAgent() || actor.sourceTaskId() == null) {
-            return;
-        }
-        String taskStep = jdbc.sql("""
-                SELECT workflow_step FROM agent_task_queue
-                WHERE id = ? AND issue_id = ?
-                """)
-                .params(actor.sourceTaskId(), currentIssue.id())
-                .query(String.class)
-                .optional()
-                .orElse(null);
-        if (taskStep != null && !taskStep.isEmpty() && !taskStep.equals(currentIssue.status())) {
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("error", "issue has moved from \"" + taskStep + "\" to \"" + currentIssue.status() + "\"");
-            body.put("code", "workflow_step_changed");
-            body.put("expected_status", taskStep);
-            body.put("actual_status", currentIssue.status());
-            throw IssueApiException.conflict(body);
+    Definition loadProjectWorkflow(UUID workspace, UUID project) {
+        return workflows.forProject(workspace, project);
+    }
+
+    private void requireStatus(Definition def, String status, boolean outside) {
+        if (def != null && !def.hasStatus(status)) {
+            throw new IssueApiException(400, Map.of(
+                    "code", "status_not_in_workflow", "error", def.invalidStatus(status, outside),
+                    "workflow_name", def.name(), "allowed_statuses", def.statusKeys()));
         }
     }
 
-    WorkflowDefinition loadProjectWorkflow(UUID workspaceId, UUID projectId) {
-        if (projectId == null) {
-            return loadDefaultWorkflow(workspaceId);
+    private void guardBoundStep(Actor actor, IssueRow issue, Definition def) {
+        if (actor == null || !actor.isAgent() || actor.sourceTaskId() == null || !def.bindsRuns()) return;
+        String bound = jdbc.sql("""
+                SELECT workflow_step FROM agent_task_queue WHERE id=? AND issue_id=? AND workflow_step IS NOT NULL
+                """).params(actor.sourceTaskId(), issue.id()).query(String.class).optional().orElse(null);
+        if (bound != null && !bound.equals(issue.status())) {
+            throw IssueApiException.conflict(Map.of(
+                    "error", workflows.movedMessage(issue.workspaceId(), issue.id(), def, bound, issue.status()),
+                    "code", "workflow_step_moved", "step", bound, "current_status", issue.status()));
         }
-        UUID wfId = jdbc.sql("""
-                SELECT workflow_id FROM project
-                WHERE id = ? AND workspace_id = ?
-                """)
-                .params(projectId, workspaceId)
-                .query(UUID.class)
-                .optional()
-                .orElse(null);
-        if (wfId != null) {
-            WorkflowDefinition custom = loadWorkflowById(workspaceId, wfId);
-            if (custom != null) {
-                return custom;
-            }
-        }
-        return loadDefaultWorkflow(workspaceId);
     }
 
-    private WorkflowDefinition loadDefaultWorkflow(UUID workspaceId) {
-        return jdbc.sql("""
-                SELECT id, name, description, is_default, steps
-                FROM issue_workflow
-                WHERE workspace_id = ? AND is_default = TRUE
-                LIMIT 1
-                """)
-                .param(workspaceId)
-                .query((rs, i) -> decodeWorkflow(
-                        rs.getObject("id", UUID.class),
-                        rs.getString("name"),
-                        rs.getString("description"),
-                        rs.getBoolean("is_default"),
-                        rs.getString("steps")))
-                .optional()
-                .orElse(null);
+    private String moveTarget(UUID workspace, Definition def, String previous) {
+        var categories = loadStatusCategoryCache(workspace);
+        categories.put("backlog", "unstarted");
+        String category = categories.get(previous);
+        if (category != null) {
+            for (String key : def.statusKeys()) {
+                if (category.equals(categories.get(key))) return key;
+            }
+        }
+        return "todo";
     }
 
-    private WorkflowDefinition loadWorkflowById(UUID workspaceId, UUID workflowId) {
-        return jdbc.sql("""
-                SELECT id, name, description, is_default, steps
-                FROM issue_workflow
-                WHERE id = ? AND workspace_id = ?
-                """)
-                .params(workflowId, workspaceId)
-                .query((rs, i) -> decodeWorkflow(
-                        rs.getObject("id", UUID.class),
-                        rs.getString("name"),
-                        rs.getString("description"),
-                        rs.getBoolean("is_default"),
-                        rs.getString("steps")))
-                .optional()
-                .orElse(null);
+    ResolvedHandoff startingStep(UUID workspace, UUID project, String status, boolean assigned,
+            String creatorType, UUID creatorId) {
+        var def = loadProjectWorkflow(workspace, project);
+        requireStatus(def, status, project == null);
+        if (def == null || project == null || assigned) return null;
+        return resolve(workspace, def, status, creatorType, creatorId);
     }
 
-    private WorkflowDefinition decodeWorkflow(
-            UUID id, String name, String description, boolean isDefault, String rawSteps) {
-        List<WorkflowStep> steps = new ArrayList<>();
-        if (rawSteps != null && !rawSteps.isBlank()) {
-            try {
-                JsonNode arr = json.readTree(rawSteps);
-                if (arr != null && arr.isArray()) {
-                    for (JsonNode item : arr) {
-                        String statusKey = item.path("status_key").asText("");
-                        if (statusKey.isEmpty()) {
-                            continue;
-                        }
-                        JsonNode hNode = item.path("handler");
-                        String hType = hNode.isObject() ? hNode.path("type").asText("none") : "none";
-                        String hId = hNode.isObject() ? hNode.path("id").asText("") : "";
-                        steps.add(new WorkflowStep(
-                                statusKey,
-                                new WorkflowHandler(hType.isEmpty() ? "none" : hType, hId),
-                                item.path("instructions").asText(""),
-                                item.path("next_status_key").asText(""),
-                                item.path("back_status_key").asText("")));
-                    }
-                }
-            } catch (JsonProcessingException ignored) {
-                // Corrupt step payload falls back to empty step list.
-            }
+    record Transition(String status, ResolvedHandoff handoff) {}
+
+    Transition transition(IssueRow issue, UUID project, String requestedStatus, boolean explicitStatus,
+            boolean assigneeTouched, boolean enterOnMove, Actor actor) {
+        String previous = issue.status();
+        String status = requestedStatus == null ? previous : requestedStatus;
+        boolean changing = !status.equals(previous);
+        boolean moving = !Objects.equals(project, issue.projectId());
+        if (!changing && !moving) return new Transition(status, null);
+        UUID workspace = issue.workspaceId();
+        Definition def = loadProjectWorkflow(workspace, project);
+        if (project == null || def == null) {
+            if (changing) requireStatus(def, status, true);
+            return new Transition(status, null);
         }
-        return new WorkflowDefinition(
-                id, name == null ? "" : name, description == null ? "" : description, isDefault, steps);
+        if (moving && !explicitStatus && !def.isDefault() && !def.hasStatus(previous)) {
+            status = moveTarget(workspace, def, previous);
+        }
+        if (changing || moving && !def.isDefault()) requireStatus(def, status, false);
+        if (explicitStatus && changing) guardBoundStep(actor, issue, def);
+        boolean entering = moving ? enterOnMove : explicitStatus && changing;
+        if (!entering || assigneeTouched || issue.triageState() != null) return new Transition(status, null);
+        return new Transition(status, resolve(workspace, def, status, issue.creatorType(), issue.creatorId()));
     }
 
-    /**
-     * Validates a target status against the project's custom workflow (Default workflow accepts
-     * every active catalog status) and resolves any step handoff assignee & brief.
-     */
-    ResolvedHandoff applyProjectWorkflow(
-            UUID workspaceId,
-            UUID targetProjectId,
-            String previousStatus,
-            String targetStatus,
-            boolean statusExplicitlyTouched,
-            boolean assigneeExplicitlyTouched,
-            boolean enterStepOnMoveOrCreate,
-            String creatorType,
-            UUID creatorId) {
-        WorkflowDefinition wf = loadProjectWorkflow(workspaceId, targetProjectId);
-        if (wf == null) {
-            return null;
-        }
-        if (!wf.isDefault() && !wf.steps().isEmpty() && !wf.hasStatus(targetStatus)) {
-            throw IssueApiException.badRequest(
-                    "status_not_in_workflow",
-                    "status \"" + targetStatus + "\" is not part of workflow \"" + wf.name() + "\"");
-        }
-        boolean enteredStep = enterStepOnMoveOrCreate
-                || (statusExplicitlyTouched && !Objects.equals(previousStatus, targetStatus));
-        if (!enteredStep) {
-            return null;
-        }
-        WorkflowStep step = wf.step(targetStatus);
-        if (step == null || !step.handsOff()) {
-            return null;
-        }
-
-        TargetAssignee resolvedTarget =
-                resolveStepTarget(workspaceId, targetProjectId, step, creatorType, creatorId);
-        if (resolvedTarget == null) {
-            return null;
-        }
-
-        String brief = buildHandoffBrief(workspaceId, wf, step);
-        if (assigneeExplicitlyTouched) {
-            // Caller explicitly chose the assignee; no automatic reassignment, only step validation.
-            return null;
-        }
-        return new ResolvedHandoff(wf, step, resolvedTarget.type(), resolvedTarget.id(), brief);
-    }
-
-    private record TargetAssignee(String type, UUID id) {}
-
-    private TargetAssignee resolveStepTarget(
-            UUID workspaceId, UUID projectId, WorkflowStep step, String creatorType, UUID creatorId) {
-        String type = step.handler().type();
-        return switch (type) {
-            case "agent" -> {
-                UUID id = ReadContext.parseId(step.handler().id());
-                if (id == null) yield null;
-                Boolean ok = jdbc.sql("""
-                        SELECT EXISTS (
-                            SELECT 1 FROM agent
-                            WHERE id = ? AND workspace_id = ? AND kind = 'user' AND archived_at IS NULL
-                        )
-                        """)
-                        .params(id, workspaceId)
-                        .query(Boolean.class)
-                        .single();
-                yield Boolean.TRUE.equals(ok) ? new TargetAssignee("agent", id) : null;
-            }
-            case "squad" -> {
-                UUID id = ReadContext.parseId(step.handler().id());
-                if (id == null) yield null;
-                Boolean ok = jdbc.sql("""
-                        SELECT EXISTS (
-                            SELECT 1 FROM squad
-                            WHERE id = ? AND workspace_id = ? AND archived_at IS NULL
-                        )
-                        """)
-                        .params(id, workspaceId)
-                        .query(Boolean.class)
-                        .single();
-                yield Boolean.TRUE.equals(ok) ? new TargetAssignee("squad", id) : null;
-            }
-            case "member" -> {
-                UUID id = ReadContext.parseId(step.handler().id());
-                if (id == null) yield null;
-                yield actors.isActiveNonGuestMember(workspaceId, id) ? new TargetAssignee("member", id) : null;
-            }
-            case "project_lead" -> {
-                if (projectId == null) yield null;
-                yield jdbc.sql("""
-                        SELECT lead_type, lead_id FROM project
-                        WHERE id = ? AND workspace_id = ?
-                        """)
-                        .params(projectId, workspaceId)
-                        .query((rs, i) -> {
-                            String lt = rs.getString("lead_type");
-                            UUID lid = rs.getObject("lead_id", UUID.class);
-                            return (lt != null && !lt.isEmpty() && lid != null)
-                                    ? new TargetAssignee(lt, lid)
-                                    : null;
-                        })
-                        .optional()
-                        .orElse(null);
-            }
-            case "creator" -> (creatorType != null && !creatorType.isEmpty() && creatorId != null)
-                    ? new TargetAssignee(creatorType, creatorId)
-                    : null;
+    private ResolvedHandoff resolve(UUID workspace, Definition def, String status, String creatorType, UUID creatorId) {
+        var target = def.target(status, creatorType, creatorId);
+        if (target == null) return null;
+        String sql = switch (target.type()) {
+            case "agent" -> """
+                    SELECT 1 FROM agent WHERE workspace_id=? AND id=? AND kind='user' AND archived_at IS NULL
+                    """;
+            case "squad" -> """
+                    SELECT 1 FROM squad s JOIN agent a ON a.workspace_id=s.workspace_id AND a.id=s.leader_id
+                    WHERE s.workspace_id=? AND s.id=? AND s.archived_at IS NULL
+                      AND a.kind='user' AND a.archived_at IS NULL
+                    """;
+            case "member" -> "SELECT 1 FROM member WHERE workspace_id=? AND user_id=?";
             default -> null;
         };
+        if (sql == null || jdbc.sql(sql).params(workspace, target.id()).query(Integer.class).optional().isEmpty()) {
+            return null;
+        }
+        return new ResolvedHandoff(def, status, target.type(), target.id());
     }
 
-    private String buildHandoffBrief(UUID workspaceId, WorkflowDefinition wf, WorkflowStep step) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("Workflow: ").append(wf.name().isEmpty() ? "Default" : wf.name());
-        sb.append(" (step: ").append(step.statusKey()).append(")");
-        if (step.instructions() != null && !step.instructions().isBlank()) {
-            sb.append("\n\n").append(step.instructions().strip());
-        }
-        if (step.nextStatusKey() != null && !step.nextStatusKey().isBlank()) {
-            sb.append("\nNext status when complete: ").append(step.nextStatusKey());
-        }
-        if (step.backStatusKey() != null && !step.backStatusKey().isBlank()) {
-            sb.append("\nReturn status if changes needed: ").append(step.backStatusKey());
-        }
-        return sb.toString();
+    String handoffBrief(IssueRow issue, ResolvedHandoff handoff) {
+        if (!handoff.startsTask()) return "";
+        return workflows.forHandoff(issue.workspaceId(), issue.id(), handoff.workflow(), handoff.status());
     }
 
     WorkflowHandoffPreviewResponse previewWorkflowHandoff(
             ReadContext ctx, IssueRow issue, String statusParam, String projectParam) {
-        String status = statusParam == null ? "" : statusParam.strip();
-        String projectRaw = projectParam == null ? "" : projectParam.strip();
+        String status = statusParam == null ? "" : statusParam;
+        String projectRaw = projectParam == null ? "" : projectParam;
         if (status.isEmpty() && projectRaw.isEmpty()) {
             throw IssueApiException.badRequest("status is required");
         }
@@ -516,28 +334,10 @@ class IssueWorkflowSupport {
             }
             enterOnMove = true;
         }
-        String targetStatus = status.isEmpty()
-                ? issue.status()
-                : resolveActiveStatusOrThrow(issue.workspaceId(), status).key();
-
-        WorkflowDefinition wf = loadProjectWorkflow(issue.workspaceId(), targetProjectId);
-        if (wf != null && !wf.isDefault() && !wf.steps().isEmpty() && status.isEmpty() && enterOnMove) {
-            if (!wf.hasStatus(targetStatus)) {
-                targetStatus = wf.steps().getFirst().statusKey();
-            }
-        }
-
-        ResolvedHandoff handoff = applyProjectWorkflow(
-                issue.workspaceId(),
-                targetProjectId,
-                issue.status(),
-                targetStatus,
-                !status.isEmpty(),
-                false,
-                enterOnMove,
-                issue.creatorType(),
-                issue.creatorId());
-
+        Transition transition = transition(issue, targetProjectId, status.isEmpty() ? null : status,
+                !status.isEmpty(), false, enterOnMove, null);
+        String targetStatus = transition.status();
+        ResolvedHandoff handoff = transition.handoff();
         String prevAssigneeId = issue.assigneeId() == null ? null : issue.assigneeId().toString();
         if (handoff == null) {
             return new WorkflowHandoffPreviewResponse(
@@ -569,31 +369,22 @@ class IssueWorkflowSupport {
                 issue.assigneeType(),
                 prevAssigneeId,
                 activeRuns,
-                handoff.brief());
+                handoffBrief(issue, handoff));
     }
 
     List<WorkflowHandoffRun> findAssigneeActiveRuns(IssueRow issue) {
-        UUID activeAgentId = resolveAssigneeAgentId(issue.workspaceId(), issue.assigneeType(), issue.assigneeId());
-        if (activeAgentId == null) {
+        if (issue.assigneeId() == null
+                || !("agent".equals(issue.assigneeType()) || "squad".equals(issue.assigneeType()))) {
             return List.of();
         }
-        return jdbc.sql("""
-                SELECT id, agent_id, status, COALESCE(started_at, created_at) AS effective_started_at
-                FROM agent_task_queue
-                WHERE issue_id = ? AND agent_id = ?
-                  AND status IN ('queued', 'deferred', 'dispatched', 'running', 'waiting_local_directory')
-                ORDER BY created_at ASC
-                """)
-                .params(issue.id(), activeAgentId)
+        return jdbc.sql(ASSIGNEE_RUNS).param("issue_id", issue.id())
+                .param("assignee_id", issue.assigneeId()).param("assignee_type", issue.assigneeType())
                 .query((rs, i) -> {
-                    Timestamp ts = rs.getTimestamp("effective_started_at");
+                    Timestamp started = rs.getTimestamp("started_at");
                     return new WorkflowHandoffRun(
-                            rs.getObject("id", UUID.class).toString(),
-                            rs.getObject("agent_id", UUID.class).toString(),
-                            rs.getString("status"),
-                            ReadContext.timestamp(ts));
-                })
-                .list();
+                            rs.getString("id"), rs.getString("agent_id"), rs.getString("status"),
+                            ReadContext.timestamp(started != null ? started : rs.getTimestamp("created_at")));
+                }).list();
     }
 
     UUID resolveAssigneeAgentId(UUID workspaceId, String assigneeType, UUID assigneeId) {

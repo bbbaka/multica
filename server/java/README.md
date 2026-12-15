@@ -69,6 +69,7 @@ The runner fails on skipped comparisons or missing required tests.
 ## HTTP endpoints
 
 `java -jar server/bin/java/multica-server.jar` listens on `127.0.0.1:${PORT:-8081}`.
+Set `SERVER_ADDRESS` to bind another interface.
 Use a separate `PORT` for Go. The following routes can be exercised directly on the Java listener.
 They receive no traffic from Go automatically.
 
@@ -102,7 +103,7 @@ Unix sockets and other Redis query options are unsupported. Unset `REDIS_URL` fo
 Match `FRONTEND_ORIGIN`, `CORS_ALLOWED_ORIGINS`, `MULTICA_PUBLIC_URL`, `MULTICA_APP_URL`, the plugin origin,
 cookie settings, trusted proxies and feature flags with the Go server.
 MCP registration shares the Go Redis counter. Set `RATE_LIMIT_MCP_OAUTH_DCR` to control registrations per IP per hour.
-Use JVM properties `-Dmultica.commit=...` and `-Dmultica.version=...` for build metadata.
+Set `COMMIT` and `VERSION` or JVM properties `-Dmultica.commit=...` and `-Dmultica.version=...` for build metadata.
 
 ## Direct authentication and workspace APIs
 

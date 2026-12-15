@@ -46,7 +46,7 @@ final class IssueRunService {
 
     private record Candidate(UUID issueId, String status, String previousStatus, String assigneeType, UUID assigneeId,
             boolean assignmentChanged, boolean inTriage, boolean handoff) {}
-    private record Decision(UUID agent, String source, String decline) {
+    record Decision(UUID agent, String source, String decline) {
         static Decision declined(String reason) {
             return new Decision(null, null, reason);
         }
@@ -97,7 +97,7 @@ final class IssueRunService {
                 }
                 String status = present(input.status()) ? input.status() : issue.status();
                 ResolvedHandoff handoff = assigned || !present(input.status()) ? null
-                        : previewHandoff(ctx.workspaceId(), issue.projectId(), issue.status(), status,
+                        : previewHandoff(ctx.workspaceId(), issue.projectId(), issue, status,
                                 issue.creatorType(), issue.creatorId());
                 String type = assigned ? input.assigneeType() : issue.assigneeType();
                 UUID id = assigned ? assignee : issue.assigneeId();
@@ -117,12 +117,13 @@ final class IssueRunService {
         return value != null && !value.isEmpty();
     }
 
-    private ResolvedHandoff previewHandoff(UUID workspace, UUID project, String previous, String status,
+    private ResolvedHandoff previewHandoff(UUID workspace, UUID project, IssueRow previous, String status,
             String creatorType, UUID creatorId) {
         if (project == null) return null;
         try {
-            return workflows.applyProjectWorkflow(workspace, project, previous, status, true, false,
-                    previous == null, creatorType, creatorId);
+            return previous == null
+                    ? workflows.startingStep(workspace, project, status, false, creatorType, creatorId)
+                    : workflows.transition(previous, project, status, true, false, false, null).handoff();
         } catch (IssueApiException invalidStep) {
             return null;
         }
@@ -193,13 +194,21 @@ final class IssueRunService {
         return new Decision(agentId, assignment ? "assign" : "status", null);
     }
 
-    IssueRunOutcome dispatch(HttpServletRequest request, ReadContext ctx, Actor actor, IssueRow issue,
-            String previousStatus, boolean assignmentChanged, boolean handoff, boolean suppressed, String note) {
+    Decision plan(HttpServletRequest request, ReadContext ctx, Actor actor, IssueRow issue,
+            String previousStatus, boolean assignmentChanged, boolean handoff) {
         var input = new Candidate(issue.id(), issue.status(), previousStatus, issue.assigneeType(), issue.assigneeId(),
                 assignmentChanged, issue.triageState() != null, handoff);
         try {
-            Decision decision = evaluate(request, ctx, actor, input);
-            if (decision == null) return null;
+            return evaluate(request, ctx, actor, input);
+        } catch (DataAccessException failure) {
+            return Decision.declined("internal_error");
+        }
+    }
+
+    IssueRunOutcome dispatch(HttpServletRequest request, ReadContext ctx, Actor actor, IssueRow issue,
+            Decision decision, boolean handoff, boolean suppressed, String note) {
+        if (decision == null) return null;
+        try {
             String reason = decision.decline();
             if (reason == null && suppressed) reason = "run_suppressed";
             if ("run_suppressed".equals(reason) || "invocation_not_allowed".equals(reason)) {
@@ -220,7 +229,7 @@ final class IssueRunService {
                     ctx.workspaceId(), issue.id(), decision.agent(), issue.priority(), RunOrigin.DERIVED,
                     "member".equals(actor.type()) ? actor.id() : null, null, List.of(), false,
                     squad, squad ? issue.assigneeId() : null, note, issue.status(),
-                    handoff ? issue.revision() : null, false, false, null, null, false));
+                    handoff && squad ? issue.revision() : null, false, false, null, null, false));
             actors.maybeAutoArchiveActorInboxOnAgentTrigger(ctx.workspaceId(), issue.id(), actor);
             return outcome(issue, "queued");
         } catch (DuplicatePendingTaskException duplicate) {
