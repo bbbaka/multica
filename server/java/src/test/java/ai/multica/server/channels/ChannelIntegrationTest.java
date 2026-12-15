@@ -147,6 +147,7 @@ class ChannelIntegrationTest {
 
     private static String reply(Call call) {
         String path = call.path();
+        if (path.equals("/users/local[bot]")) return "{\"id\":23456}";
         if (path.equals("/app/installations/" + installation + "/access_tokens")) {
             return "{\"token\":\"local-installation\",\"permissions\":{\"actions\":\"read\"}}";
         }
@@ -1676,6 +1677,18 @@ class ChannelIntegrationTest {
                 pipeline.close();
             }
         }
+    }
+
+    @Test
+    void gitCommitIdentityLooksUpAndCachesOnlyThePublicBotAccount() {
+        var first = github.botIdentity();
+        assertThat(first.login()).isEqualTo("local[bot]");
+        assertThat(first.email()).isEqualTo("23456+local[bot]@users.noreply.github.com");
+        assertThat(github.botIdentity()).isEqualTo(first);
+        assertThat(calls).hasSize(1);
+        var lookup = calls.remove();
+        assertThat(lookup.path()).isEqualTo("/users/local[bot]");
+        assertThat(lookup.headers().getFirst("Authorization")).isNull();
     }
 
     @Test

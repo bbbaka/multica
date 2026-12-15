@@ -2,8 +2,10 @@ package ai.multica.server.daemon;
 
 import ai.multica.server.account.AvatarUrls;
 import ai.multica.server.apps.AppOverlay;
+import ai.multica.server.channels.GitHubAndVcsService;
 import ai.multica.server.crypto.AgentSecretCodec;
 import ai.multica.server.daemon.DaemonModels.RuntimeProfileRow;
+import ai.multica.server.reads.IssueStatusReads;
 import ai.multica.server.reads.ReadContext;
 import ai.multica.server.reads.SqlcQueries;
 import ai.multica.server.tasks.TaskRecord;
@@ -28,6 +30,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.SqlArrayValue;
@@ -66,7 +69,10 @@ public class DaemonTaskPayloadHydrator {
     private final AgentSecretCodec secrets;
     private final AvatarUrls avatars;
     private final DaemonAccessService access;
+    private static final String LIST_STATUSES = SqlcQueries.load("issue_status.sql").statement("ListIssueStatusEntries");
     private final AppOverlay apps;
+    private final GitHubAndVcsService github;
+    private final String wecomLocale;
 
     public DaemonTaskPayloadHydrator(
             JdbcClient jdbc,
@@ -74,13 +80,18 @@ public class DaemonTaskPayloadHydrator {
             AgentSecretCodec secrets,
             AvatarUrls avatars,
             DaemonAccessService access,
-            AppOverlay apps) {
+            AppOverlay apps,
+            GitHubAndVcsService github,
+            Environment env) {
         this.jdbc = jdbc;
         this.json = json;
         this.secrets = secrets;
         this.avatars = avatars;
         this.access = access;
         this.apps = apps;
+        this.github = github;
+        wecomLocale = "en".equalsIgnoreCase(env.getProperty("MULTICA_WECOM_DEFAULT_LOCALE", "").strip())
+                ? "en" : "zh-Hans";
     }
 
     public record HydratedClaim(
@@ -315,14 +326,19 @@ public class DaemonTaskPayloadHydrator {
     private record ChatInput(UUID id, String role, String content, boolean memberMessage, Timestamp mediaPending) {}
 
     private void hydrateChatFields(ObjectNode out, TaskRecord task, UUID workspace, JsonNode context) {
-        record Session(String title, boolean intro, UUID project) {}
+        record Session(String title, boolean intro, UUID project, boolean qoder, String language) {}
         Session session = jdbc.sql("""
-                SELECT title, is_agent_intro, project_id FROM chat_session
-                WHERE id=:id AND workspace_id=:workspace AND agent_id=:agent
+                SELECT s.title, s.is_agent_intro, s.project_id, r.provider='qoder_cloud' AS qoder, u.language
+                FROM chat_session s
+                LEFT JOIN agent_runtime r ON r.workspace_id=s.workspace_id AND r.id=:runtime
+                LEFT JOIN "user" u ON r.provider='qoder_cloud' AND u.id=COALESCE(:initiator, s.creator_id)
+                WHERE s.id=:id AND s.workspace_id=:workspace AND s.agent_id=:agent
                 """)
                 .param("id", task.chatSessionId()).param("workspace", workspace).param("agent", task.agentId())
+                .param("runtime", task.runtimeId(), java.sql.Types.OTHER)
+                .param("initiator", task.initiatorUserId(), java.sql.Types.OTHER)
                 .query((rs,i) -> new Session(rs.getString("title"), rs.getBoolean("is_agent_intro"),
-                        rs.getObject("project_id", UUID.class))).single();
+                        rs.getObject("project_id", UUID.class), rs.getBoolean("qoder"), rs.getString("language"))).single();
         if (session.intro() && !jdbc.sql(CHAT.statement("ChatSessionHasUserMessage", "id"))
                 .param("id", task.chatSessionId()).query(Boolean.class).single()) out.put("chat_intro", true);
         if (session.project() != null) hydrateProject(out, workspace, session.project());
@@ -337,6 +353,10 @@ public class DaemonTaskPayloadHydrator {
                     return true;
                 }).optional();
 
+        if (session.qoder()) {
+            out.put("chat_notice_locale", noticeLocale(out.path("chat_channel_type").asText(""),
+                    out.path("chat_type").asText(""), session.language(), wecomLocale));
+        }
         boolean legacy = task.chatInputTaskId() == null;
         var rows = jdbc.sql(legacy ? CHAT.statement("ListChatMessagesForLegacyTask", "id")
                                    : CHAT.statement("ListChatInputMessages", "id"))
@@ -397,6 +417,17 @@ public class DaemonTaskPayloadHydrator {
             ArrayNode values = out.putArray("chat_message_attachments");
             for (UUID id : ids) attachments.getOrDefault(id, List.of()).forEach(values::add);
         }
+    }
+
+    static String noticeLocale(String channel, String type, String language, String wecomLocale) {
+        if ((channel.isEmpty() || "p2p".equals(type)) && language != null && !language.isBlank()) {
+            return language.strip();
+        }
+        return switch (channel) {
+            case "wecom" -> wecomLocale;
+            case "dingtalk", "lark" -> "zh-Hans";
+            default -> "en";
+        };
     }
 
     private void hydrateRuntimeProfileFields(ObjectNode out, UUID runtimeId, UUID workspaceId) {
@@ -785,17 +816,37 @@ public class DaemonTaskPayloadHydrator {
                 .optional();
 
         // Workspace repos & settings
-        jdbc.sql("SELECT repos, settings, slug FROM workspace WHERE id = :id")
+        jdbc.sql("SELECT repos, settings, slug, context FROM workspace WHERE id = :id")
                 .param("id", workspaceId)
                 .query((rs, i) -> {
                     out.put("workspace_slug", rs.getString("slug"));
+                    putIfNonEmpty(out, "workspace_context", rs.getString("context"));
                     JsonNode reposNode = parseJson(rs.getString("repos"), json.createArrayNode());
                     if (!out.has("repos")) out.set("repos", reposNode.isArray() ? reposNode : json.createArrayNode());
                     JsonNode settingsNode = parseJson(rs.getString("settings"), json.createObjectNode());
                     out.set("workspace_settings", settingsNode.isObject() ? settingsNode : json.createObjectNode());
+                    boolean bot = "bot".equals(settingsNode.path("agent_git_identity_mode").asText());
+                    out.put("agent_git_identity_mode", bot ? "bot" : "host");
                     return true;
                 })
                 .optional();
+        if ("bot".equals(out.path("agent_git_identity_mode").asText())) {
+            var bot = github.botIdentity();
+            out.put("github_bot_name", bot.login()).put("github_bot_email", bot.email());
+        }
+        var statuses = json.createArrayNode();
+        int omitted = jdbc.sql(LIST_STATUSES).param("workspace_id", workspaceId).param("include_archived", false)
+                .query((rs, i) -> {
+                    if (rs.getBoolean("is_system")) return false;
+                    if (statuses.size() == 30) return true;
+                    String key = rs.getString("key");
+                    var status = statuses.addObject().put("key", key).put("name", rs.getString("name"))
+                            .put("category", IssueStatusReads.wireCategory(key, rs.getString("category")));
+                    putIfNonEmpty(status, "description", rs.getString("description"));
+                    return false;
+                }).list().stream().mapToInt(extra -> extra ? 1 : 0).sum();
+        if (!statuses.isEmpty()) out.set("issue_statuses", statuses);
+        if (omitted > 0) out.put("issue_statuses_omitted", omitted);
     }
 
     private ObjectNode mergeAgentAndWorkspaceMcp(

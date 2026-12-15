@@ -27,7 +27,7 @@ final class QoderApi {
         }
 
         Failure(int status, String code) {
-            super(status == 0 ? "Remote API request failed" : "Remote API returned HTTP " + status);
+            super(status == 0 ? "remote API transport failed" : "remote API returned HTTP " + status);
             this.status = status;
             this.code = code;
         }

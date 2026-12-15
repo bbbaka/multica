@@ -19,12 +19,12 @@ The standard and extension test suites use PostgreSQL and Redis. Export the exte
 Only 23 reads and two preference writes support signed Go delegation. Native Java endpoints are exercised directly.
 The primary role enables [workers](src/main/java/ai/multica/server/workers), event consumers and cross-node realtime.
 Two Java processes took turns running ten job types without duplicate execution. Seat recovery and heartbeat tests passed.
-A managed task advances an issue to review only while it owns the same issue revision.
+[Managed execution](src/main/java/ai/multica/server/daemon/QoderSupervisor.java) uses PostgreSQL leadership and encrypted journals.
+Tests cover owner revocation, handover, interrupted submission, issue review and chat delivery with a loopback provider.
 The Go maintenance client passed pause, resume and verification. Metrics and collaboration callbacks use separate ports.
 [Live comparisons](verify-live.py) passed both switch configurations and sharded, dual and legacy client tests on three JVMs.
 
 ## Next steps
-Complete managed cloud execution, remaining daemon payloads and per-process services against the Go implementation.
-Keep external provider checks on local fixtures. Exercise retries, ownership changes, restarts and shutdown.
+Compare remaining daemon payloads, process services and deployment defaults with the Go implementation.
 Run both Maven profiles, the live comparison, Go race tests and script checks after changes.
 Reconcile mapping inventory with HTTP, WebSocket, provider and scheduler behavior before selecting a production writer.

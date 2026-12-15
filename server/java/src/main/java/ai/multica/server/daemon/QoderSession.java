@@ -75,7 +75,10 @@ final class QoderSession {
             if (Set.of(401, 403, 404).contains(error.status)) {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 for (Run r : state.runs) {
-                    if (!r.sessionId.isEmpty() && !"final".equals(r.phase)) remote.cancelSession(r.sessionId, deadline);
+                    if (!r.sessionId.isEmpty() && !"final".equals(r.phase)
+                            && !remote.cancelSession(r.sessionId, deadline)) {
+                        throw new QoderApi.Failure(0, "cancellation_pending");
+                    }
                 }
                 throw new IllegalStateException("Managed runtime access lost");
             }

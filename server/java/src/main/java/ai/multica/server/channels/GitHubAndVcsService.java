@@ -87,6 +87,7 @@ public class GitHubAndVcsService {
     private final Environment env;
     private final ApplicationEventPublisher events;
     private final HttpClient httpClient;
+    private volatile long botUserId;
 
     private final Map<String, Deque<Long>> stripeAbsIpBuckets = new ConcurrentHashMap<>();
     private final Map<String, Deque<Long>> stripeBadCredIpBuckets = new ConcurrentHashMap<>();
@@ -113,6 +114,28 @@ public class GitHubAndVcsService {
     }
 
     // ── GitHub Configuration Helpers ─────────────────────────────────────────
+
+    public record BotIdentity(String login, String email) {}
+
+    public BotIdentity botIdentity() {
+        String slug = ChannelCryptoSupport.prop(env, "GITHUB_APP_SLUG").strip();
+        if (slug.isEmpty()) return new BotIdentity("multica[bot]", "github@multica.ai");
+        String login = slug + "[bot]";
+        long id = botUserId;
+        if (id == 0) {
+            try {
+                id = Long.parseLong(ChannelCryptoSupport.prop(env, "GITHUB_APP_BOT_USER_ID").strip());
+            } catch (NumberFormatException ignored) {
+            }
+            if (id <= 0) {
+                String path = "/users/" + org.springframework.web.util.UriUtils.encodePathSegment(login, StandardCharsets.UTF_8);
+                var user = getGitHubApiJson(path, null, Duration.ofSeconds(5));
+                if (user != null) id = user.path("id").asLong();
+            }
+            if (id > 0) botUserId = id;
+        }
+        return new BotIdentity(login, id > 0 ? id + "+" + login + "@users.noreply.github.com" : "github@multica.ai");
+    }
 
     private String githubApiBase() {
         return stripTrailingSlash(
@@ -784,13 +807,13 @@ public class GitHubAndVcsService {
 
     private JsonNode getGitHubApiJson(String pathAndQuery, String bearerToken, Duration timeout) {
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(githubApiBase() + pathAndQuery))
+            var builder = HttpRequest.newBuilder(URI.create(githubApiBase() + pathAndQuery))
                     .timeout(timeout)
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .header("Accept", "application/vnd.github+json")
-                    .header("Authorization", "Bearer " + bearerToken)
-                    .GET()
-                    .build();
+                    .header("User-Agent", "multica");
+            if (bearerToken != null) builder.header("Authorization", "Bearer " + bearerToken);
+            HttpRequest req = builder.GET().build();
             HttpResponse<byte[]> resp = httpClient.send(req, ProviderResponses.bounded(4 << 20, timeout));
             if (resp.statusCode() != 200) {
                 return null;

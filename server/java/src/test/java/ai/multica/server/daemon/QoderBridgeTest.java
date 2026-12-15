@@ -196,4 +196,340 @@ class QoderBridgeTest {
         run.reply.put("locale", "en");
         assertThat(QoderReplyFiles.output(run)).contains("after 3 attempts", "restarted", "delivery could not be confirmed");
     }
+
+    private void step() {
+        var execution = new QoderExecution(session, github, json);
+        session.poll(execution::step);
+    }
+
+    private void restart() throws Exception {
+        var state = QoderJournal.read(json, json.writeValueAsString(session.state), workspace, session.settings);
+        when(store.load(target)).thenReturn(new QoderConnections.Snapshot(session.settings, state));
+        session = new QoderSession(store, target, base);
+    }
+
+    private Reply task(Call call) {
+        if (call.path().endsWith("/status")) return new Reply(200, Map.of("status", "running"));
+        if (call.path().endsWith("/tasks/claim") || call.path().startsWith("/api/daemon/tasks/")) {
+            return new Reply(200, Map.of());
+        }
+        return new Reply(404, Map.of());
+    }
+
+    private List<Call> posts(String suffix) {
+        return calls.stream().filter(c -> c.method().equals("POST") && c.path().endsWith(suffix)).toList();
+    }
+
+    private Map<String, ?> textEvent(String id, String type, String value) {
+        return Map.of("id", id, "type", type, "content", List.of(Map.of("type", "text", "text", value)));
+    }
+
+    private Map<String, ?> idle() {
+        return Map.of("id", "end", "type", "session.status_idle", "stop_reason", Map.of("type", "end_turn"));
+    }
+
+    @Test
+    void ambiguousSessionCreationIsNeverRepeatedAfterRestart() throws Exception {
+        Run first = run();
+        handler = call -> call.path().equals("/provider/sessions") ? new Reply(503, Map.of()) : task(call);
+        assertThatThrownBy(this::step).isInstanceOf(QoderApi.Failure.class);
+        assertThat(first.phase).isEqualTo("creating");
+        restart();
+        step();
+        assertThat(session.state.runs).isEmpty();
+        assertThat(posts("/provider/sessions")).hasSize(1);
+        assertThat(posts("/fail")).hasSize(1);
+        assertThat(posts("/fail").getFirst().body()).contains("creation was not confirmed", "qoder_cloud_execution");
+        assertThat(posts("/complete")).isEmpty();
+    }
+
+    @Test
+    void unconfirmedMessageIsRecoveredFromEventsAndNeverResent() throws Exception {
+        var run = run();
+        run.resources.add(QoderResources.repository("https://github.com/team/example", "refs/heads/topic"));
+        handler = call -> switch (call.path()) {
+            case "/provider/sessions" -> new Reply(200, Map.of("id", "s1"));
+            case "/provider/sessions/s1/events" -> call.method().equals("POST")
+                    ? new Reply(502, Map.of()) : new Reply(200, Map.of("data", List.of(
+                            textEvent("e0", "agent.message", "older output"), textEvent("e1", "user.message", "example"),
+                            Map.of("type", "agent.tool_use", "id", "e2", "name", "test", "input", Map.of("a", 1)),
+                            Map.of("type", "agent.mcp_tool_result", "id", "e3", "tool_use_id", "e2"),
+                            Map.of("type", "session.error", "id", "e4", "error", Map.of("message", "retry",
+                                    "retry_status", Map.of("type", "retrying"))),
+                            Map.of("type", "span.model_request_end", "id", "e5", "model_usage", Map.of("credits", 0.3)),
+                            textEvent("e6", "agent.message", "final"), idle())));
+            case "/provider/sessions/s1" -> new Reply(200, Map.of("usage", Map.of("total_credits", 0.75)));
+            default -> task(call);
+        };
+        assertThatThrownBy(this::step).isInstanceOf(QoderApi.Failure.class);
+        assertThat(run.phase).isEqualTo("sending");
+        assertThat(json.writeValueAsString(session.state)).doesNotContain("mat_fixture", "repository-test");
+        var create = json.readTree(posts("/provider/sessions").getFirst().body());
+        assertThat(create.path("resources").get(0).path("authorization_token").asText()).isEqualTo("repository-test");
+        assertThat(create.path("metadata").path("multica_workspace_id").asText()).isEqualTo(workspace.toString());
+        restart();
+        step();
+        assertThat(session.state.runs).isEmpty();
+        assertThat(posts("/events")).hasSize(1);
+        assertThat(posts("/messages")).hasSize(4);
+        for (int i = 0; i < 4; i++) {
+            var message = json.readTree(posts("/messages").get(i).body()).path("messages").get(0);
+            assertThat(message.path("seq").asInt()).isEqualTo(i + 1);
+            assertThat(message.path("idempotency_key").asText()).isEqualTo("qoder:" + List.of("e2", "e3", "e4", "e6").get(i));
+        }
+        assertThat(posts("/messages").get(1).body()).contains("call_id", "e2");
+        assertThat(posts("/usage").getFirst().body()).contains("750000");
+        assertThat(posts("/complete")).hasSize(1);
+        assertThat(posts("/complete").getFirst().body()).contains("final", "s1").doesNotContain("older output");
+    }
+
+    @Test
+    void continuationUsesResourceFingerprintLimitsHistoryAndBillsOnlyNewUsage() throws Exception {
+        Run run = run();
+        run.priorSessionId = "prior";
+        var auth = new QoderResources(session, github).authorize(run.resources);
+        handler = call -> switch (call.path()) {
+            case "/provider/sessions/prior" -> new Reply(200, Map.of(
+                    "status", "idle", "agent", Map.of("id", "agent_one"), "environment_id", "env_one",
+                    "metadata", Map.of("multica_resources", auth.fingerprint()),
+                    "usage", Map.of("total_credits", run.started ? 4.5 : 4.25)));
+            case "/provider/sessions/prior/events" -> {
+                if (call.method().equals("POST")) yield new Reply(200, Map.of());
+                if (call.query().contains("desc")) yield new Reply(200, Map.of("data", List.of(Map.of("id", "base"))));
+                if (call.query().contains("after_id=base")) yield new Reply(200, Map.of("data", List.of(
+                        textEvent("first", "user.message", "example"), textEvent("next", "agent.message", "one")),
+                        "has_more", true, "next_page", "page one"));
+                yield new Reply(200, Map.of("data", List.of(textEvent("next", "agent.message", "one"),
+                        textEvent("last", "agent.message", "two"), idle())));
+            }
+            default -> task(call);
+        };
+        step();
+        assertThat(run.continued).isTrue();
+        assertThat(run.page).isEqualTo("page one");
+        step();
+        assertThat(calls).anyMatch(call -> call.query() != null && call.query().contains("page=page+one"));
+        assertThat(posts("/provider/sessions")).isEmpty();
+        assertThat(posts("/events")).hasSize(1);
+        assertThat(posts("/messages")).hasSize(2);
+        assertThat(posts("/complete").getFirst().body()).contains("two");
+        assertThat(posts("/usage").getFirst().body()).contains("250000");
+    }
+
+    @Test
+    void deniedOrRateLimitedSubmissionsPreserveTheCorrectRetryBoundary() {
+        Run run = run();
+        handler = call -> switch (call.path()) {
+            case "/provider/sessions" -> new Reply(429, Map.of());
+            default -> task(call);
+        };
+        step();
+        assertThat(run.phase).isEqualTo("prepared");
+        assertThat(run.retryAt).isAfter(Instant.now());
+        step();
+        assertThat(posts("/provider/sessions")).hasSize(1);
+        run.retryAt = Instant.EPOCH;
+        handler = call -> switch (call.path()) {
+            case "/provider/sessions" -> new Reply(200, Map.of("id", "s1"));
+            case "/provider/sessions/s1/events" -> new Reply(429, Map.of());
+            default -> task(call);
+        };
+        step();
+        assertThat(run.phase).isEqualTo("created");
+        assertThat(run.submissionDeadline).isNull();
+        run.retryAt = Instant.EPOCH;
+        handler = call -> call.path().endsWith("/events") ? new Reply(400, Map.of()) : task(call);
+        step();
+        assertThat(posts("/provider/sessions")).hasSize(2);
+        assertThat(posts("/events")).hasSize(2);
+        assertThat(posts("/fail").getFirst().body()).contains("rejected the task message");
+        assertThat(session.state.runs).isEmpty();
+    }
+
+    @Test
+    void cancellationIsRecheckedBeforeTransferringAReplyFile() {
+        Run run = run();
+        run.sessionId = "s1";
+        run.reply = json.createObjectNode();
+        run.phase = "final";
+        run.outcome = "completed";
+        QoderReplyFiles.add(run, json.createObjectNode().put("file_id", "file"));
+        var execution = new QoderExecution(session, github, json);
+        handler = this::task;
+        session.poll(execution::step);
+        assertThat(run.hasPendingFiles()).isTrue();
+        handler = call -> call.path().endsWith("/status") ? new Reply(200, Map.of("status", "cancelled")) : task(call);
+        session.poll(execution::step);
+        assertThat(posts("/cancel-ack")).hasSize(1);
+        assertThat(posts("/complete")).isEmpty();
+        assertThat(calls).noneMatch(call -> call.path().contains("/files/"));
+        assertThat(session.state.runs).isEmpty();
+    }
+
+    @Test
+    void channelNoticesRespectRoomLanguageAndPersonalPreferencesOnlyForDirectMessages() {
+        assertThat(DaemonTaskPayloadHydrator.noticeLocale("", "", " ja ", "en")).isEqualTo("ja");
+        assertThat(DaemonTaskPayloadHydrator.noticeLocale("dingtalk", "group", "ko", "en")).isEqualTo("zh-Hans");
+        assertThat(DaemonTaskPayloadHydrator.noticeLocale("wecom", "group", "fr", "en")).isEqualTo("en");
+        assertThat(DaemonTaskPayloadHydrator.noticeLocale("lark", "p2p", "fr", "en")).isEqualTo("fr");
+        assertThat(DaemonTaskPayloadHydrator.noticeLocale("lark", "p2p", "  ", "en")).isEqualTo("zh-Hans");
+        assertThat(DaemonTaskPayloadHydrator.noticeLocale("slack", "group", "fr", "en")).isEqualTo("en");
+    }
+
+    private com.fasterxml.jackson.databind.node.ObjectNode claim(Run run) {
+        var task = json.createObjectNode().put("id", run.taskId).put("runtime_id", runtime)
+                .put("workspace_id", workspace.toString()).put("auth_token", run.taskToken);
+        task.putObject("agent").put("id", "agent-local").putObject("runtime_config").put("qoder_agent_id", "agent_one");
+        return task;
+    }
+
+    @Test
+    void quickCreateRetainsUserChoicesAndRecognizesOnlyRetriedDuplicates() throws Exception {
+        Run run = run();
+        var task = claim(run).put("quick_create_prompt", "Organize output").put("quick_create_priority", "low")
+                .put("parent_issue_id", "parent").put("squad_id", "team").put("project_id", "p");
+        task.putObject("quick_create_source_context").put("content", "prior");
+        new QoderPrompt(session, new QoderResources(session, github)).prepare(run, task);
+        assertThat(run.prompt).contains("read-only historical background", "Organize output", "prior");
+        run.output = "Here is the issue\n{\"title\":\" Output \",\"description\":\"Summary\",\"priority\":\"urgent\"}\n";
+        run.phase = "final";
+        run.outcome = "completed";
+        var actions = new QoderActions(session, json);
+        handler = call -> new Reply(503, Map.of());
+        assertThatThrownBy(() -> session.poll(() -> actions.quickIssue(run))).isInstanceOf(QoderApi.Failure.class);
+        assertThat(run.quickCreate.path("submitted").asBoolean()).isTrue();
+        handler = call -> new Reply(409, Map.of("code", "active_duplicate_issue"));
+        session.poll(() -> actions.quickIssue(run));
+        assertThat(run.output).isEqualTo("Created issue: Output");
+        session.poll(() -> actions.quickIssue(run));
+        assertThat(posts("/api/issues")).hasSize(2);
+        var body = json.readTree(calls.getFirst().body());
+        assertThat(body.path("origin_id").asText()).isEqualTo(run.taskId);
+        assertThat(body.path("priority").asText()).isEqualTo("low");
+        assertThat(body.path("parent_issue_id").asText()).isEqualTo("parent");
+        assertThat(body.path("assignee_type").asText()).isEqualTo("squad");
+        assertThat(body.path("assignee_id").asText()).isEqualTo("team");
+        run.quickCreate.remove(List.of("submitted", "created"));
+        run.output = "{\"title\":\"Another\"}";
+        assertThatThrownBy(() -> session.poll(() -> actions.quickIssue(run)))
+                .isInstanceOf(QoderSession.Rejected.class).hasMessageContaining("409");
+        restart();
+        var restored = session.state.runs.getFirst();
+        assertThatThrownBy(() -> session.poll(() -> new QoderActions(session, json).quickIssue(restored)))
+                .isInstanceOf(QoderSession.Rejected.class).hasMessageContaining("check whether it was created");
+        assertThat(posts("/api/issues")).hasSize(3);
+    }
+
+    @Test
+    void leaderRetriesOnlyTheRateLimitedEvaluationAndReportsBlockedTargets() throws Exception {
+        Run run = run();
+        run.leader = json.createObjectNode().put("issue_id", "target").put("trigger_comment_id", "parent");
+        run.output = "**OUTCOME**: action\n**REASON**: delegate\n[@Ada](mention://agent/ae-123) please check";
+        run.phase = "final";
+        run.outcome = "completed";
+        var actions = new QoderActions(session, json);
+        handler = call -> call.path().endsWith("/comments")
+                ? new Reply(200, Map.of("trigger_outcomes", List.of(Map.of("status", "blocked",
+                        "target_type", "agent", "target_id", "ae-123", "reason_code", "offline"))))
+                : new Reply(429, Map.of());
+        assertThatThrownBy(() -> session.poll(() -> actions.leader(run))).isInstanceOf(QoderApi.Failure.class);
+        handler = call -> new Reply(200, Map.of());
+        session.poll(() -> actions.leader(run));
+        assertThat(run.leader.path("recorded").asBoolean()).isTrue();
+        assertThat(run.outcome).isEqualTo("failed");
+        assertThat(run.failure).contains("Ada [ae-123] (offline)", "do not repeat");
+        assertThat(posts("/comments")).hasSize(1);
+        assertThat(posts("/comments").getFirst().body()).contains("parent_id", "please check").doesNotContain("OUTCOME");
+        assertThat(posts("/squad-evaluated")).hasSize(2);
+        assertThat(posts("/squad-evaluated").getLast().body()).contains("failed", "offline");
+        assertThat(QoderActions.decision("OUTCOME: no_action\nREASON: done\nextra"))
+                .isEqualTo(new QoderActions.Decision("no_action", "done", ""));
+    }
+
+    @Test
+    void missingCredentialOrUnsupportedOverridesNeverReachTheProvider() {
+        var prompts = new QoderPrompt(session, new QoderResources(session, github));
+        Run run = run();
+        var task = claim(run).put("issue_id", "issue").put("auth_token", "daemon-token");
+        assertThatThrownBy(() -> prompts.prepare(run, task)).hasMessageContaining("task-scoped");
+        task.put("auth_token", "mat_test");
+        task.withObject("/agent").put("model", "override");
+        assertThatThrownBy(() -> prompts.prepare(run, task)).hasMessageContaining("execution overrides");
+        task.withObject("/agent").remove("model");
+        task.putArray("remote_mcp_connections").addObject();
+        assertThatThrownBy(() -> prompts.prepare(run, task)).hasMessageContaining("runtime MCP tools");
+        task.remove("remote_mcp_connections");
+        task.put("workspace_id", UUID.randomUUID().toString());
+        assertThatThrownBy(() -> prompts.prepare(run, task)).hasMessageContaining("claim identity");
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
+    void expiredAndInterruptedRunsDoNotBlockIndependentClaims() {
+        var first = run();
+        first.phase = "running";
+        first.sessionId = "expired";
+        first.deadline = Instant.EPOCH;
+        var second = run();
+        second.phase = "running";
+        second.sessionId = "active";
+        second.started = true;
+        handler = call -> switch (call.path()) {
+            case "/provider/sessions/expired/cancel" -> new Reply(200, Map.of());
+            case "/provider/sessions/expired" -> new Reply(200, Map.of("status", "terminated"));
+            case "/provider/sessions/active/events" -> new Reply(200, Map.of("data", List.of(idle())));
+            default -> call.path().endsWith("/fail") ? new Reply(503, Map.of()) : task(call);
+        };
+        assertThatThrownBy(this::step).isInstanceOf(QoderApi.Failure.class);
+        assertThat(posts("/cancel")).hasSize(1);
+        assertThat(posts("/complete").getFirst().path()).contains(second.taskId);
+        assertThat(posts("/fail").getFirst().body()).contains("deadline exceeded");
+        assertThat(session.state.runs).containsExactly(first);
+        assertThat(session.state.cleanup).isEmpty();
+    }
+
+    @Test
+    void rotatingCredentialsUseInstallationIdentityAndExactRepositoryMatchesAcrossPages() {
+        String url = "https://github.com/team/rotating";
+        Run run = run();
+        run.sessionId = "s1";
+        run.phase = "running";
+        run.resources.add(QoderResources.repository(url, "main"));
+        org.mockito.Mockito.when(github.grantRepository(org.mockito.ArgumentMatchers.eq(workspace),
+                org.mockito.ArgumentMatchers.eq("team"), org.mockito.ArgumentMatchers.eq("rotating"),
+                org.mockito.ArgumentMatchers.anyLong())).thenReturn(
+                        new GitHubAndVcsService.RepositoryGrant(41, "first-value"),
+                        new GitHubAndVcsService.RepositoryGrant(41, "second-value"));
+        var resources = new QoderResources(session, github);
+        var first = resources.authorize(run.resources);
+        assertThat(first.fingerprint()).isEqualTo(resources.authorize(run.resources).fingerprint());
+        assertThat(first.rotating()).isTrue();
+        handler = request -> {
+            if (request.method().equals("POST")) return new Reply(200, Map.of());
+            if (request.query() == null) return new Reply(200, Map.of("data",
+                    List.of(Map.of("type", "github_repository", "id", "wrong", "url", url + "-fork")), "next_page", "2"));
+            return new Reply(200, Map.of("data", List.of(
+                    Map.of("type", "github_repository", "id", "right", "url", url + ".git"))));
+        };
+        run.credentialIssuedAt = Instant.now().minusSeconds(46 * 60);
+        session.poll(() -> resources.refresh(run));
+        assertThat(posts("/resources/right")).hasSize(1);
+        assertThat(posts("/resources/right").getFirst().body()).contains("second-value");
+        assertThat(posts("/resources/wrong")).isEmpty();
+        assertThat(run.resources.getFirst().has("authorization_token")).isFalse();
+        session.poll(() -> resources.refresh(run));
+        assertThat(posts("/resources/right")).hasSize(1);
+    }
+
+    @Test
+    void aLostCheckpointStopsThePollBeforeAnyExternalSubmission() {
+        Run run = run();
+        handler = this::task;
+        org.mockito.Mockito.doThrow(new QoderConnections.CheckpointFailure()).when(store)
+                .persist(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.same(session.state));
+        assertThatThrownBy(this::step).isInstanceOf(QoderConnections.CheckpointFailure.class);
+        assertThat(posts("/provider/sessions")).isEmpty();
+        assertThat(posts("/events")).isEmpty();
+        assertThat(run.phase).isEqualTo("creating");
+    }
 }

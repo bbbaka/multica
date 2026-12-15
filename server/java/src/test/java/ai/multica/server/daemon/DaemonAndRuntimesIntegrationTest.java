@@ -2,6 +2,7 @@ package ai.multica.server.daemon;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ai.multica.server.IsolatedTestSchema;
 import ai.multica.server.auth.AccountPolicy;
 import ai.multica.server.auth.SessionTokens;
 import ai.multica.server.channels.GitHubAndVcsService;
@@ -55,6 +56,8 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
             "DATABASE_URL=${MULTICA_TEST_DATABASE_URL}",
             "REDIS_URL=${MULTICA_TEST_REDIS_URL:}",
             "MULTICA_CLOUD_URL=",
+            "GITHUB_APP_SLUG=fixture",
+            "GITHUB_APP_BOT_USER_ID=12345",
             "JWT_SECRET=daemon-runtimes-integration-test-jwt-secret-key",
             "ACCESS_ALLOWED_EMAILS=",
             "MULTICA_VCS_SECRET_KEY=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
@@ -62,6 +65,7 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
         })
 @EnabledIfEnvironmentVariable(named = "MULTICA_TEST_DATABASE_URL", matches = ".+")
 class DaemonAndRuntimesIntegrationTest {
+    private static final java.util.concurrent.atomic.AtomicInteger environmentReads = new java.util.concurrent.atomic.AtomicInteger();
     private static HttpServer mockQoderServer;
     private static String mockQoderBaseUrl;
 
@@ -73,6 +77,7 @@ class DaemonAndRuntimesIntegrationTest {
     @Autowired private ConfigurableApplicationContext events;
     @Autowired private RuntimeManagementService runtimeManagementService;
     @Autowired private TaskQueueService taskQueue;
+    @Autowired private org.springframework.boot.autoconfigure.jdbc.JdbcConnectionDetails database;
     @Autowired private QoderConnections connections;
     @Autowired private GitHubAndVcsService github;
     @Autowired private VcsSecretBox secretBox;
@@ -96,6 +101,7 @@ class DaemonAndRuntimesIntegrationTest {
     static void startMockQoderServer() throws Exception {
         mockQoderServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockQoderServer.createContext("/api/v1/cloud/environments/env_demo123", exchange -> {
+            environmentReads.incrementAndGet();
             String auth = exchange.getRequestHeaders().getFirst("Authorization");
             int status = "Bearer qpat_valid_secret_token".equals(auth) ? 200 : 401;
             byte[] body = (status == 200
@@ -587,6 +593,15 @@ class DaemonAndRuntimesIntegrationTest {
     void claimIssuesTaskTokenHydratesPayloadAndExecutesFullLifecycleAutoRetryAndCancelAck()
             throws Exception {
         UUID runtimeId = registerSingleRuntime("claude");
+        jdbc.update("""
+                UPDATE workspace SET context='Workspace instructions', settings='{"agent_git_identity_mode":"bot"}'
+                WHERE id=?
+                """, workspaceId);
+        jdbc.update("""
+                INSERT INTO issue_status(workspace_id,key,name,description,category,color,position,archived_at)
+                SELECT ?, 'custom_'||n, 'Status '||n, 'Stage '||n, 'started', '#123456', n,
+                       CASE WHEN n=32 THEN now() END FROM generate_series(1,32) n
+                """, workspaceId);
         UUID agentId = UUID.randomUUID();
         jdbc.update(
                 """
@@ -630,6 +645,14 @@ class DaemonAndRuntimesIntegrationTest {
         JsonNode claimed = claimedTasks.get(0);
         assertThat(claimed.path("id").asText()).isEqualTo(taskId.toString());
         assertThat(claimed.path("status").asText()).isEqualTo("dispatched");
+        assertThat(claimed.path("workspace_context").asText()).isEqualTo("Workspace instructions");
+        assertThat(claimed.path("agent_git_identity_mode").asText()).isEqualTo("bot");
+        assertThat(claimed.path("github_bot_name").asText()).isEqualTo("fixture[bot]");
+        assertThat(claimed.path("github_bot_email").asText()).isEqualTo("12345+fixture[bot]@users.noreply.github.com");
+        assertThat(claimed.path("issue_statuses")).hasSize(30);
+        assertThat(claimed.path("issue_statuses").get(0).path("category").asText()).isEqualTo("in_progress");
+        assertThat(claimed.path("issue_statuses").get(29).path("description").asText()).isEqualTo("Stage 30");
+        assertThat(claimed.path("issue_statuses_omitted").asInt()).isOne();
         String matToken = claimed.path("auth_token").asText();
         assertThat(matToken).startsWith("mat_");
         assertThat(claimed.path("agent").path("custom_env").path("FOO_TOKEN").asText())
@@ -1458,6 +1481,189 @@ class DaemonAndRuntimesIntegrationTest {
                 SELECT count(*) FROM activity_log WHERE issue_id=? AND actor_type='agent' AND actor_id=?
                 AND action='status_changed' AND details->>'source'='qoder_cloud' AND details->>'task_id'=?
                 """, Integer.class, issue, agent, task.toString())).isEqualTo(reviewed ? 2 : owned ? 1 : 0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"issue", "chat"})
+    void managedBridgeCompletesAClaimThroughTheDaemonAfterRestart(String kind) throws Exception {
+        saveManagedConnection();
+        var target = new QoderConnections.Target(workspaceId, jdbc.queryForObject(
+                "SELECT revision FROM cloud_agent_connection WHERE workspace_id=?", Long.class, workspaceId));
+        var session = new QoderSession(connections, target, uri("").toString());
+        session.register();
+        UUID runtime = UUID.fromString(session.state.runtimeId);
+        UUID agent = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        UUID issue = "issue".equals(kind) ? UUID.randomUUID() : null;
+        UUID chat = "chat".equals(kind) ? UUID.randomUUID() : null;
+        jdbc.update("""
+                INSERT INTO agent (id, workspace_id, name, runtime_mode, runtime_id, owner_id, status, runtime_config)
+                VALUES (?, ?, 'Managed', 'cloud', ?, ?, 'idle', '{"qoder_agent_id":"agent_one"}')
+                """, agent, workspaceId, runtime, ownerUserId);
+        jdbc.update("UPDATE workspace SET context='Workspace context example',repos='[]' WHERE id=?", workspaceId);
+        if (issue != null) {
+            jdbc.update("""
+                    INSERT INTO issue (id, workspace_id, number, title, description, status, priority, assignee_type, assignee_id,
+                                       creator_type, creator_id)
+                    VALUES (?, ?, 17, 'Inspect the output', 'Read its report.', 'todo', 'medium', 'agent', ?, 'member', ?)
+                    """, issue, workspaceId, agent, ownerUserId);
+        } else {
+            jdbc.update("UPDATE \"user\" SET language='ja' WHERE id=?", ownerUserId);
+            jdbc.update("INSERT INTO chat_session (id, workspace_id, agent_id, creator_id) VALUES (?,?,?,?)",
+                    chat, workspaceId, agent, ownerUserId);
+            jdbc.update("""
+                    INSERT INTO chat_message (chat_session_id, role, task_id, content, message_kind)
+                    VALUES (?, 'user', ?, 'Read the result', 'message')
+                    """, chat, task);
+        }
+        jdbc.update("""
+                INSERT INTO agent_task_queue (id, agent_id, runtime_id, issue_id, chat_session_id, status, priority,
+                    originator_user_id, accountable_user_id, initiator_user_id, chat_input_task_id)
+                VALUES (?, ?, ?, ?, ?, 'queued', 5, ?, ?, ?, ?)
+                """, task, agent, runtime, issue, chat, ownerUserId, ownerUserId, ownerUserId, chat == null ? null : task);
+        var prompts = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var deliveries = new java.util.concurrent.atomic.AtomicBoolean();
+        String id = "session_" + task;
+        String path = "/api/v1/cloud/sessions";
+        var endpoint = mockQoderServer.createContext(path, exchange -> {
+            try (exchange) {
+                String url = exchange.getRequestURI().getPath();
+                String method = exchange.getRequestMethod();
+                if (!"Bearer qpat_valid_secret_token".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                Object response;
+                if (url.equals(path) && "POST".equals(method)) {
+                    response = Map.of("id", id);
+                } else if (url.equals(path + "/" + id + "/events") && "POST".equals(method)) {
+                    var post = json.readTree(exchange.getRequestBody());
+                    prompts.add(post.path("events").get(0).path("content").get(0).path("text").asText());
+                    response = Map.of();
+                } else if (url.equals(path + "/" + id + "/events")) {
+                    response = Map.of("data", !deliveries.get() ? List.of() : List.of(
+                            Map.of("type", "user.message", "id", "m1", "content",
+                                    List.of(Map.of("type", "text", "text", prompts.getFirst()))),
+                            Map.of("type", "agent.message", "id", "m2", "content",
+                                    List.of(Map.of("type", "text", "text", "Checked the report."))),
+                            Map.of("type", "session.status_idle", "id", "m3", "stop_reason", Map.of("type", "end_turn"))));
+                } else if (url.equals(path + "/" + id)) {
+                    response = Map.of("usage", Map.of("total_credits", 0.0125));
+                } else {
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                byte[] bytes = json.writeValueAsBytes(response);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        try {
+            session.poll(new QoderExecution(session, github, json)::step);
+            String state = jdbc.queryForObject("SELECT status || COALESCE(error,'') FROM agent_task_queue WHERE id=?",
+                    String.class, task);
+            assertThat(state).isEqualTo("running");
+            assertThat(prompts).hasSize(1);
+            assertThat(prompts.getFirst()).contains("Workspace context example", task.toString())
+                    .doesNotContain("mat_", "qpat_valid_secret_token");
+            if (issue != null) {
+                assertThat(prompts.getFirst()).contains("DMN-17", "multica/dmn-17-inspect-the-output", "Read its report.");
+                assertThat(jdbc.queryForObject("SELECT status FROM issue WHERE id=?", String.class, issue)).isEqualTo("in_progress");
+            } else {
+                assertThat(prompts.getFirst()).contains("Read the result", "Audience: direct room");
+                assertThat(session.state.runs.getFirst().reply.path("locale").asText()).isEqualTo("ja");
+            }
+            var resumed = new QoderSession(connections, target, uri("").toString());
+            assertThat(resumed.state.runs.getFirst().taskToken).isEmpty();
+            resumed.register();
+            deliveries.set(true);
+            resumed.poll(new QoderExecution(resumed, github, json)::step);
+            assertThat(prompts).hasSize(1);
+            assertThat(resumed.state.runs).isEmpty();
+            assertThat(jdbc.queryForObject("SELECT status FROM agent_task_queue WHERE id=?", String.class, task))
+                    .isEqualTo("completed");
+            assertThat(jdbc.queryForObject("SELECT content FROM task_message WHERE task_id=? AND seq=1",
+                    String.class, task)).isEqualTo("Checked the report.");
+            assertThat(jdbc.queryForObject("""
+                    SELECT credits_micros FROM task_usage WHERE task_id=? AND provider='qoder_cloud' AND model=''
+                    """, Long.class, task)).isEqualTo(12_500);
+            if (issue != null) {
+                assertThat(jdbc.queryForObject("SELECT status FROM issue WHERE id=?", String.class, issue)).isEqualTo("in_review");
+            } else {
+                assertThat(jdbc.queryForObject("""
+                        SELECT content FROM chat_message WHERE chat_session_id=? AND role='assistant'
+                        """, String.class, chat)).isEqualTo("Checked the report.");
+            }
+        } finally {
+            mockQoderServer.removeContext(endpoint);
+        }
+    }
+
+    @Test
+    void managedSupervisorHandsOffThePostgresLockAndRevokesAnInactiveOwner() throws Exception {
+        saveManagedConnection();
+        int before = environmentReads.get();
+        try (var schema = new IsolatedTestSchema(database, "workspace", "member", "daemon_token", "cloud_agent_connection")) {
+            schema.db.update("INSERT INTO workspace SELECT * FROM public.workspace WHERE id=?", workspaceId);
+            schema.db.update("INSERT INTO member SELECT * FROM public.member WHERE workspace_id=?", workspaceId);
+            schema.db.update("""
+                    INSERT INTO cloud_agent_connection SELECT * FROM public.cloud_agent_connection
+                    WHERE workspace_id=? AND provider='qoder_cloud'
+                    """, workspaceId);
+            schema.db.update("""
+                    INSERT INTO daemon_token SELECT * FROM public.daemon_token
+                    WHERE id IN (SELECT token_id FROM cloud_agent_connection WHERE workspace_id=?)
+                    """, workspaceId);
+            schema.db.update("UPDATE daemon_token SET expires_at=now()+interval '5 minutes' WHERE workspace_id=?", workspaceId);
+            var source = (org.springframework.jdbc.datasource.DriverManagerDataSource) schema.db.getDataSource();
+            String endpoint = uri("").toString();
+            try (var primary = new QoderSupervisor(source, connections, github, json);
+                    var standby = new QoderSupervisor(source, connections, github, json)) {
+                primary.start(endpoint);
+                org.awaitility.Awaitility.await().atMost(Duration.ofMinutes(2)).untilAsserted(() -> {
+                    assertThat(environmentReads.get()).isEqualTo(before + 1);
+                    assertThat(jdbc.queryForObject("""
+                            SELECT status FROM cloud_agent_connection WHERE workspace_id=? AND provider='qoder_cloud'
+                            """, String.class, workspaceId)).isEqualTo("online");
+                    assertThat(schema.db.queryForObject("""
+                            SELECT expires_at > now()+interval '45 minutes' FROM daemon_token WHERE workspace_id=?
+                            """, Boolean.class, workspaceId)).isTrue();
+                });
+                UUID runtime = jdbc.queryForObject("SELECT id FROM agent_runtime WHERE workspace_id=? AND provider='qoder_cloud'",
+                        UUID.class, workspaceId);
+                Integer leader = managedLeader();
+                assertThat(leader).isNotNull();
+                standby.start(endpoint);
+                org.awaitility.Awaitility.await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(30))
+                        .untilAsserted(() -> {
+                            assertThat(managedLeader()).isEqualTo(leader);
+                            assertThat(environmentReads.get()).isEqualTo(before + 1);
+                        });
+                primary.close();
+                org.awaitility.Awaitility.await().atMost(Duration.ofMinutes(2)).untilAsserted(() -> {
+                    assertThat(managedLeader()).isNotNull().isNotEqualTo(leader);
+                    assertThat(environmentReads.get()).isEqualTo(before + 2);
+                    assertThat(jdbc.queryForObject("""
+                            SELECT status FROM cloud_agent_connection WHERE workspace_id=? AND provider='qoder_cloud'
+                            """, String.class, workspaceId)).isEqualTo("online");
+                    assertThat(jdbc.queryForObject("SELECT id FROM agent_runtime WHERE workspace_id=? AND provider='qoder_cloud'",
+                            UUID.class, workspaceId)).isEqualTo(runtime);
+                });
+                schema.db.update("UPDATE member SET role='member' WHERE workspace_id=? AND user_id=?", workspaceId, ownerUserId);
+                org.awaitility.Awaitility.await().atMost(Duration.ofMinutes(2)).untilAsserted(() ->
+                        assertThat(schema.db.queryForObject("SELECT count(*) FROM daemon_token WHERE workspace_id=?",
+                                Integer.class, workspaceId)).isZero());
+            }
+            org.awaitility.Awaitility.await().atMost(Duration.ofMinutes(1)).until(() -> managedLeader() == null);
+        }
+    }
+
+    private Integer managedLeader() {
+        return jdbc.queryForObject("""
+                SELECT max(pid) FROM pg_locks
+                WHERE locktype='advisory' AND classid=71243 AND objid=8191 AND objsubid=2 AND granted
+                  AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                """, Integer.class);
     }
 
     private String saveManagedConnection() throws Exception {

@@ -14,7 +14,7 @@ import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Service;
 
 @Service
-class IssueStatusReads {
+public class IssueStatusReads {
     static final List<String> CATEGORIES = List.of(
             "backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled");
     private static final String ORDER = """
@@ -79,7 +79,7 @@ class IssueStatusReads {
     }
 
     // Installed clients still consume the seven status keys as categories.
-    private static String wireCategory(String key, String category) {
+    public static String wireCategory(String key, String category) {
         if (CATEGORIES.contains(key)) {
             return key;
         }
